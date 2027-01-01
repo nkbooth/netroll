@@ -2,14 +2,130 @@
 
 ## [2.0.0](https://github.com/nkbooth/netroll/compare/v1.0.3...v2.0.0) (2027-01-01)
 
+NetRoll 2 has a new console for running a net, a new directory for finding one, and stricter
+defaults for anyone hosting it.
 
-### ⚠ BREAKING CHANGES
+**If you host an instance, read [Upgrade an instance][upgrade] first.** Take a database dump before
+you upgrade: 1.0.3 does not start on a database that 2.0.0 has migrated.
 
-* the UX redesign. Operators meet a new console: the quick-add row, the set-working control and the role panel are gone, and their work is done from the strip, the magic bar and the Session menu. The directory replaces the live and upcoming panels with timeline sections. The CSV export gains an outcomes column after worked, so a reader that maps columns by position must re-map, and the on-close webhook adds an outcomes field to each roster entry called in a round. Stream and event-log readers meet more: a precedence reorder now appends roster.arranged and nothing writes roster.reordered; the station a station.worked-set leaves now gets the outcome worked, replacing a no-answer; the discovery filters narrow activeNow as well as upcoming; and sinking worked stations no longer changes the stored roster order, so the webhook, the exports and the owner snapshot keep the base order and no event records a sink; and the roll call now moves with cursor.moved, station.outcome-set and round.started, which a reader that follows the working station or the worked flags must fold beside station.worked-set. API clients meet three more: a server stop closes every live socket with 1001, so a client that treats any close as an error sees one on each deploy; the owner session summary gains closedBy and closedAutomatically; and a Relay may now edit and lock the staying status, way in and relaying station of a check-in it logged itself. Owner payloads gain the stored callsigns activeNcsCallsign on the session summary, ncsCallsign on session.started, newNcsCallsign on control.handed-off, for a hand-off or a claim, and addedByCallsign on roster rows and checkin.added.
+### Running a net
 
-### Features
+- **Check in from one bar.** Type a callsign and press `Enter`. The same bar runs every other action
+  your role allows.
+- **Work stations from a strip at the top of the console.** It holds the station you are working,
+  with **Heard, next**, **No answer**, traffic and precedence. **Back** undoes your last decision.
+- **Call the roster in rounds.** Each round keeps its own worked and no-answer outcomes, and a
+  station that didn't answer is offered once more at the end of the round.
+- **Put the roster in the order you want to call it.** Everyone watching sees the same order and the
+  same next station.
+- **Run the whole console from the keyboard.** The [keyboard reference][keyboard] lists every key.
+- **Late callbook answers fill in the blanks.** If a lookup finishes after you saved a check-in, it
+  fills only the fields that are still empty.
+- **Hear when something is wrong.** Screen readers announce an Emergency set from another console
+  and a lost connection to the server.
+- **Use more of the console on a phone.** You can add a check-in's details after you save it.
+- **Make another operator net control** from the console, if you own the net.
 
-* run nets from a keyboard-first console and find them in a timeline directory ([#45](https://github.com/nkbooth/netroll/issues/45)) ([e21d0c8](https://github.com/nkbooth/netroll/commit/e21d0c8ba1f2898d632ccf4c01c0f555ba12e749))
+The quick-add row, the set-working control and the role panel are gone. The bar, the strip and the
+**Session** menu do their work.
+
+### Finding a net
+
+- **The directory is now a timeline:** on the air, next hour, later today, tomorrow and beyond, in
+  your local time and UTC.
+- **Filters stay beside the list** and now narrow live nets as well as upcoming ones.
+- **The directory has keyboard shortcuts too.** You can turn off the ones that act from anywhere on
+  the page.
+
+### Changes for net owners
+
+- **Summary email goes only to a net's staff:** its owners, and anyone given net control, logger or
+  relay on one of its sessions. The upgrade deletes every other stored address, so check your
+  [delivery list][delivery].
+- **Exports and webhooks show what happened in each round.** The CSV has a new `outcomes` column
+  straight after `worked`, which moves every later column. If you read columns by position, update
+  your script.
+- **Worked stations that you sink keep their place** in exports and webhooks.
+
+### Fixed
+
+- A net keeps running after someone takes over net control.
+- Two self check-ins sent at the same moment make one entry, not two.
+- A reply that arrives late no longer replaces a newer roster.
+- The console gives up on a request after 10 seconds instead of waiting forever.
+- A closed net shows as closed on its participant link.
+- An account can no longer delete another account's uploaded avatar.
+- Known vulnerabilities in several dependencies are patched.
+
+### Before you upgrade an instance
+
+- **Mail:** `SMTP_HOST` and `SMTP_PORT` are required. So is `SMTP_USERNAME`, unless the relay is on
+  loopback or you set `SMTP_ALLOW_PLAINTEXT=true`. A password without a username stops the app from
+  starting.
+- **Proxy:** set `TRUSTED_PROXIES` to the proxy address the app sees. Without it, everyone behind the
+  proxy shares one limit of 64 live connections. If you set it but leave your proxy out, they also
+  share one sign-in allowance.
+- **Port:** the shipped compose file publishes on loopback unless you set `APP_BIND_ADDRESS`.
+- **Database:** the app waits 5 seconds for a connection, not 30, and exits if the database isn't
+  ready at startup. Set `DATABASE_ACQUIRE_TIMEOUT_SECS` to change the wait. If you have your own
+  compose file, add the Postgres healthcheck from the shipped one.
+- **Sign-in mail:** each client address gets 10 links, then one every 6 minutes. Past that, a link
+  goes only to an address that signed in within the last 30 days and since the last restart, while
+  a reserve lasts.
+- **Summary mail:** `SUMMARY_MAIL_SENDS_PER_HOUR` allows 60 at once, then one a minute by default. A
+  summary past the limit is not sent later.
+- **Stopping:** the app now shuts down cleanly on `SIGTERM`, and open consoles reconnect by
+  themselves.
+
+### ⚠ Breaking changes for API and stream clients
+
+The [HTTP API][http], [WebSocket protocol][ws] and [webhook payload][webhook] references have the
+details.
+
+**Live stream and event log**
+
+- New event kinds: `checkin.enriched`, `cursor.moved`, `roster.arranged`, `round.started` and
+  `station.outcome-set`. There is also a new `next` frame.
+- To follow the working station or the worked flags, read `cursor.moved`, `station.outcome-set` and
+  `round.started` as well as `station.worked-set`.
+- Reordering by precedence writes `roster.arranged`. Nothing writes `roster.reordered` any more.
+- When `station.worked-set` moves on from a station, that station's outcome becomes worked, even if
+  it was no-answer.
+- Sinking worked stations no longer changes the stored order, and no event records it.
+- A server stop closes every socket with code 1001. Reconnect instead of reporting an error.
+- An inbound message over 4 KiB ends the connection.
+
+**HTTP answers**
+
+- 503 `/errors/storage-unavailable` when the database can't be reached, `/errors/request-timeout`
+  after 30 seconds, and `/errors/socket-limit` past the live connection limit.
+- 429 when an account starts sessions too quickly.
+- 422 `/errors/delivery-recipient-not-staff` for a summary address that isn't the net's staff.
+- 400 for a profile that names another account's avatar.
+- 200 for the second of two self check-ins sent at once.
+- 202 for a sign-in request past the client's allowance, whether or not a link was sent. The older
+  limits per email address and per network address still answer 429.
+
+**Commands, fields and permissions**
+
+- New session commands: `advance`, `back`, `start-round` and `roster-order`.
+- The discovery filters now apply to `activeNow` as well as `upcoming`.
+- Webhook roster entries gain `outcomes` for each station called in a round.
+- The owner's session summary gains `closedBy`, `closedAutomatically` and `activeNcsCallsign`.
+- `session.started` gains `ncsCallsign`, `control.handed-off` gains `newNcsCallsign`, and roster rows
+  and `checkin.added` gain `addedByCallsign`.
+- A Relay can edit and lock the staying status, way in and relaying station of a check-in it logged
+  itself.
+
+Everything is in [#45](https://github.com/nkbooth/netroll/issues/45)
+([e21d0c8](https://github.com/nkbooth/netroll/commit/e21d0c8ba1f2898d632ccf4c01c0f555ba12e749)).
+
+[upgrade]: https://github.com/nkbooth/netroll/blob/v2.0.0/docs/self-hosting/upgrade-an-instance.md
+[keyboard]: https://github.com/nkbooth/netroll/blob/v2.0.0/docs/reference/keyboard.md
+[delivery]: https://github.com/nkbooth/netroll/blob/v2.0.0/docs/nets/configure-delivery.md
+[http]: https://github.com/nkbooth/netroll/blob/v2.0.0/docs/reference/http-api.md
+[ws]: https://github.com/nkbooth/netroll/blob/v2.0.0/docs/reference/websocket-protocol.md
+[webhook]: https://github.com/nkbooth/netroll/blob/v2.0.0/docs/reference/webhook-payload.md
 
 ## [1.0.3](https://github.com/nkbooth/netroll/compare/v1.0.2...v1.0.3) (2026-11-05)
 
