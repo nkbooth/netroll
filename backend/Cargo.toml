@@ -49,7 +49,7 @@ tower_governor = "0.8"
 ipnet = "2"
 # The `Forwarded` parser tower_governor itself uses, so unset `TRUSTED_PROXIES`
 # keeps the governors' old reading of that header.
-forwarded-header-value = "0.1"
+forwarded-header-value = "0.2"
 rand = "0.9"
 base64 = "0.22"
 # CIDR membership and the stable IPv6 classification (ULA, link-local, …) that
