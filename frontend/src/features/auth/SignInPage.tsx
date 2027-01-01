@@ -36,10 +36,8 @@ const headingStyle: CSSProperties = {
 
 const labelStyle: CSSProperties = {
   display: "block",
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
   textAlign: "left",
   marginBottom: "var(--space-1)",
@@ -55,7 +53,7 @@ const inputStyle: CSSProperties = {
   padding: "var(--space-2) var(--space-3)",
   background: "var(--surface)",
   color: "var(--text)",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--control-border)",
   borderRadius: "var(--rounded-md)",
   font: "inherit",
 };
@@ -121,8 +119,8 @@ const dividerLineStyle: CSSProperties = {
 };
 
 const dividerLabelStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
 };
 
@@ -180,7 +178,7 @@ const backLinkStyle: CSSProperties = {
   border: "none",
   color: "var(--text-muted)",
   fontWeight: 700,
-  fontSize: tokens.typography.labelCaps.fontSize,
+  fontSize: tokens.typography.label.fontSize,
   font: "inherit",
   cursor: "pointer",
 };

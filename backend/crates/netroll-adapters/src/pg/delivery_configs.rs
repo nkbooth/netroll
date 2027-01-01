@@ -7,47 +7,18 @@
 //! the SAME row, or a signature would span two config generations.
 
 use netroll_domain::net::delivery::DeliveryConfigFields;
+use netroll_domain::ports::nets::{DeliveryConfig, DeliveryConfigStore, SetOutcome};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::utc_from_millis;
 
 /// Postgres repository for `net_delivery_configs`.
 #[derive(Clone)]
 pub struct DeliveryConfigRepo {
     pool: PgPool,
-}
-
-/// The HTTP-facing read model of a net's delivery config. The plaintext
-/// webhook secret is DELIBERATELY absent — only a boolean that one is set
-/// reaches a client (the write-only-secret posture). Delivery fetches the
-/// plaintext through [`DeliveryConfigRepo::webhook_secret`], never here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeliveryConfig {
-    /// The normalized delivery addresses (possibly empty — "delivery off").
-    pub emails: Vec<String>,
-    /// The configured webhook URL, or `None`.
-    pub webhook_url: Option<String>,
-    /// Whether a webhook HMAC secret is stored — never the secret itself.
-    pub webhook_secret_set: bool,
-    /// The configured Discord channel-webhook URL, or `None`.
-    ///
-    /// Present in this read model exactly like `webhook_url` and unlike
-    /// `webhook_secret`: it mirrors `webhook_url` exactly, because two adjacent
-    /// URL fields with different read semantics is how the next author gets one
-    /// of them wrong. The owner supplied it and only
-    /// the owner can read it back.
-    pub discord_webhook_url: Option<String>,
-}
-
-/// The outcome of a [`DeliveryConfigRepo::set`]: the plaintext secret IFF a
-/// fresh one was minted on THIS call, so the handler can reveal it exactly once.
-/// `None` when no webhook is configured or a secret already existed
-/// (re-saving a URL never re-reveals).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SetOutcome {
-    /// The freshly minted secret to reveal once, or `None`.
-    pub minted_secret: Option<String>,
 }
 
 impl DeliveryConfigRepo {
@@ -203,19 +174,6 @@ impl DeliveryConfigRepo {
         }))
     }
 
-    /// Re-reads the Discord webhook URL immediately before use.
-    ///
-    /// Separate from [`Self::webhook_target`] rather than a third member of its
-    /// tuple: a positional `(String, Option<String>)` is already at the limit of
-    /// what a call site can destructure without mis-ordering, and Discord has no
-    /// secret to pair.
-    ///
-    /// It exists for the same REASON as `webhook_target` though, narrowed: the
-    /// deliverer's top-level config snapshot is taken before the fold and before
-    /// the concurrent fan-out, so a URL read from it may be one the owner has
-    /// since cleared. There is no secret-vs-URL generation race here (Discord
-    /// has no secret), but there IS the plain stale-URL one — announcing a closed
-    /// net into a channel the owner just disconnected. Returns `None` when there
     /// The CURRENT address list for a definition, read fresh at send time.
     ///
     /// The email leg decided "was this address cleared?" from the snapshot the
@@ -234,6 +192,57 @@ impl DeliveryConfigRepo {
         Ok(row.map(|r| r.delivery_emails).unwrap_or_default())
     }
 
+    /// The emails that may receive this definition's summary: every verified
+    /// account, not pending deletion and not disabled, that owns the net or
+    /// was granted net control, logger or relay on any of its sessions, live
+    /// or closed.
+    ///
+    /// Grants are per session and closed sessions are kept, so "any session"
+    /// is what lets a save on a net with no live session mean anything. The
+    /// staff roles are listed, not "anything but participant": the role column
+    /// carries no CHECK, so a role added later stays out until it is added
+    /// here on purpose. The strip migration repeats this predicate; a test
+    /// holds the two together.
+    pub async fn eligible_recipients(
+        &self,
+        definition_id: Uuid,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar!(
+            r#"SELECT a.email
+                 FROM accounts a
+                WHERE a.email_verified_at IS NOT NULL
+                  AND a.deleted_at IS NULL
+                  AND a.disabled_at IS NULL
+                  AND a.id IN (
+                      SELECT o.account_id
+                        FROM net_definition_owners o
+                       WHERE o.net_definition_id = $1
+                      UNION
+                      SELECT r.account_id
+                        FROM net_session_roles r
+                        JOIN net_sessions s ON s.id = r.net_session_id
+                       WHERE s.definition_id = $1
+                         AND r.role IN ('net-control', 'logger', 'relay')
+                  )"#,
+            definition_id,
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Re-reads the Discord webhook URL immediately before use.
+    ///
+    /// Separate from [`Self::webhook_target`] rather than a third member of its
+    /// tuple: a positional `(String, Option<String>)` is already at the limit of
+    /// what a call site can destructure without mis-ordering, and Discord has no
+    /// secret to pair.
+    ///
+    /// It exists for the same REASON as `webhook_target` though, narrowed: the
+    /// deliverer's top-level config snapshot is taken before the fold and before
+    /// the concurrent fan-out, so a URL read from it may be one the owner has
+    /// since cleared. There is no secret-vs-URL generation race here (Discord
+    /// has no secret), but there IS the plain stale-URL one — announcing a closed
+    /// net into a channel the owner just disconnected. Returns `None` when there
     /// is no config row or no Discord destination on it.
     pub async fn discord_target(&self, definition_id: Uuid) -> Result<Option<String>, sqlx::Error> {
         let row = sqlx::query!(
@@ -243,5 +252,64 @@ impl DeliveryConfigRepo {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.and_then(|r| r.discord_webhook_url))
+    }
+}
+
+impl DeliveryConfigStore for DeliveryConfigRepo {
+    fn get(&self, definition_id: Uuid) -> StorageFuture<'_, Option<DeliveryConfig>> {
+        Box::pin(async move { self.get(definition_id).await.map_err(storage_error) })
+    }
+
+    fn set<'a>(
+        &'a self,
+        definition_id: Uuid,
+        fields: &'a DeliveryConfigFields,
+        minted_secret: Option<&'a str>,
+        now_millis: u64,
+    ) -> StorageFuture<'a, SetOutcome> {
+        Box::pin(async move {
+            self.set(definition_id, fields, minted_secret, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn clear(&self, definition_id: Uuid) -> StorageFuture<'_, ()> {
+        Box::pin(async move { self.clear(definition_id).await.map_err(storage_error) })
+    }
+
+    fn webhook_target(
+        &self,
+        definition_id: Uuid,
+    ) -> StorageFuture<'_, Option<(String, Option<String>)>> {
+        Box::pin(async move {
+            self.webhook_target(definition_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn delivery_emails(&self, definition_id: Uuid) -> StorageFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            self.delivery_emails(definition_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn eligible_recipients(&self, definition_id: Uuid) -> StorageFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            self.eligible_recipients(definition_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn discord_target(&self, definition_id: Uuid) -> StorageFuture<'_, Option<String>> {
+        Box::pin(async move {
+            self.discord_target(definition_id)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

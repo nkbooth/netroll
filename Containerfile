@@ -10,7 +10,7 @@
 # The dev image lives in .devcontainer/Containerfile and is a different thing;
 # do not merge the two.
 
-FROM registry.access.redhat.com/ubi9/ubi:latest AS build
+FROM registry.access.redhat.com/ubi9/ubi:latest@sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096 AS build
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -30,9 +30,9 @@ RUN dnf module enable -y nodejs:22 \
     && dnf clean all \
     && node -e 'const [maj, min] = process.versions.node.split(".").map(Number); if (maj < 22 || (maj === 22 && min < 12)) { console.error(`node ${process.versions.node} < 22.12 (Vite 8 floor)`); process.exit(1); }'
 
-# rustup pinned by version AND checksum — unlike the dev image's curl|sh,
-# a tampered or truncated download fails the production build loudly.
-# Toolchain matches backend/rust-toolchain.toml.
+# rustup pinned by version AND checksum, so a tampered or truncated download
+# fails the build loudly. .devcontainer/Containerfile pins the same pair; move
+# both together. Toolchain matches backend/rust-toolchain.toml.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
@@ -67,10 +67,11 @@ RUN cd frontend && npm ci && npm run build
 # --strict makes a broken internal link fail the build, matching the
 # clippy -D warnings posture.
 FROM docker.io/squidfunk/mkdocs-material@sha256:51b87149d227691486b5f08993d28c65ca7e4990010664b697265b8e6fcd5287 AS docs
-# The digest above is ALSO pinned in .github/workflows/ci.yml (the frontend
-# job's `mkdocs build --strict` step), which runs this same build on
-# every PR. Bump both together, or the PR check and this release build become
-# two definitions of the docs build.
+# The same digest stands in .github/workflows/ci.yml (the frontend job's
+# `mkdocs build --strict` step, which runs this build on every PR), in
+# CONTRIBUTING.md and in mkdocs.yml. Move all of them together, or the PR check
+# and this release build become two definitions of the docs build; the backend's
+# conventions_build_inputs_are_pinned test refuses a mismatch.
 
 # overrides/ is theme.custom_dir and is a REQUIRED build input: it
 # externalises the theme's inline bootstrap scripts so the docs work under the
@@ -116,7 +117,9 @@ RUN grep -q 'mermaid-11.16.1.min.js' /site/live-sessions/live-updates/index.html
     && test -s /site/assets/javascripts/md-palette.js \
     && test -s /site/assets/javascripts/md-content.js
 
-FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
+# ubi-minimal rather than a Red Hat Hardened Image: this stage installs with
+# microdnf to mint its user, and the health check below runs the image's curl.
+FROM registry.access.redhat.com/ubi9/ubi-minimal:latest@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 
 # shadow-utils only exists long enough to mint the unprivileged runtime user.
 RUN microdnf install -y shadow-utils \

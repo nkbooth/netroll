@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! The WebSocket wire contract.
 //!
-//! Every server-to-client frame is a camelCase JSON text frame discriminated by
-//! `type`: `snapshot` once on a fresh connect, then one `event` per delta. The
-//! stream is structurally read-only, so there is no client-message type here.
+//! Every server-to-client frame is a camelCase JSON text frame discriminated by `type`:
+//! `snapshot` once on a fresh connect, then one `event` per delta and one `next` per
+//! commit. The stream is structurally read-only, so there is no client-message type.
 
 use netroll_adapters::pg::session_events::to_payload;
 use netroll_domain::event::{SessionEvent, SessionEventBody};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::http::net_sessions::{PublicSessionView, SessionSummaryBody};
 use crate::http::rfc3339;
-use crate::ws::hub::LockDelta;
+use crate::ws::hub::{LockDelta, NextDelta};
 
 /// One appended event delta: the SHARED element serialized by BOTH the WS
 /// `event` frame and the HTTP catch-up endpoint. Flattened into the WS frame
@@ -94,7 +94,14 @@ fn public_payload(body: &SessionEventBody) -> serde_json::Value {
         // what remains of its payload is an internal join key and a counter,
         // neither of which is public radio data. A public subscriber that sees
         // this delta refetches the snapshot, where the connection set lives.
-        SessionEventBody::SessionStarted { .. } => json!({}),
+        //
+        // Its stored `ncsCallsign` names an operator, so it is refused by name,
+        // not merely left out by the rest pattern.
+        SessionEventBody::SessionStarted {
+            definition_id: _,
+            definition_version: _,
+            ncs_callsign: _,
+        } => json!({}),
         // `frequency.changed` now carries WHICH connection moved, and a public
         // viewer needs both halves: a net with three ways to reach it has three
         // frequencies, and a bare number names none of them. The connection id
@@ -145,6 +152,9 @@ fn public_payload(body: &SessionEventBody) -> serde_json::Value {
             // someone watching a public roster wants to know how to reach the
             // net, not who passed the traffic. A leak here is UNRECOVERABLE.
             relayed_by: _,
+            // Names the operator who logged the entry: an operator identity, so
+            // it goes with `added_by` and `actorId`, never to an observer.
+            added_by_callsign: _,
             client_event_id: _,
             signal_report: _,
             name: _,
@@ -216,12 +226,26 @@ fn public_payload(body: &SessionEventBody) -> serde_json::Value {
             serde_json::Value::Object(payload)
         }
         SessionEventBody::CheckinRemoved { check_in_id } => json!({ "checkInId": check_in_id }),
+        // The fills are operator-identifying, exactly as on the two arms above;
+        // the public page needs only that the entry changed, so its version
+        // keeps step with the server's. Named, not `..`, for the same reason.
+        SessionEventBody::CheckinEnriched {
+            check_in_id,
+            name: _,
+            location: _,
+            grid: _,
+            source: _,
+        } => json!({ "checkInId": check_in_id }),
         // The reorder's public projection IS the order list: list position is
         // public radio data. This arm projects the permutation only — a
         // `roster.reordered` frame carries no labels because it carries no
         // per-station data at all, not because labels are withheld. The
         // precedence labels reach observers on the check-in arms instead.
         SessionEventBody::RosterReordered { order } => json!({ "order": order }),
+        // The same order list as a reorder, for the same reason. `arranged` is
+        // an NCS fact: the public page has no reader for it, and the public
+        // snapshot does not carry it, so a reconnect could not recover it.
+        SessionEventBody::RosterArranged { order, arranged: _ } => json!({ "order": order }),
         // The worked-station cursor position IS public radio data: project ONLY
         // `checkInId`, nullable, never an actor or any other field.
         SessionEventBody::StationWorkedSet { check_in_id } => {
@@ -231,9 +255,8 @@ fn public_payload(body: &SessionEventBody) -> serde_json::Value {
         // its public projection is empty. Only the fact that a note changed would
         // ever be observable, and even that is withheld to `{}`.
         SessionEventBody::SessionNoteSet { .. } => json!({}),
-        // The token crosses because the public page's your-turn selector reads
-        // the mode: under worked-sink "next up" is the top of the unworked
-        // group, not the row after the cursor. A delta that dropped the token
+        // The token crosses so a public fold holds the mode its snapshot gave
+        // it, an order the viewer already sees. A delta that dropped the token
         // would overwrite the correct snapshot value with the frontend's
         // `manual` default on the very next toggle. The actor is still withheld
         // by the envelope.
@@ -247,12 +270,27 @@ fn public_payload(body: &SessionEventBody) -> serde_json::Value {
         // `control.handed-off`'s `newNcsAccountId` is an OPERATOR
         // id — redacted to `{}` on the public wire. The public just needs "control
         // is active again," which the kind (and the folded controlState) conveys.
-        SessionEventBody::ControlHandedOff { .. } => json!({}),
+        // The stored `newNcsCallsign` names the same operator, and goes with it.
+        SessionEventBody::ControlHandedOff {
+            new_ncs_account_id: _,
+            new_ncs_callsign: _,
+        } => json!({}),
         // `station.blocked`'s `accountId` is a
         // participant/operator id — redacted to `{}` on the public wire. The public
         // sees only the accompanying `checkin.removed` roster effect, never WHO was
         // blocked.
         SessionEventBody::StationBlocked { .. } => json!({}),
+        // Roll-call outcomes are staff-console data, as `worked` is on the public
+        // snapshot, which carries no outcome either: projecting one here would
+        // need the snapshot widened too, or a reconnect forgets it.
+        SessionEventBody::StationOutcomeSet { .. } => json!({}),
+        // The cursor position IS public radio data, exactly as on the
+        // worked-set arm: `checkInId` only, present `null` on a clear.
+        SessionEventBody::CursorMoved { check_in_id } => json!({ "checkInId": check_in_id }),
+        // Outcomes and their history are staff-console data, and the public
+        // snapshot carries no round, so a reconnect could not recover one sent
+        // here. The browser folds the empty payload as an advancing no-op.
+        SessionEventBody::RoundStarted { .. } => json!({}),
     }
 }
 
@@ -293,6 +331,19 @@ pub(crate) enum ServerMessage {
         /// The lease expiry as an RFC 3339 string while held; `null` on release.
         expires_at: Option<String>,
     },
+    /// The next station after one commit, sent once after that commit's
+    /// events. Named `seq` on purpose: a client built before this frame folds
+    /// any unknown frame, and its fold drops a `seq` it has already applied,
+    /// which this one always is. Never a resume cursor and never folded.
+    #[serde(rename_all = "camelCase")]
+    Next {
+        /// The commit's last `seq`; a client keeps the frame with the highest.
+        seq: u64,
+        /// The check-in to call next; `null` when there is none.
+        next: Option<Uuid>,
+        /// Everyone has been called this round and nobody is being worked.
+        round_complete: bool,
+    },
 }
 
 impl ServerMessage {
@@ -301,6 +352,15 @@ impl ServerMessage {
     /// catch-up element (and the stored JSONB payload) exactly.
     pub(crate) fn event(event: &SessionEvent) -> Self {
         ServerMessage::Event(WireEvent::from_event(event))
+    }
+
+    /// Builds the owner `next` frame from a hub [`NextDelta`].
+    pub(crate) fn next(delta: &NextDelta) -> Self {
+        ServerMessage::Next {
+            seq: delta.seq,
+            next: delta.next,
+            round_complete: delta.round_complete,
+        }
     }
 
     /// Builds a `lock` frame from a hub [`LockDelta`]. The
@@ -331,6 +391,19 @@ pub(crate) enum PublicServerMessage {
     },
     /// One appended event delta, REDACTED — no `actorId`, no internal ids.
     Event(WireEvent),
+    /// The next station after one commit, as [`ServerMessage::Next`] but with
+    /// the roster's view order in place of `roundComplete`, which only the
+    /// console reads. The public stream carries no outcomes, so this order is
+    /// the only way a public page re-sinks a worked station between snapshots.
+    #[serde(rename_all = "camelCase")]
+    Next {
+        /// The commit's last `seq`; a client keeps the frame with the highest.
+        seq: u64,
+        /// The check-in to call next; `null` when there is none.
+        next: Option<Uuid>,
+        /// Every check-in id in the order a reload's snapshot would list them.
+        view_order: Vec<Uuid>,
+    },
 }
 
 impl PublicServerMessage {
@@ -338,17 +411,27 @@ impl PublicServerMessage {
     pub(crate) fn event(event: &SessionEvent) -> Self {
         PublicServerMessage::Event(WireEvent::from_event_public(event))
     }
+
+    /// Builds the public `next` frame from a hub [`NextDelta`].
+    pub(crate) fn next(delta: &NextDelta) -> Self {
+        PublicServerMessage::Next {
+            seq: delta.seq,
+            next: delta.next,
+            view_order: delta.view_order.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netroll_adapters::pg::net_sessions::{DefinitionSnapshot, NetSessionRow};
     use netroll_domain::callsign::parse_callsign;
     use netroll_domain::check_in::{CheckInSource, StayingStatus, parse_signal_report};
     use netroll_domain::event::SessionEventBody;
-    use netroll_domain::fold::{SessionLifecycle, replay};
+    use netroll_domain::fold::{SessionLifecycle, SessionState, StationOutcome, replay};
     use netroll_domain::net::connection::Via;
+    use netroll_domain::ports::live::{DefinitionSnapshot, NetSessionRow};
+    use serde_json::Value;
 
     fn checkin_event() -> SessionEvent {
         SessionEvent {
@@ -367,6 +450,7 @@ mod tests {
                 source: CheckInSource::Staff,
                 via: None,
                 relayed_by: None,
+                added_by_callsign: None,
             },
         }
     }
@@ -439,6 +523,7 @@ mod tests {
             actor_id: Some(Uuid::from_u128(100)),
             at: 1_700_000_000_000,
             body: SessionEventBody::SessionStarted {
+                ncs_callsign: None,
                 definition_id: Uuid::from_u128(7),
                 definition_version: 3,
             },
@@ -497,6 +582,62 @@ mod tests {
         );
     }
 
+    fn keys(v: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = v
+            .as_object()
+            .expect("a frame is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn a_next_delta() -> NextDelta {
+        NextDelta {
+            seq: 12,
+            next: Some(Uuid::from_u128(42)),
+            round_complete: false,
+            view_order: vec![Uuid::from_u128(42), Uuid::from_u128(41)],
+        }
+    }
+
+    #[test]
+    fn the_owner_next_frame_carries_seq_next_and_round_complete_only() {
+        let v = serde_json::to_value(ServerMessage::next(&a_next_delta())).expect("serializes");
+        assert_eq!(keys(&v), vec!["next", "roundComplete", "seq", "type"]);
+        assert_eq!(v["type"], "next");
+        assert_eq!(v["seq"], 12);
+        assert_eq!(v["next"], Uuid::from_u128(42).to_string());
+        assert_eq!(v["roundComplete"], false);
+    }
+
+    #[test]
+    fn the_public_next_frame_carries_seq_next_and_view_order_only() {
+        let v =
+            serde_json::to_value(PublicServerMessage::next(&a_next_delta())).expect("serializes");
+        assert_eq!(keys(&v), vec!["next", "seq", "type", "viewOrder"]);
+        assert_eq!(v["type"], "next");
+        assert_eq!(
+            v["viewOrder"],
+            json!([Uuid::from_u128(42), Uuid::from_u128(41)])
+        );
+    }
+
+    #[test]
+    fn a_next_frame_with_no_station_carries_a_present_null() {
+        let delta = NextDelta {
+            next: None,
+            round_complete: true,
+            ..a_next_delta()
+        };
+        let owner = serde_json::to_value(ServerMessage::next(&delta)).expect("serializes");
+        let public = serde_json::to_value(PublicServerMessage::next(&delta)).expect("serializes");
+        assert!(owner["next"].is_null() && keys(&owner).contains(&"next"));
+        assert_eq!(owner["roundComplete"], true);
+        assert!(public["next"].is_null() && keys(&public).contains(&"next"));
+    }
+
     #[test]
     fn a_release_lock_frame_carries_null_holder_and_expiry() {
         let delta = LockDelta {
@@ -510,6 +651,43 @@ mod tests {
         // "released" (holderCallsign === null ⇒ drop the lock slice entry).
         assert!(v["holderCallsign"].is_null());
         assert!(v["expiresAt"].is_null());
+    }
+
+    #[test]
+    fn the_owner_control_frames_carry_the_stored_ncs_callsign_and_the_public_frames_do_not() {
+        let frame = |seq: u64, body: SessionEventBody| SessionEvent {
+            seq,
+            actor_id: Some(Uuid::from_u128(100)),
+            at: 1_700_000_000_000,
+            body,
+        };
+        let started = frame(
+            1,
+            SessionEventBody::SessionStarted {
+                definition_id: Uuid::from_u128(7),
+                definition_version: 3,
+                ncs_callsign: Some(parse_callsign("W1AW").expect("valid")),
+            },
+        );
+        let handed = frame(
+            2,
+            SessionEventBody::ControlHandedOff {
+                new_ncs_account_id: Uuid::from_u128(5),
+                new_ncs_callsign: Some(parse_callsign("K0NEW").expect("valid")),
+            },
+        );
+
+        let owner = |event: &SessionEvent| {
+            serde_json::to_value(WireEvent::from_event(event)).expect("value")
+        };
+        assert_eq!(owner(&started)["payload"]["ncsCallsign"], "W1AW");
+        assert_eq!(owner(&handed)["payload"]["newNcsCallsign"], "K0NEW");
+
+        // An operator's callsign is an operator identity: the public frames carry neither.
+        for event in [&started, &handed] {
+            let public = serde_json::to_value(WireEvent::from_event_public(event)).expect("value");
+            assert_eq!(public["payload"], serde_json::json!({}));
+        }
     }
 
     #[test]
@@ -533,6 +711,7 @@ mod tests {
                 source: CheckInSource::SelfService,
                 via: None,
                 relayed_by: None,
+                added_by_callsign: None,
             },
         };
         let v = serde_json::to_value(WireEvent::from_event_public(&added)).expect("value");
@@ -586,6 +765,7 @@ mod tests {
                 source: CheckInSource::Staff,
                 via: None,
                 relayed_by: None,
+                added_by_callsign: None,
             },
         };
         let owner = serde_json::to_value(WireEvent::from_event(&added)).expect("value");
@@ -738,7 +918,7 @@ mod tests {
 
     #[test]
     fn public_roster_order_mode_set_carries_the_mode_and_nothing_else() {
-        // The public page's your-turn selector READS the mode, so a public delta
+        // The public fold holds the mode the snapshot gave it, so a public delta
         // that drops it overwrites the correct snapshot value with the
         // frontend's `manual` default. The token crosses; the actor does not.
         // `sessionReducer.test.ts` folds THIS payload.
@@ -794,6 +974,64 @@ mod tests {
         assert!(cv["payload"]["checkInId"].is_null());
     }
 
+    fn public_payload_of(body: SessionEventBody) -> serde_json::Value {
+        let event = SessionEvent {
+            seq: 8,
+            actor_id: Some(Uuid::from_u128(100)),
+            at: 1_700_000_000_000,
+            body,
+        };
+        let v = serde_json::to_value(WireEvent::from_event_public(&event)).expect("value");
+        assert!(
+            v.get("actorId").is_none(),
+            "no operator id on a public frame"
+        );
+        v["payload"].clone()
+    }
+
+    #[test]
+    fn public_cursor_moved_carries_exactly_the_check_in_id_present_null_on_a_clear() {
+        assert_eq!(
+            public_payload_of(SessionEventBody::CursorMoved {
+                check_in_id: Some(Uuid::from_u128(42)),
+            }),
+            json!({ "checkInId": Uuid::from_u128(42) })
+        );
+        assert_eq!(
+            public_payload_of(SessionEventBody::CursorMoved { check_in_id: None }),
+            json!({ "checkInId": null })
+        );
+    }
+
+    #[test]
+    fn public_round_started_is_an_empty_payload() {
+        for round in [0, 2, u32::MAX] {
+            assert_eq!(
+                public_payload_of(SessionEventBody::RoundStarted { round }),
+                json!({}),
+                "round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_station_outcome_set_is_an_empty_payload() {
+        for outcome in [
+            Some(StationOutcome::Worked),
+            Some(StationOutcome::NoAnswer { attempts: 2 }),
+            None,
+        ] {
+            assert_eq!(
+                public_payload_of(SessionEventBody::StationOutcomeSet {
+                    check_in_id: Uuid::from_u128(42),
+                    outcome,
+                }),
+                json!({}),
+                "outcome {outcome:?}"
+            );
+        }
+    }
+
     #[test]
     fn public_session_note_set_is_an_empty_payload() {
         // The net-note TEXT is operator-only/staff-private —
@@ -835,6 +1073,7 @@ mod tests {
             (SessionEventBody::NcsResumed, "ncs.resumed"),
             (
                 SessionEventBody::ControlHandedOff {
+                    new_ncs_callsign: None,
                     new_ncs_account_id: new_ncs,
                 },
                 "control.handed-off",
@@ -961,6 +1200,71 @@ mod tests {
         assert_eq!(v["payload"]["order"][0], Uuid::from_u128(43).to_string());
     }
 
+    fn arranged_event(arranged: bool) -> SessionEvent {
+        SessionEvent {
+            seq: 8,
+            actor_id: Some(Uuid::from_u128(100)),
+            at: 1_700_000_000_000,
+            body: SessionEventBody::RosterArranged {
+                order: vec![Uuid::from_u128(43), Uuid::from_u128(42)],
+                arranged,
+            },
+        }
+    }
+
+    #[test]
+    fn public_roster_arranged_carries_only_the_order_list() {
+        for arranged in [true, false] {
+            let event = arranged_event(arranged);
+            let v = serde_json::to_value(WireEvent::from_event_public(&event)).expect("value");
+            assert_eq!(v["kind"], "roster.arranged");
+            assert_eq!(
+                v["payload"],
+                json!({ "order": [Uuid::from_u128(43), Uuid::from_u128(42)] })
+            );
+            let raw = serde_json::to_string(&WireEvent::from_event_public(&event)).expect("string");
+            assert!(!raw.contains("actorId"), "no operator id: {raw}");
+        }
+    }
+
+    #[test]
+    fn owner_roster_arranged_carries_the_order_and_who_chose_it() {
+        for arranged in [true, false] {
+            let event = arranged_event(arranged);
+            let v = serde_json::to_value(WireEvent::from_event(&event)).expect("value");
+            assert_eq!(v["kind"], "roster.arranged");
+            assert_eq!(v["payload"], to_payload(&event.body));
+            assert_eq!(v["payload"]["arranged"], arranged);
+        }
+    }
+
+    #[test]
+    fn public_checkin_enriched_carries_exactly_the_check_in_id() {
+        // The fills are operator-identifying, as on the add and update arms;
+        // the public page needs only that the entry changed, for its version.
+        let payload = public_payload_of(SessionEventBody::CheckinEnriched {
+            check_in_id: Uuid::from_u128(42),
+            name: netroll_domain::check_in::parse_name("Fred Lloyd").expect("valid"),
+            location: netroll_domain::check_in::parse_location("Scottsdale, AZ").expect("valid"),
+            grid: Some(netroll_domain::profile::parse_grid("DM32af").expect("valid")),
+            source: netroll_domain::check_in::EnrichmentSource::Qrz,
+        });
+        let keys: Vec<&str> = payload
+            .as_object()
+            .expect("obj")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["checkInId"], "{payload}");
+        assert_eq!(payload["checkInId"], Uuid::from_u128(42).to_string());
+        for withheld in ["name", "location", "grid", "source"] {
+            assert!(
+                payload.get(withheld).is_none(),
+                "{withheld} leaked: {payload}"
+            );
+        }
+    }
+
     #[test]
     fn public_checkin_removed_is_a_bare_checkin_id_tombstone() {
         let removed = SessionEvent {
@@ -1050,9 +1354,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn snapshot_wraps_the_identical_summary_body_under_a_type_tag() {
-        let row = NetSessionRow {
+    fn live_row() -> NetSessionRow {
+        NetSessionRow {
             id: Uuid::from_u128(1),
             definition_id: Uuid::from_u128(7),
             definition_version: 3,
@@ -1091,13 +1394,19 @@ mod tests {
             last_seq: 1,
             created_at_millis: 1_700_000_000_000,
             updated_at_millis: 1_700_000_000_000,
-        };
+        }
+    }
+
+    #[test]
+    fn snapshot_wraps_the_identical_summary_body_under_a_type_tag() {
+        let row = live_row();
         let folded = replay(
             &[SessionEvent {
                 seq: 1,
                 actor_id: Some(Uuid::from_u128(100)),
                 at: 1_700_000_000_000,
                 body: SessionEventBody::SessionStarted {
+                    ncs_callsign: None,
                     definition_id: Uuid::from_u128(7),
                     definition_version: 3,
                 },
@@ -1123,6 +1432,175 @@ mod tests {
         assert_eq!(v["session"]["lifecycle"], "live");
         // The staff snapshot carries the viewer's own resolved role.
         assert_eq!(v["session"]["viewerRole"], "owner");
+    }
+
+    #[test]
+    fn the_owner_roster_carries_this_rounds_outcome_its_history_and_a_derived_worked() {
+        let id = Uuid::from_u128;
+        let add = |seq: u64, n: u128, call: &str| SessionEvent {
+            seq,
+            actor_id: Some(id(100)),
+            at: 1_700_000_000_000 + seq,
+            body: SessionEventBody::CheckinAdded {
+                check_in_id: id(n),
+                callsign: parse_callsign(call).expect("valid callsign"),
+                client_event_id: None,
+                signal_report: None,
+                staying: StayingStatus::InAndOut,
+                name: None,
+                location: None,
+                grid: None,
+                source: CheckInSource::Staff,
+                via: None,
+                relayed_by: None,
+                added_by_callsign: None,
+            },
+        };
+        let outcome = |seq: u64, n: u128, outcome: Option<StationOutcome>| SessionEvent {
+            seq,
+            actor_id: Some(id(100)),
+            at: 1_700_000_000_000 + seq,
+            body: SessionEventBody::StationOutcomeSet {
+                check_in_id: id(n),
+                outcome,
+            },
+        };
+        let mut folded = replay(
+            &[
+                SessionEvent {
+                    seq: 1,
+                    actor_id: Some(id(100)),
+                    at: 1_700_000_000_000,
+                    body: SessionEventBody::SessionStarted {
+                        ncs_callsign: None,
+                        definition_id: id(7),
+                        definition_version: 3,
+                    },
+                },
+                add(2, 42, "W1AW"),
+                add(3, 43, "K1ABC"),
+                add(4, 44, "N1XYZ"),
+                add(5, 45, "W2AAA"),
+                outcome(6, 42, Some(StationOutcome::NoAnswer { attempts: 2 })),
+                outcome(7, 43, Some(StationOutcome::Worked)),
+                outcome(8, 44, Some(StationOutcome::NoAnswer { attempts: 1 })),
+            ],
+            0,
+        );
+        // No command appends `round.started` yet, so history is placed directly,
+        // with the count that makes it a state the fold could reach (round 3).
+        folded.rounds_started = 2;
+        folded.roster[0].outcome_history = vec![
+            (1, StationOutcome::NoAnswer { attempts: 3 }),
+            (2, StationOutcome::NoAnswer { attempts: 1 }),
+        ];
+        folded.roster[2].outcome_history = vec![(1, StationOutcome::Worked)];
+        let summary = crate::http::net_sessions::build_summary(
+            &live_row(),
+            &folded,
+            netroll_domain::authz::Role::Owner,
+        );
+        let v = serde_json::to_value(&summary).expect("summary serializes");
+        let roster = v["roster"].as_array().expect("roster");
+        let facts: Vec<(&str, u64, bool, Value)> = roster
+            .iter()
+            .map(|entry| {
+                (
+                    entry["outcome"].as_str().expect("an outcome token"),
+                    entry["attempts"].as_u64().expect("attempts"),
+                    entry["worked"].as_bool().expect("worked"),
+                    entry["outcomeHistory"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            facts,
+            vec![
+                (
+                    "no-answer",
+                    2,
+                    false,
+                    json!([
+                        { "round": 1, "outcome": "no-answer", "attempts": 3 },
+                        { "round": 2, "outcome": "no-answer", "attempts": 1 },
+                    ])
+                ),
+                ("worked", 0, true, json!([])),
+                (
+                    "no-answer",
+                    1,
+                    true,
+                    json!([{ "round": 1, "outcome": "worked", "attempts": 0 }])
+                ),
+                ("none", 0, false, json!([])),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_owner_summary_carries_the_current_round() {
+        let started = replay(
+            &[SessionEvent {
+                seq: 1,
+                actor_id: Some(Uuid::from_u128(100)),
+                at: 1_700_000_000_000,
+                body: SessionEventBody::SessionStarted {
+                    ncs_callsign: None,
+                    definition_id: Uuid::from_u128(7),
+                    definition_version: 3,
+                },
+            }],
+            0,
+        );
+        let round_of = |folded: &SessionState| {
+            let summary = crate::http::net_sessions::build_summary(
+                &live_row(),
+                folded,
+                netroll_domain::authz::Role::Owner,
+            );
+            serde_json::to_value(&summary).expect("summary serializes")["round"].clone()
+        };
+        assert_eq!(round_of(&started), json!(1));
+        // No command appends `round.started` yet, so the count is placed directly.
+        let in_round_three = SessionState {
+            rounds_started: 2,
+            ..started
+        };
+        assert_eq!(round_of(&in_round_three), json!(3));
+    }
+
+    #[test]
+    fn the_owner_summary_carries_the_roll_seq_and_the_public_view_does_not() {
+        let folded = SessionState {
+            roll_seq: 17,
+            last_seq: 20,
+            ..replay(
+                &[SessionEvent {
+                    seq: 1,
+                    actor_id: Some(Uuid::from_u128(100)),
+                    at: 1_700_000_000_000,
+                    body: SessionEventBody::SessionStarted {
+                        ncs_callsign: None,
+                        definition_id: Uuid::from_u128(7),
+                        definition_version: 3,
+                    },
+                }],
+                0,
+            )
+        };
+        let summary = crate::http::net_sessions::build_summary(
+            &live_row(),
+            &folded,
+            netroll_domain::authz::Role::Owner,
+        );
+        let summary = serde_json::to_value(&summary).expect("summary serializes");
+        assert_eq!(summary["rollSeq"], json!(17));
+        let public = serde_json::to_value(crate::http::net_sessions::build_public_view(
+            &live_row(),
+            &folded,
+        ))
+        .expect("public view serializes");
+        assert!(public.get("rollSeq").is_none(), "the commands are NCS-only");
     }
 
     // --- `via` across BOTH sockets ------------------------------
@@ -1350,3 +1828,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fold_parity;

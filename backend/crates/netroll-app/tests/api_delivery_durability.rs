@@ -6,39 +6,44 @@
 //!
 //! Time is a test INPUT throughout: no test sleeps for a lease or a backoff.
 
+mod support;
+
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::StatusCode;
 use netroll_adapters::pg::delivery_jobs::DeliveryJobRepo;
-use netroll_adapters::pg::net_sessions::CloseOutcome;
 use netroll_app::delivery::MAX_CONCURRENT_DELIVERIES;
 use netroll_app::delivery_sweeper::{
     DELIVERY_JOB_RETENTION_MILLIS, DELIVERY_LEASE_MILLIS, MAX_JOB_ATTEMPTS, RecoveredCounts,
     RecoveryScope, SweptCounts, recover_interrupted_deliveries, recover_with_scope,
     retry_delay_millis, run_delivery_sweep_tick,
 };
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
+use netroll_app::http::rate_limit::SessionStartRateLimiter;
 use netroll_domain::egress::{Egress, EgressError, EgressRequest, EgressResponse};
+use netroll_domain::ports::delivery::DeliveryJobStore;
+use netroll_domain::ports::live::CloseOutcome;
 use netroll_domain::ports::{BoxFuture, MailError, Mailer, NetSummaryMail};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::sign_in_consent_callsign;
+use support::app::{TestApp, test_app_configured};
+use support::clock::wall_now_millis;
+use support::http::send_json;
+use support::log_capture;
+use support::nets::create_net;
+use support::staff::staff_every_recipient;
 use uuid::Uuid;
 
 // --- Capturing, gateable fake Mailer -----------------------------------------
 
-#[derive(Default)]
-struct CapturingMailer {
-    magic: Mutex<Vec<String>>,
+/// Accepts summaries, which the shared mailer refuses, and hands every other
+/// mail to it so the shared sign-in still finds its link.
+struct SummaryMailer {
+    sign_in_mail: Arc<dyn Mailer + Send + Sync>,
     /// Recipients of every summary the mailer actually accepted.
     summaries: Mutex<Vec<String>>,
     /// When set, every summary send parks on this gate AFTER signalling
@@ -46,16 +51,19 @@ struct CapturingMailer {
     /// aborts the task holding it.
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     entered: AtomicUsize,
+    /// When set, every summary send panics: an executor that dies mid-run.
+    panic_on_summary: std::sync::atomic::AtomicBool,
 }
 
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.magic
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("a magic link was sent")
-            .clone()
+impl SummaryMailer {
+    fn over(sign_in_mail: Arc<dyn Mailer + Send + Sync>) -> Self {
+        Self {
+            sign_in_mail,
+            summaries: Mutex::default(),
+            gate: Mutex::default(),
+            entered: AtomicUsize::new(0),
+            panic_on_summary: std::sync::atomic::AtomicBool::new(false),
+        }
     }
     fn recipients(&self) -> Vec<String> {
         self.summaries.lock().expect("lock").clone()
@@ -71,30 +79,27 @@ impl CapturingMailer {
     }
 }
 
-impl Mailer for CapturingMailer {
+impl Mailer for SummaryMailer {
     fn send_magic_link<'a>(
         &'a self,
-        _to: &'a str,
+        to: &'a str,
         link: &'a str,
     ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.magic.lock().expect("lock").push(link.to_owned());
-            Ok(())
-        })
+        self.sign_in_mail.send_magic_link(to, link)
     }
     fn send_email_change<'a>(
         &'a self,
-        _to: &'a str,
-        _link: &'a str,
+        to: &'a str,
+        link: &'a str,
     ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
+        self.sign_in_mail.send_email_change(to, link)
     }
     fn send_email_change_notice<'a>(
         &'a self,
-        _to: &'a str,
-        _new_email: &'a str,
+        to: &'a str,
+        new_email: &'a str,
     ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
+        self.sign_in_mail.send_email_change_notice(to, new_email)
     }
     fn send_net_summary<'a>(
         &'a self,
@@ -102,6 +107,9 @@ impl Mailer for CapturingMailer {
         _summary: &'a NetSummaryMail,
     ) -> BoxFuture<'a, Result<(), MailError>> {
         Box::pin(async move {
+            if self.panic_on_summary.load(Ordering::SeqCst) {
+                panic!("zz-executor-panic-payload");
+            }
             let gate = self.gate.lock().expect("lock").clone();
             if let Some(gate) = gate {
                 self.entered.fetch_add(1, Ordering::SeqCst);
@@ -232,20 +240,30 @@ fn header_value<'a>(req: &'a EgressRequest, name: &str) -> Option<&'a str> {
 const DISCORD_URL: &str = "https://discord.com/api/webhooks/1234567890/tok-abc";
 const WEBHOOK_URL: &str = "https://hooks.example.com/net";
 
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
+/// [`TestApp`] with a mailer that accepts summaries and a scripted egress.
+struct DeliveryApp {
+    app: TestApp,
+    mailer: Arc<SummaryMailer>,
     egress: Arc<FakeEgress>,
-    pool: PgPool,
 }
 
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
+impl Deref for DeliveryApp {
+    type Target = TestApp;
+
+    fn deref(&self) -> &TestApp {
+        &self.app
     }
-    fn jobs(&self) -> &DeliveryJobRepo {
-        &self.state.delivery_jobs
+}
+
+impl DerefMut for DeliveryApp {
+    fn deref_mut(&mut self) -> &mut TestApp {
+        &mut self.app
+    }
+}
+
+impl DeliveryApp {
+    fn jobs(&self) -> &(dyn DeliveryJobStore + Send + Sync) {
+        self.state.delivery.delivery_jobs.as_ref()
     }
     /// One sweep tick at `now` against the app's real (fake-backed) deliverer.
     async fn tick(&self, now_millis: u64) -> SweptCounts {
@@ -267,9 +285,10 @@ impl TestApp {
     /// Closes through the REPO, so nothing spawns a delivery task: the legs are
     /// planned and nothing has claimed them. Returns the close instant.
     async fn close_without_spawning(&self, session_id: Uuid) -> u64 {
-        let now = real_now_millis();
+        let now = wall_now_millis();
         let outcome = self
             .state
+            .live
             .net_sessions
             .close(session_id, now, None)
             .await
@@ -279,154 +298,35 @@ impl TestApp {
     }
 }
 
-async fn test_app_with(egress: Arc<FakeEgress>) -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-    let mailer = Arc::new(CapturingMailer::default());
-    let egress_dyn: Arc<dyn Egress + Send + Sync> = egress.clone();
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into())
-        .with_egress_for_tests(egress_dyn);
-    TestApp {
-        _container: container,
-        state,
-        mailer,
+async fn test_app_with(egress: Arc<FakeEgress>) -> DeliveryApp {
+    let mut summary_mailer = None;
+    let app = test_app_configured(|state| {
+        let mailer = Arc::new(SummaryMailer::over(state.delivery.mailer.clone()));
+        summary_mailer = Some(mailer.clone());
+        let mut state = state
+            .with_egress(egress.clone())
+            // The concurrency-ceiling test starts more sessions on one owner than
+            // the production burst allows; the start limit is not what it tests.
+            .with_session_start_limiter_for_tests(Arc::new(
+                SessionStartRateLimiter::with_burst_for_tests(64),
+            ));
+        state.delivery.mailer = mailer;
+        state
+    })
+    .await;
+    DeliveryApp {
+        app,
+        mailer: summary_mailer.expect("the app was configured"),
         egress,
-        pool,
     }
 }
 
-async fn test_app() -> TestApp {
+async fn test_app() -> DeliveryApp {
     test_app_with(FakeEgress::ok()).await
 }
 
-fn real_now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_millis() as u64
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(json!({
-            "title": "Sunday Traffic Net",
-            "connections": [
-                { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-            ],
-            "netCategory": "traffic",
-            "netType": "open"
-        })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("id").to_owned()
-}
-
 async fn set_delivery_config(app: &TestApp, cookie: &str, definition_id: &str, config: Value) {
+    staff_every_recipient(&app.pool, definition_id, &config).await;
     let (status, _) = send_json(
         app.router(),
         "PUT",
@@ -439,16 +339,8 @@ async fn set_delivery_config(app: &TestApp, cookie: &str, definition_id: &str, c
 }
 
 async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> Uuid {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    Uuid::parse_str(body["id"].as_str().expect("session id")).expect("uuid")
+    let id = support::nets::start_session(app, cookie, definition_id).await;
+    id.parse().expect("uuid")
 }
 
 /// An owner with one net whose delivery config is `config`, and one live
@@ -584,11 +476,11 @@ async fn an_email_delivery_aborted_in_flight_is_recovered_and_completed_by_a_lat
 
     // Before the lease passes, recovery sees nothing and a tick claims nothing:
     // the row still looks like a live attempt, which is the point of a lease.
-    let too_soon = real_now_millis();
+    let too_soon = wall_now_millis();
     assert_eq!(app.recover(too_soon).await, RecoveredCounts::default());
     assert_eq!(app.tick(too_soon).await.claimed, 0);
 
-    let later = real_now_millis() + DELIVERY_LEASE_MILLIS + 60_000;
+    let later = wall_now_millis() + DELIVERY_LEASE_MILLIS + 60_000;
     let recovered = app.recover(later).await;
     assert_eq!(recovered.released, 1, "an interrupted email leg is retried");
     assert_eq!(recovered.abandoned, 0);
@@ -737,7 +629,7 @@ async fn recovery_retries_an_interrupted_webhook_and_never_re_posts_an_interrupt
     assert!(handle.await.is_err_and(|e| e.is_cancelled()));
     app.egress.release();
 
-    let later = real_now_millis() + DELIVERY_LEASE_MILLIS + 60_000;
+    let later = wall_now_millis() + DELIVERY_LEASE_MILLIS + 60_000;
     let recovered = app.recover(later).await;
     assert_eq!(
         recovered,
@@ -1043,6 +935,37 @@ async fn an_unreplayable_log_terminates_every_leg_of_the_session_and_no_later_ti
 }
 
 #[tokio::test]
+async fn a_read_that_fails_without_being_permanent_ends_no_leg_of_the_session() {
+    let app = test_app().await;
+    let (_owner, _definition_id, session_id) = owner_net_and_session(
+        &app,
+        json!({ "emails": ["a@example.com"], "webhookUrl": WEBHOOK_URL }),
+    )
+    .await;
+    let closed_at = app.close_without_spawning(session_id).await;
+    sqlx::query(
+        "UPDATE net_sessions SET definition_snapshot =
+             jsonb_set(definition_snapshot, '{connections}', '\"not a list\"'::jsonb)
+          WHERE id = $1",
+    )
+    .bind(session_id)
+    .execute(&app.pool)
+    .await
+    .expect("plant a corrupt snapshot");
+
+    let tick = app.tick(closed_at).await;
+    assert_eq!(tick.claimed, 2);
+    assert_eq!(tick.settled.skipped, 0);
+    assert_eq!(tick.errored, 1);
+    // Still claimed, so recovery takes them up once the lease passes.
+    let legs = legs_of(&app.pool, session_id).await;
+    assert_eq!(states(&legs), vec!["pending", "pending"]);
+    assert!(legs.iter().all(|leg| leg.claimed));
+    assert!(app.mailer.recipients().is_empty());
+    assert!(app.egress.requests().is_empty());
+}
+
+#[tokio::test]
 async fn a_permanently_rejected_webhook_is_failed_and_never_reclaimed() {
     let app = test_app_with(FakeEgress::always(400)).await;
     let (_owner, _definition_id, session_id) =
@@ -1334,6 +1257,124 @@ async fn a_failing_leg_moves_its_row_while_a_failing_tick_returns_its_own_error(
     );
 }
 
+#[tokio::test]
+async fn a_claim_with_no_email_leg_does_not_depend_on_the_staff_read() {
+    // Who may receive the summary is a question about addresses. A claim that
+    // holds only a webhook leg has none to ask it about, so a failure of that
+    // read is not its failure. The grants table is renamed away to make the
+    // read fail the only way a test can: nothing else on this path names it.
+    let app = test_app().await;
+    let (_owner, _definition_id, session_id) =
+        owner_net_and_session(&app, json!({ "emails": [], "webhookUrl": WEBHOOK_URL })).await;
+    let closed_at = app.close_without_spawning(session_id).await;
+    assert_eq!(
+        legs_of(&app.pool, session_id)
+            .await
+            .iter()
+            .map(|l| l.destination.as_str())
+            .collect::<Vec<_>>(),
+        vec!["webhook"]
+    );
+    sqlx::query("ALTER TABLE net_session_roles RENAME TO net_session_roles_unreadable")
+        .execute(&app.pool)
+        .await
+        .expect("make the staff read fail");
+
+    let counts = app.tick(closed_at).await;
+
+    assert_eq!(counts.errored, 0);
+    assert_eq!(counts.settled.succeeded, 1);
+    assert_eq!(app.egress.attempts_to("hooks.example.com").len(), 1);
+    assert_eq!(
+        states(&legs_of(&app.pool, session_id).await),
+        vec!["succeeded"]
+    );
+}
+
+#[tokio::test]
+async fn a_claim_with_an_email_leg_still_fails_whole_when_the_staff_read_fails() {
+    // The other side: with an address to decide, the read is needed, and its
+    // failure propagates rather than mailing an address nobody checked.
+    let app = test_app().await;
+    let (_owner, _definition_id, session_id) = owner_net_and_session(
+        &app,
+        json!({ "emails": ["log@example.com"], "webhookUrl": WEBHOOK_URL }),
+    )
+    .await;
+    let closed_at = app.close_without_spawning(session_id).await;
+    sqlx::query("ALTER TABLE net_session_roles RENAME TO net_session_roles_unreadable")
+        .execute(&app.pool)
+        .await
+        .expect("make the staff read fail");
+
+    let capture = log_capture::LogCapture::start();
+    let counts = app.tick(closed_at).await;
+
+    assert_eq!(counts.errored, 1);
+    // the executor's storage arm names itself and its class.
+    let lines = capture.with_field(tracing::Level::ERROR, "loop", "delivery-executor");
+    assert_eq!(
+        lines.len(),
+        1,
+        "one line for the one failed executor: {lines:#?}"
+    );
+    assert_eq!(lines[0].field("class"), Some("query"));
+    assert_eq!(lines[0].field("sqlstate"), Some("42P01"));
+    let leaked: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| {
+            event.target.starts_with("netroll")
+                && (event.message.contains("net_session_roles")
+                    || event
+                        .fields
+                        .values()
+                        .any(|v| v.contains("net_session_roles")))
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "Postgres's message reached the log: {leaked:#?}"
+    );
+    assert!(app.mailer.recipients().is_empty());
+    assert!(
+        legs_of(&app.pool, session_id)
+            .await
+            .iter()
+            .all(|l| l.state == "pending"),
+        "the legs stay owed"
+    );
+}
+
+/// an executor that panics is named, and its payload is not.
+#[tokio::test]
+async fn an_executor_that_panics_is_logged_as_panicked_without_its_payload() {
+    let app = test_app().await;
+    let (_owner, _definition_id, session_id) = owner_net_and_session(
+        &app,
+        json!({ "emails": ["log@example.com"], "webhookUrl": null }),
+    )
+    .await;
+    let closed_at = app.close_without_spawning(session_id).await;
+    app.mailer.panic_on_summary.store(true, Ordering::SeqCst);
+
+    let capture = log_capture::LogCapture::start();
+    let counts = app.tick(closed_at).await;
+
+    assert_eq!(counts.errored, 1);
+    let lines = capture.with_field(tracing::Level::ERROR, "loop", "delivery-executor");
+    assert_eq!(
+        lines.len(),
+        1,
+        "one line for the one dead executor: {lines:#?}"
+    );
+    assert_eq!(lines[0].field("class"), Some("panicked"));
+    assert!(
+        !capture.text().contains("zz-executor-panic-payload"),
+        "the panic payload reached the log"
+    );
+}
+
 // --- The table does not grow without a ceiling -------------------------
 
 #[tokio::test]
@@ -1365,4 +1406,180 @@ async fn terminal_rows_past_retention_are_pruned_by_the_tick_and_the_prune_is_id
         .tick(closed_at + DELIVERY_JOB_RETENTION_MILLIS + 2)
         .await;
     assert_eq!(again.pruned, 0, "idempotent");
+}
+
+/// A second net of `owner`'s mailing `address`, with one live session.
+async fn another_session_mailing(app: &TestApp, owner: &str, address: &str) -> Uuid {
+    let definition_id = create_net(app, owner).await;
+    set_delivery_config(
+        app,
+        owner,
+        &definition_id,
+        json!({ "emails": [address], "webhookUrl": null }),
+    )
+    .await;
+    start_session(app, owner, &definition_id).await
+}
+
+#[tokio::test]
+async fn a_cleared_address_spends_no_summary_budget() {
+    // A budget of two. The first close planned three addresses and two were
+    // cleared before the send, so it must spend one cell and leave one for the
+    // second close. The second close is what makes this independent of the
+    // order the legs are served in: were a cleared address to draw, the first
+    // close would empty the bucket whichever leg went first.
+    let mut app = test_app().await;
+    app.state = app.state.clone().with_summary_mail_cap(2);
+    let (owner, definition_id, session_id) = owner_net_and_session(
+        &app,
+        json!({
+            "emails": ["a-drop@example.com", "keep@example.com", "z-drop@example.com"],
+            "webhookUrl": null
+        }),
+    )
+    .await;
+    let closed_at = app.close_without_spawning(session_id).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &definition_id,
+        json!({ "emails": ["keep@example.com"], "webhookUrl": null }),
+    )
+    .await;
+
+    let counts = app.tick(closed_at).await;
+    assert_eq!(counts.settled.skipped, 2);
+    assert_eq!(counts.settled.failed, 0);
+    assert_eq!(counts.settled.succeeded, 1);
+
+    let next = another_session_mailing(&app, &owner, "next@example.com").await;
+    let next_closed_at = app.close_without_spawning(next).await;
+    let counts = app.tick(next_closed_at).await;
+    assert_eq!(
+        counts.settled.succeeded, 1,
+        "the first close spent one cell, so one is left for this recipient"
+    );
+    assert_eq!(counts.settled.failed, 0);
+    assert_eq!(
+        app.mailer.recipients(),
+        vec!["keep@example.com", "next@example.com"]
+    );
+}
+
+#[tokio::test]
+async fn a_recipient_made_ineligible_between_the_plan_and_the_send_is_skipped_and_draws_no_budget()
+{
+    // Eligibility is read per claim, not when the legs are planned: the close
+    // plans both legs while both addresses qualify, and only then does one
+    // account stop qualifying. A budget of two, with a second close, shows the
+    // skipped leg drew nothing whichever leg was served first.
+    let mut app = test_app().await;
+    app.state = app.state.clone().with_summary_mail_cap(2);
+    let (owner, _definition_id, session_id) = owner_net_and_session(
+        &app,
+        json!({ "emails": ["owner@example.com", "gone@example.com"], "webhookUrl": null }),
+    )
+    .await;
+    let closed_at = app.close_without_spawning(session_id).await;
+    sqlx::query("UPDATE accounts SET disabled_at = now() WHERE email = 'gone@example.com'")
+        .execute(&app.pool)
+        .await
+        .expect("disable the recipient after the plan");
+
+    let counts = app.tick(closed_at).await;
+    assert_eq!(counts.settled.skipped, 1);
+    assert_eq!(counts.settled.succeeded, 1);
+    assert_eq!(counts.settled.failed, 0);
+    assert_eq!(app.mailer.recipients(), vec!["owner@example.com"]);
+
+    let next = another_session_mailing(&app, &owner, "next@example.com").await;
+    let next_closed_at = app.close_without_spawning(next).await;
+    let counts = app.tick(next_closed_at).await;
+    assert_eq!(
+        counts.settled.succeeded, 1,
+        "the skipped leg drew no cell, so one is left for this recipient"
+    );
+}
+
+#[tokio::test]
+async fn a_first_claim_by_the_sweeper_under_a_spent_budget_is_refused_for_good() {
+    // The sweeper's own first claim of a leg nothing has claimed before (the
+    // close's delivery task never ran) is a first claim like any other: it
+    // draws, and a spent budget refuses it for good.
+    let mut app = test_app().await;
+    app.state = app.state.clone().with_summary_mail_cap(1);
+    let (owner, _definition_id, first) = owner_net_and_session(
+        &app,
+        json!({ "emails": ["first@example.com"], "webhookUrl": null }),
+    )
+    .await;
+    let first_closed_at = app.close_without_spawning(first).await;
+    let counts = app.tick(first_closed_at).await;
+    assert_eq!(counts.settled.succeeded, 1, "the one cell is spent");
+
+    let second = another_session_mailing(&app, &owner, "second@example.com").await;
+    let second_closed_at = app.close_without_spawning(second).await;
+    let counts = app.tick(second_closed_at).await;
+    assert_eq!(counts.claimed, 1);
+    assert_eq!(counts.settled.failed, 1, "refused on its first claim");
+    let refused = legs_of(&app.pool, second).await;
+    assert_eq!(states(&refused), vec!["failed"]);
+    assert_eq!(
+        refused[0].attempts, 1,
+        "the claim that refused it was its first"
+    );
+    assert_eq!(app.mailer.recipients(), vec!["first@example.com"]);
+
+    let later = app.tick(second_closed_at + 24 * 60 * 60 * 1000).await;
+    assert_eq!(later.claimed, 0, "a refused recipient is never retried");
+    assert_eq!(app.mailer.recipients(), vec!["first@example.com"]);
+}
+
+#[tokio::test]
+async fn a_leg_whose_first_claim_died_before_the_send_is_retried_without_drawing() {
+    // The known bound of counting a leg's claims as its admission: a re-claim
+    // draws nothing even when the claim before it died before the email step
+    // and so never drew. Here that claim is the process killed between the
+    // claim and the send; its lease lapses, recovery releases the leg, and the
+    // next tick re-claims it. The budget is already spent, so only a re-claim
+    // that skips the draw can send it: at most one unmetered send per leg.
+    let mut app = test_app().await;
+    app.state = app.state.clone().with_summary_mail_cap(1);
+    let (owner, _definition_id, first) = owner_net_and_session(
+        &app,
+        json!({ "emails": ["first@example.com"], "webhookUrl": null }),
+    )
+    .await;
+    let first_closed_at = app.close_without_spawning(first).await;
+    assert_eq!(
+        app.tick(first_closed_at).await.settled.succeeded,
+        1,
+        "the one cell is spent"
+    );
+
+    let orphan = another_session_mailing(&app, &owner, "orphan@example.com").await;
+    let closed_at = app.close_without_spawning(orphan).await;
+    let claimed = app
+        .jobs()
+        .claim_session(orphan, closed_at, DELIVERY_LEASE_MILLIS)
+        .await
+        .expect("claim the leg");
+    assert_eq!(claimed.len(), 1, "claimed, and then the process died");
+    assert_eq!(app.mailer.recipients(), vec!["first@example.com"]);
+
+    let later = closed_at + DELIVERY_LEASE_MILLIS + 60_000;
+    let counts = app.tick(later).await;
+    assert_eq!(
+        counts.recovered.released, 1,
+        "recovery released the dead claim"
+    );
+    assert_eq!(counts.claimed, 1, "and the same tick claimed it again");
+    let legs = legs_of(&app.pool, orphan).await;
+    assert_eq!(states(&legs), vec!["succeeded"]);
+    assert_eq!(legs[0].attempts, 2, "the send rode the second claim");
+    assert_eq!(
+        app.mailer.recipients(),
+        vec!["first@example.com", "orphan@example.com"],
+        "sent on a spent budget: the re-claim drew nothing"
+    );
 }

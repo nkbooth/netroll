@@ -6,36 +6,21 @@
 //! ⚠️ A NEW `.sql` FILE DOES NOT REBUILD THIS BINARY — `sqlx::migrate!` creates
 //! no dependency edge on the directory — so touch this file first.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 /// The one migration whose indexes may be plain-form: it runs against an empty
@@ -301,7 +286,7 @@ fn a_concurrent_index_migration_is_non_transactional_and_alone_in_its_file() {
 
 #[tokio::test]
 async fn the_shape_critical_indexes_exist_and_are_valid_after_migrations() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     for index in SHAPE_CRITICAL_INDEXES {
         let live: i64 = sqlx::query_scalar(
@@ -324,7 +309,7 @@ async fn the_shape_critical_indexes_exist_and_are_valid_after_migrations() {
 
 #[tokio::test]
 async fn the_shape_critical_indexes_keep_their_shape() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     // Each index's load-bearing property. Losing any of these is a silent
     // correctness or performance regression, not a cosmetic difference — the
@@ -356,7 +341,7 @@ async fn the_shape_critical_indexes_keep_their_shape() {
 
 #[tokio::test]
 async fn migrations_leave_no_invalid_or_temporary_indexes() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     let invalid: Vec<String> = sqlx::query_scalar(INVALID_INDEX_DETECTION)
         .fetch_all(&pool)
@@ -383,7 +368,7 @@ async fn migrations_leave_no_invalid_or_temporary_indexes() {
 
 #[tokio::test]
 async fn the_documented_invalid_index_repair_actually_works() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     // Reproduce the failure mode this is about: a concurrent unique build that
     // cannot succeed. Each statement runs on its own execute() call — the

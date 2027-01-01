@@ -24,6 +24,8 @@
   --surface: #161B22;
   --surface-2: #1C232E;
   --border: #2A313C;
+  --control-border: #64748A;
+  --focus-ring: #2BC8DE;
   --text: #D6DEE8;
   --text-muted: #8592A3;
 
@@ -51,7 +53,8 @@
   --sync-text: #FF8A8E;
   --sync-fill: rgba(242,86,91,.12);
   --sync-border: #7A2E31;
-  --sync-solid: #F2565B;
+  /* Darkened from #F2565B: under --on-accent that measured 3.21:1; this is 4.80:1 (AA). */
+  --sync-solid: #D42B30;
 
   /* Connection status — net-paused */
   --pause-text: #A6B2C6;
@@ -133,6 +136,8 @@
   --surface: #FFFFFF;
   --surface-2: #F1F5F8;
   --border: #D3DCE3;
+  --control-border: #768392;
+  --focus-ring: #0B6E7D;
   --text: #16202B;
   --text-muted: #566574;
 
@@ -143,7 +148,7 @@
 
   /* Working-cursor coral */
   --cursor: #E8590C;
-  --cursor-ink: #B8460A;
+  --cursor-ink: #A33E08;
 
   /* Connection status — live (green on light: ratified hue rule) */
   --live-text: #1E6B2E;

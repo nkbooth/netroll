@@ -123,15 +123,16 @@ jobs:
 
             - uses: taiki-e/install-action@3f74d7c16a4242f1c95561e98edc25d36adb4375 # v2.87.12
               with:
-                  tool: cargo-cyclonedx
+                  tool: cargo-cyclonedx@0.5.9
 
             # No npm cache: a release build must not restore what a less
-            # trusted workflow on this repository could have written. zizmor
-            # assumes setup-node v5's implicit cache; this v4 pin has no
-            # `package-manager-cache` input and caches only when `cache:` is set.
-            - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v4.4.0 # zizmor: ignore[cache-poisoning]
+            # trusted workflow on this repository could have written. Said
+            # aloud because setup-node turns the cache on by itself when a
+            # package.json at the repository root names npm.
+            - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
               with:
                   node-version: 22
+                  package-manager-cache: false
 
             # One SBOM per workspace crate, written next to each Cargo.toml.
             # cargo-cyclonedx (0.5.9) has no --locked — the hash guard fails

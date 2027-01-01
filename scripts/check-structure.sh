@@ -10,16 +10,19 @@
 #
 #   cgnat         an address in 100.64/10 (the tailnet range), anywhere
 #   host-suffix   a dotted host ending .ts.net, .internal or .local, in any case,
-#                 anywhere, including inside a URL or after `user@`
+#                 anywhere, including inside a URL or after `user@`, unless the
+#                 allowlist names that whole host
 #   op-vault      a 1Password reference to any vault but the project's own
-#   rfc1918       a private IPv4 address in deploy/, .github/ or Markdown; tests
+#   rfc1918       a private IPv4 address in deploy/, .github/ or Markdown, unless
+#                 the allowlist names that block, prefix length included; tests
 #                 elsewhere use them as fixtures on purpose
 #   email         an address outside the reserved example domains and the allowlist
 #   ignore-files  .dockerignore and .containerignore are not identical regular files
 #
 # It does NOT catch a bare hostname, a club's data in a fixture or a person's
-# name: those have no shape, and are review's job. A class that misfires twice
-# is deleted rather than excepted.
+# name: those have no shape, and are review's job. A class that misfires on a
+# public name or a standard range gets that exact value in the allowlist, never
+# a pattern; one that keeps misfiring is deleted.
 #
 #   scripts/check-structure.sh                    the tracked worktree
 #   scripts/check-structure.sh --range <revs...>  lines ADDED by each commit in a
@@ -119,11 +122,15 @@ OP_RE='op:''//[^/[:space:]"'"'"'`]+/'
 ALLOWED_VAULTS=()
 ALLOWED_ADDRESSES=()
 ALLOWED_DOMAINS=()
+ALLOWED_BLOCKS=()
+ALLOWED_HOSTS=()
 while read -r class value _; do
     case "$class" in
-        op-vault | email) [[ -n "$value" ]] || { echo "error: '$class' with no value in $ALLOW" >&2; exit 2; } ;;&
+        op-vault | email | rfc1918 | host-suffix) [[ -n "$value" ]] || { echo "error: '$class' with no value in $ALLOW" >&2; exit 2; } ;;&
         op-vault) ALLOWED_VAULTS+=("$value") ;;
         email) if [[ "$value" == *@* ]]; then ALLOWED_ADDRESSES+=("${value,,}"); else ALLOWED_DOMAINS+=("${value,,}"); fi ;;
+        rfc1918) ALLOWED_BLOCKS+=("$value") ;;
+        host-suffix) ALLOWED_HOSTS+=("${value,,}") ;;
         "") ;;
         *) echo "error: unknown class '$class' in $ALLOW" >&2; exit 2 ;;
     esac
@@ -163,6 +170,30 @@ matches() {
     done
 }
 
+# As `matches`, for a body that must follow a `boundary` character or start the
+# string. A match's last character is searched again: it may be the boundary
+# the next one follows.
+bounded_matches() {
+    local rest=" $1" re="$2($3)" whole
+    MATCHES=()
+    while [[ "$rest" =~ $re ]]; do
+        whole="${BASH_REMATCH[0]}"
+        MATCHES+=("${BASH_REMATCH[1]}")
+        rest="${whole: -1}${rest#*"$whole"}"
+    done
+}
+
+shape_allowed() {
+    local class="$1" value="${2,,}" entry
+    local -a allowed=()
+    case "$class" in
+        rfc1918) allowed=("${ALLOWED_BLOCKS[@]}") ;;
+        host-suffix) allowed=("${ALLOWED_HOSTS[@]}") ;;
+    esac
+    for entry in "${allowed[@]}"; do [[ "$value" == "$entry" ]] && return 0; done
+    return 1
+}
+
 hits=0
 
 report() {
@@ -198,15 +229,18 @@ candidates() {
 # prefix itself from ever satisfying it. `nocase` as the sixth argument matches
 # the body in any case.
 shape_class() {
-    local class="$1" boundary="$2" body="$3" include="$4" exclude="$5" nocase="${6:-}" line_re line
-    if [[ -n "$boundary" ]]; then line_re="${PREFIX}(.*${boundary})?${body}"; else line_re="${PREFIX}.*${body}"; fi
-    candidates "$body" "$line_re" ${nocase:+-i}
+    local class="$1" boundary="$2" body="$3" include="$4" exclude="$5" nocase="${6:-}" line token
+    candidates "$body" "${PREFIX}(.*${boundary})?${body}" ${nocase:+-i}
     [[ -n "$nocase" ]] && shopt -s nocasematch
     while IFS= read -r line; do
         [[ -n "$include" && ! "$line" =~ $include ]] && continue
         [[ -n "$exclude" && "$line" =~ $exclude ]] && continue
-        content_of "$line"; matches "$CONTENT" "$body"
-        report "$line" "$class" "${MATCHES[0]%[^0-9A-Za-z]}"
+        content_of "$line"; bounded_matches "$CONTENT" "$boundary" "$body"
+        for token in "${MATCHES[@]}"; do
+            token="${token%[^0-9A-Za-z]}"
+            shape_allowed "$class" "$token" && continue
+            report "$line" "$class" "$token"
+        done
     done <"$WORK/candidates"
     shopt -u nocasematch
 }
@@ -268,7 +302,7 @@ shape_class cgnat '[^0-9.]' \
 shape_class host-suffix '[^-A-Za-z0-9_.*$]' \
     '([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+(ts\.net|internal|local)([^-A-Za-z0-9_]|$)' '' "$MINIFIED" nocase
 shape_class rfc1918 '[^0-9.]' \
-    '(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}' "$RFC1918_PATHS" "$MINIFIED"
+    '(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}(/[0-9]+)?' "$RFC1918_PATHS" "$MINIFIED"
 op_vaults
 emails
 ignore_files

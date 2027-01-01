@@ -29,7 +29,7 @@ a copy of the definition taken when it started, so your edit shows on the next s
 one on the air right now.
 
 - [Create a net](nets/create-a-net.md) describes every field on that page.
-- [Schedule a net](nets/schedule-a-net.md) covers the schedule and the upcoming list.
+- [Schedule a net](nets/schedule-a-net.md) covers the schedule and where the net is listed.
 - [Manage owners](nets/manage-owners.md) shows how to add a co-owner, so more than one person
   can fix things.
 

@@ -5,37 +5,22 @@
 //! started session outlives definition deletion, the opposite of
 //! `net_occurrences` — the cascading session FK, and the nullable posture.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_definition(pool: &PgPool) -> Uuid {
@@ -117,7 +102,7 @@ async fn insert_event(
 
 #[tokio::test]
 async fn both_tables_exist_with_required_columns() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     let session = insert_session(&pool, def).await;
 
@@ -143,7 +128,7 @@ async fn both_tables_exist_with_required_columns() {
 
 #[tokio::test]
 async fn unique_session_id_seq_rejects_duplicate_pair() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     let session = insert_session(&pool, def).await;
 
@@ -164,7 +149,7 @@ async fn unique_session_id_seq_rejects_duplicate_pair() {
 
 #[tokio::test]
 async fn definition_fk_is_non_cascading_so_a_session_outlives_definition_deletion() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     let session = insert_session(&pool, def).await;
 
@@ -189,7 +174,7 @@ async fn definition_fk_is_non_cascading_so_a_session_outlives_definition_deletio
 
 #[tokio::test]
 async fn deleting_a_session_cascades_its_events_away() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     let session = insert_session(&pool, def).await;
     insert_event(&pool, session, 1, None)
@@ -216,7 +201,7 @@ async fn deleting_a_session_cascades_its_events_away() {
 
 #[tokio::test]
 async fn actor_is_nullable_but_core_columns_are_not_null() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     let session = insert_session(&pool, def).await;
 

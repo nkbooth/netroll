@@ -2,13 +2,15 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! The Content-Security-Policy the app emits, checked against the frontend as
 //! built: `requirements()` derives what `dist/index.html` needs and
-//! `evaluate()` judges the policy as a browser would. `font-src`/`img-src` are
-//! asserted rather than derived, and `/docs` runs on a fixture. FAILS rather
-//! than skips when `dist/` is absent or stale — a green on no build proves nothing.
+//! `evaluate()` judges the policy as a browser would (`font-src`/`img-src`
+//! asserted, not derived; `/docs` on a fixture). Also the security headers on the
+//! composed router. FAILS, never skips, when `dist/` is absent or stale.
+
+mod support;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::Router;
@@ -20,14 +22,15 @@ use netroll_app::csp::{
     CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, CspHeader,
     PLAUSIBLE_DEFAULT_HOST, Policy, default_policy,
 };
-use netroll_app::http::{AppState, api_router};
+use netroll_app::http::api_router;
+use netroll_app::security_headers::with_security_headers;
+use netroll_app::state::AppState;
 use netroll_app::r#static::{avatar_router, spa_router};
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::mail::CapturingMailer;
+use support::repo_root::repo_root;
+use support::security_headers::assert_security_headers;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
@@ -39,10 +42,6 @@ const PUBLIC_BASE_URL: &str = "https://netroll.example";
 /// A self-hosted Plausible; the analytics origin in `connect-src` is derived
 /// from it.
 const PLAUSIBLE_HOST: &str = "https://analytics.example";
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
 
 fn modified_at(path: &Path) -> SystemTime {
     std::fs::metadata(path)
@@ -547,70 +546,24 @@ async fn a_csp_policy_override_replaces_the_derived_default_verbatim_on_the_wire
 // The API never sees it, proved against a real router on a real database.
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct SilentMailer {
-    sent: Mutex<Vec<String>>,
-}
-
-impl Mailer for SilentMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent.lock().expect("lock").push(to.to_owned());
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent.lock().expect("lock").push(to.to_owned());
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent.lock().expect("lock").push(to.to_owned());
-            Ok(())
-        })
-    }
-}
-
 /// A real API router over a real, migrated Postgres, plus the avatar
 /// directory the composition needs. Dropping it removes the directory.
 struct Harness {
-    _container: ContainerAsync<Postgres>,
+    _database: support::postgres::TestDatabase,
     state: AppState,
     avatars: PathBuf,
 }
 
 impl Harness {
     async fn start() -> Self {
-        let container = Postgres::default().start().await.expect("start postgres");
-        let host = container.get_host().await.expect("host");
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let database = support::postgres::migrated_database().await;
         let pool = PgPoolOptions::new()
-            .connect(&format!(
-                "postgres://postgres:postgres@{host}:{port}/postgres"
-            ))
+            .connect_with(database.connect_options())
             .await
             .expect("connect");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrate");
         let state = AppState::new(
             pool,
-            Arc::new(SilentMailer::default()),
+            Arc::new(CapturingMailer::default()),
             PUBLIC_BASE_URL.into(),
         )
         .with_app_config(app_config());
@@ -620,18 +573,20 @@ impl Harness {
         let avatars = std::env::temp_dir().join(format!("netroll-csp-avatars-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&avatars).unwrap();
         Self {
-            _container: container,
+            _database: database,
             state,
             avatars,
         }
     }
 
     /// `main.rs`'s composition minus the IP governors: API, avatars, then the
-    /// SPA fallback, in that order.
+    /// SPA fallback, in that order, all inside the security headers.
     fn app(&self, csp: &CspHeader) -> Router {
-        api_router(self.state.clone())
-            .merge(avatar_router(&self.avatars))
-            .merge(spa_router(&dist_dir(), csp))
+        with_security_headers(
+            api_router(self.state.clone())
+                .merge(avatar_router(&self.avatars))
+                .merge(spa_router(&dist_dir(), csp)),
+        )
     }
 }
 
@@ -679,17 +634,11 @@ async fn api_and_avatar_responses_carry_no_csp_while_the_shell_does() {
     assert_eq!(csp_values(&headers).len(), 1);
 }
 
-/// The upgrade is a `101` from the API router, which the layer never wraps —
-/// but the layer's content-type gate could not tell a `101` (no body, no
-/// `Content-Type`) from a `304` it deliberately stamps, so the composition is
-/// the only thing keeping the header off it. Proved over a real socket: only a
-/// real server performs the upgrade, `oneshot` refuses it before the handler.
-#[tokio::test]
-async fn the_websocket_upgrade_carries_no_csp_of_either_name() {
-    let harness = Harness::start().await;
+/// Performs a real WebSocket upgrade against `app` and returns the handshake's
+/// status and headers.
+async fn websocket_upgrade(app: Router) -> (StatusCode, HeaderMap) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr: SocketAddr = listener.local_addr().expect("local addr");
-    let app = harness.app(&csp_header(false));
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -706,11 +655,118 @@ async fn the_websocket_upgrade_carries_no_csp_of_either_name() {
         .await
         .expect("the handshake completes");
 
-    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-    assert_no_csp_of_either_name(response.headers(), "the WebSocket upgrade");
-
     drop(stream);
     server.abort();
+    (response.status(), response.headers().clone())
+}
+
+/// The upgrade is a `101` from the API router, which the CSP layer never wraps —
+/// but that layer's content-type gate could not tell a `101` (no body, no
+/// `Content-Type`) from a `304` it deliberately stamps, so the composition is
+/// the only thing keeping the header off it. Proved over a real socket: only a
+/// real server performs the upgrade, `oneshot` refuses it before the handler.
+#[tokio::test]
+async fn the_websocket_upgrade_carries_no_csp_of_either_name() {
+    let harness = Harness::start().await;
+
+    let (status, headers) = websocket_upgrade(harness.app(&csp_header(false))).await;
+
+    assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);
+    assert_no_csp_of_either_name(&headers, "the WebSocket upgrade");
+}
+
+#[tokio::test]
+async fn every_surface_of_the_composed_router_carries_both_security_headers() {
+    let harness = Harness::start().await;
+    let app = harness.app(&csp_header(false));
+
+    // The rows: a handler, a rejection, the session gate, axum's own 405, the
+    // SPA service's hits and the avatar service's miss (its hit is in
+    // api_avatar.rs). The rate limiters, the request deadline and the panic
+    // guard have no row here.
+    for (surface, method, path, expected, content_type) in [
+        (
+            "an API read",
+            "GET",
+            "/api/app-config",
+            200,
+            "application/json",
+        ),
+        (
+            "a refused query",
+            "GET",
+            "/api/discovery?band=nonsense",
+            400,
+            "application/problem+json",
+        ),
+        (
+            "the session gate",
+            "GET",
+            "/api/accounts/me",
+            401,
+            "application/problem+json",
+        ),
+        ("a wrong method", "DELETE", "/api/app-config", 405, ""),
+        ("the shell", "GET", "/", 200, "text/html"),
+        (
+            "a client route",
+            "GET",
+            "/nets/some-client-route",
+            200,
+            "text/html",
+        ),
+        ("a script", "GET", "/theme-init.js", 200, "text/javascript"),
+        ("a missing avatar", "GET", "/avatars/nobody.png", 404, ""),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), expected, "{surface}");
+        let served_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map_or("", |value| value.to_str().expect("ascii"));
+        assert!(
+            served_type.starts_with(content_type)
+                && served_type.is_empty() == content_type.is_empty(),
+            "{surface}: served as {served_type:?}"
+        );
+        assert_security_headers(response.headers(), surface);
+    }
+}
+
+#[tokio::test]
+async fn a_revalidated_shell_carries_both_security_headers_on_its_304() {
+    let harness = Harness::start().await;
+    let app = harness.app(&csp_header(false));
+    let (status, first, _) = get(app.clone(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let request = Request::get("/")
+        .header(
+            header::IF_MODIFIED_SINCE,
+            first.get(header::LAST_MODIFIED).expect("a validator"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_security_headers(response.headers(), "a 304");
+}
+
+#[tokio::test]
+async fn the_websocket_upgrade_carries_both_security_headers() {
+    let harness = Harness::start().await;
+
+    let (status, headers) = websocket_upgrade(harness.app(&csp_header(false))).await;
+
+    assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);
+    assert_security_headers(&headers, "the WebSocket upgrade");
 }
 
 /// There is no `/api` not-found fallback: an unmatched `/api/**` path falls

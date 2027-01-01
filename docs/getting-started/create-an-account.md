@@ -38,19 +38,25 @@ If you only want to watch, stop here and go straight to [join a net](join-a-net.
 
 Open the instance and choose **Sign in**. Enter your email address and request a link.
 
+![The Sign in to NetRoll card with n0xxx@example.com in the Email field and the Email me a sign-in link button](../assets/screenshots/create-an-account-step-1.png)
+
 NetRoll has no passwords. The same flow registers a new account and signs in an existing one,
 so there's no separate sign-up form to find.
 
 ### Step 2: Open the link
 
-Open the email and follow the link, in the same browser you requested it from.
+Open the email and follow the link, in the browser you want to be signed in to.
 
-The link is single-use and short-lived. Opening it verifies your email and signs you in. Nothing
-about your account is usable until you do.
+![The Almost there page a sign-in link opens, with its Sign in button](../assets/screenshots/create-an-account-step-2.png)
+
+The link is single-use and short-lived. It opens an **Almost there** page; choosing **Sign in**
+there verifies your email and signs you in. Nothing about your account is usable until you do.
 
 ### Step 3: Accept the terms
 
 On first sign-in you're asked to accept the terms. Consent is recorded with a timestamp.
+
+![The Before you check in card with both agreement boxes ticked and the Agree & continue button](../assets/screenshots/create-an-account-step-3.png)
 
 This gate is deliberate: actions that write to a net stay blocked until you pass it. You won't
 be asked again.
@@ -58,6 +64,13 @@ be asked again.
 ### Step 4: Reserve your callsign
 
 Go to **Profile** and enter your callsign.
+
+![The Warning banner saying no callsign is set, above the Profile page with N0XXX typed in the Callsign field beside Save callsign](../assets/screenshots/create-an-account-step-4.png)
+
+Until you do, every page of the app shows a **Warning** banner under the header: no callsign is set, so many
+features are unavailable. Its **your profile** link takes you to Profile; on Profile itself it
+moves focus to the callsign field. The banner cannot be dismissed, and it goes away as soon as
+your callsign is saved.
 
 NetRoll validates international formats and normalizes portable suffixes (`/P`, `/M`). A
 callsign another account already holds is rejected.
@@ -70,16 +83,22 @@ there first on this instance, nothing more.
 Set your display name, location, and Maidenhead grid while you're here. Your avatar defaults to
 Gravatar from your account email; upload one to override it.
 
+![The Display & location section of Profile filled in with Alex, Danbury, CT and grid FN31, with the Save profile button](../assets/screenshots/create-an-account-step-5.png)
+
 This matters more than it looks. **When staff log a check-in for you, your profile values
 override whatever the callbook lookup returns** — so this is how you control the way you appear
 in other operators' logs.
 
 ## Verify
 
-Open your profile. Your email shows as verified and your callsign is reserved.
+Open your profile. Your email address shows under **Email**, and your callsign is reserved.
+
+![Profile showing the reserved callsign N0XXX marked Valid format, self-asserted, and the account email n0xxx@example.com](../assets/screenshots/create-an-account-verify.png)
 
 Then open any live net. The **Check in** action is available rather than routing you back to
 callsign setup — that's the signal everything is in place.
+
+![A live net's page for a signed-in account with a callsign, with the Check in button available under the roster](../assets/screenshots/create-an-account-verify-check-in.png)
 
 ## Next steps
 

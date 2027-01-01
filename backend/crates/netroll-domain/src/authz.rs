@@ -241,6 +241,21 @@ pub fn owns_check_in(
     entry_source == CheckInSource::SelfService && entry_added_by == Some(acting)
 }
 
+/// Whether `acting` logged the roster entry described by `entry_source`/
+/// `entry_added_by` from a staff console: the object gate that lets a Relay
+/// correct Staying, Way in and Relayed by on a check-in it added itself.
+///
+/// `true` iff the entry is staff-sourced AND was added by the acting account.
+/// The capability half (the caller logs check-ins but cannot edit them) is the
+/// handler's; this is the ownership half, the staff twin of [`owns_check_in`].
+pub fn logged_check_in(
+    entry_source: CheckInSource,
+    entry_added_by: Option<Uuid>,
+    acting: Uuid,
+) -> bool {
+    entry_source == CheckInSource::Staff && entry_added_by == Some(acting)
+}
+
 /// Whether removing `removing` from `owner_account_ids` would leave the net
 /// with zero owners.
 ///
@@ -555,6 +570,24 @@ mod tests {
         assert!(!owns_check_in(CheckInSource::Staff, Some(me), me));
         // A self entry with no adder id (defensive) is unowned by anyone.
         assert!(!owns_check_in(CheckInSource::SelfService, None, me));
+    }
+
+    #[test]
+    fn logged_check_in_is_true_only_for_a_staff_entry_the_caller_added() {
+        let me = Uuid::now_v7();
+        let someone_else = Uuid::now_v7();
+
+        assert!(logged_check_in(CheckInSource::Staff, Some(me), me));
+        // Another operator's staff entry.
+        assert!(!logged_check_in(
+            CheckInSource::Staff,
+            Some(someone_else),
+            me
+        ));
+        // A station's own self entry, even one carrying my id, is not a staff log.
+        assert!(!logged_check_in(CheckInSource::SelfService, Some(me), me));
+        // An entry with no adder id is nobody's.
+        assert!(!logged_check_in(CheckInSource::Staff, None, me));
     }
 
     #[test]

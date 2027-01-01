@@ -8,6 +8,7 @@ import { RouterProvider, createMemoryRouter } from "react-router";
 import { StartNetControl } from "./StartNetControl";
 import { messageForProblemType } from "../../errors/problemMessages";
 import { expectNoAxeViolations } from "../../test/axe";
+import { jsonResponse } from "../../test/fetchStubs";
 
 // A session carries its ways IN, not one frequency. The fixtures
 // below reach the net on one HF connection unless a test says otherwise.
@@ -31,16 +32,6 @@ function hfWay(plannedFrequencyHz = 14_230_000) {
   };
 }
 
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
 
 const uuid = (n: number): string =>
   `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
@@ -154,4 +145,23 @@ describe("StartNetControl", () => {
     );
   });
 
+});
+
+// A refused or timed-out start must not leave the button pressed for good.
+describe("StartNetControl after a refusal", () => {
+  it("lets go of the start, so a second press sends again", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(409, { type: "/errors/forbidden", status: 409 }))
+      .mockResolvedValue(jsonResponse(201, summary()));
+    renderControl(fetchMock);
+
+    await user.click(screen.getByRole("button", { name: /start net/i }));
+    await screen.findByRole("alert");
+    await user.click(screen.getByRole("button", { name: /start net/i }));
+
+    expect(await screen.findByTestId("live-page")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

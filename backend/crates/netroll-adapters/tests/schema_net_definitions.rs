@@ -6,39 +6,24 @@
 //! The `account_id` CASCADE is what keeps a single `DELETE FROM accounts`
 //! unblocked.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_account(pool: &PgPool, email: &str) -> Uuid {
@@ -94,7 +79,7 @@ async fn insert_definition_with_token(pool: &PgPool, link_token: &str) -> Uuid {
 
 #[tokio::test]
 async fn definition_version_defaults_to_one_and_optionals_round_trip() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let id = insert_definition(&pool).await;
 
     let row = sqlx::query(
@@ -146,7 +131,7 @@ async fn definition_version_defaults_to_one_and_optionals_round_trip() {
 
 #[tokio::test]
 async fn visibility_defaults_to_listed_and_unlisted_round_trips() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     // An insert omitting `visibility` lands the column DEFAULT 'listed' (a
     // DB-level default; also backfills older rows).
     let id = insert_definition(&pool).await;
@@ -178,7 +163,7 @@ async fn visibility_defaults_to_listed_and_unlisted_round_trips() {
 
 #[tokio::test]
 async fn link_token_is_not_null_and_unique() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     insert_definition_with_token(&pool, "shared-token").await;
 
     // A second row with the SAME link_token violates the unique index.
@@ -220,7 +205,7 @@ async fn archived_at_is_nullable_and_defaults_to_null() {
     // The ownership-lifecycle soft-delete column. A
     // freshly inserted definition is active (archived_at IS NULL) and the
     // column accepts a timestamp on archival.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let id = insert_definition(&pool).await;
 
     let archived_at: Option<chrono::DateTime<chrono::Utc>> =
@@ -248,7 +233,7 @@ async fn archived_at_is_nullable_and_defaults_to_null() {
 
 #[tokio::test]
 async fn owner_link_has_a_composite_pk_rejecting_duplicate_owners() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "owner@example.com").await;
 
@@ -277,7 +262,7 @@ async fn owner_link_has_a_composite_pk_rejecting_duplicate_owners() {
 async fn deleting_the_account_cascades_the_owner_link_away() {
     // The account-deletion contract: a single DELETE FROM accounts must not
     // be blocked by this FK — it cascades.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "departing@example.com").await;
     sqlx::query(
@@ -317,7 +302,7 @@ async fn deleting_the_account_cascades_the_owner_link_away() {
 
 #[tokio::test]
 async fn deleting_the_definition_cascades_its_owner_links_away() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "owner2@example.com").await;
     sqlx::query(
@@ -350,7 +335,7 @@ async fn deleting_the_definition_cascades_its_owner_links_away() {
 
 #[tokio::test]
 async fn owner_link_requires_an_existing_definition_and_account() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "owner3@example.com").await;
 

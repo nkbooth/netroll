@@ -4,9 +4,12 @@
 //! withdrawal and erasure live elsewhere — this repo exposes no UPDATE or DELETE.
 
 use netroll_domain::consent::ConsentRecord;
+use netroll_domain::ports::identity::ConsentStore;
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::utc_from_millis;
 
 /// Postgres repository for `account_consents`.
@@ -59,5 +62,23 @@ impl ConsentRepo {
         .await?;
 
         Ok(rows.into_iter().map(|r| r.terms_version).collect())
+    }
+}
+
+impl ConsentStore for ConsentRepo {
+    fn record<'a>(
+        &'a self,
+        account_id: Uuid,
+        record: &'a ConsentRecord,
+    ) -> StorageFuture<'a, bool> {
+        Box::pin(async move { self.record(account_id, record).await.map_err(storage_error) })
+    }
+
+    fn consented_versions(&self, account_id: Uuid) -> StorageFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            self.consented_versions(account_id)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

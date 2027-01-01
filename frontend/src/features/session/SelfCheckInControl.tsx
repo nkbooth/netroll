@@ -10,6 +10,7 @@ import { ProblemError } from "../auth/authApi";
 import type { Account, Problem } from "../auth/authApi";
 import {
   addCheckIn as defaultAddCheckIn,
+  getPublicSession as defaultGetPublicSession,
   removeCheckIn as defaultRemoveCheckIn,
   updateCheckIn as defaultUpdateCheckIn,
 } from "./sessionApi";
@@ -29,7 +30,10 @@ import { tokens } from "../../ui/tokens/tokens";
  * optimistically self-checks-in (own callsign forced server-side, source=self)
  * via the shipped `addPending`/`clientEventId`/echo-reconcile seam;
  * - a viewer already checked in sees a staying toggle + a "Check out" button,
- * both acting on their OWN entry only (the server enforces ownership).
+ * both acting on their OWN entry only (the server enforces ownership). A
+ * staying toggle refused as stale (the entry moved: a late callbook fill, an
+ * edit by net control) refetches the public snapshot and retries once with the
+ * server's version; a second refusal is shown.
  *
  * The server re-checks EVERYTHING (verified email, callsign, ownership) — this
  * control is UX only; a forged request from an ungated account is refused.
@@ -69,6 +73,7 @@ export interface SelfCheckInControlProps {
   readonly addCheckInFn?: typeof defaultAddCheckIn;
   readonly updateCheckInFn?: typeof defaultUpdateCheckIn;
   readonly removeCheckInFn?: typeof defaultRemoveCheckIn;
+  readonly getPublicSessionFn?: typeof defaultGetPublicSession;
 }
 
 const wrapStyle: CSSProperties = {
@@ -116,6 +121,7 @@ export function SelfCheckInControl({
   addCheckInFn = defaultAddCheckIn,
   updateCheckInFn = defaultUpdateCheckIn,
   removeCheckInFn = defaultRemoveCheckIn,
+  getPublicSessionFn = defaultGetPublicSession,
 }: SelfCheckInControlProps): ReactElement {
   const navigate = useNavigate();
   const location = useLocation();
@@ -173,6 +179,25 @@ export function SelfCheckInControl({
     }
   };
 
+  /**
+   * The viewer's own entry's version after a fresh public snapshot reseeds the
+   * store (or the socket already folded past it); `null` when the snapshot
+   * cannot be read or the entry is gone.
+   */
+  const freshOwnVersion = async (checkInId: string): Promise<number | null> => {
+    // An unreadable snapshot leaves the original refusal standing, which is
+    // what the caller shows.
+    const snapshot = await getPublicSessionFn(sessionId).catch(() => null);
+    if (snapshot === null) {
+      return null;
+    }
+    store.getState().seedFromSnapshot(snapshot);
+    const own = store
+      .getState()
+      .session.roster.find((row) => row.checkInId === checkInId);
+    return own === undefined ? null : own.version;
+  };
+
   const toggleStaying = async (): Promise<void> => {
     const callsign = account?.callsign;
     if (ownCheckIn === null || callsign === null || callsign === undefined || busy) {
@@ -180,16 +205,33 @@ export function SelfCheckInControl({
     }
     const next: StayingStatus =
       ownCheckIn.staying === "staying-for-comments" ? "in-and-out" : "staying-for-comments";
+    const send = (expectedVersion: number): Promise<unknown> =>
+      updateCheckInFn(sessionId, ownCheckIn.checkInId, {
+        callsign,
+        staying: next,
+        expectedVersion,
+      });
     setBusy(true);
     setProblem(null);
     try {
-      await updateCheckInFn(sessionId, ownCheckIn.checkInId, {
-        callsign,
-        staying: next,
-        expectedVersion: ownCheckIn.version,
-      });
+      await send(ownCheckIn.version);
     } catch (error: unknown) {
-      setProblem(error instanceof ProblemError ? error.problem : undefined);
+      // A stale version means the entry moved under this page: a late
+      // callbook fill, or an edit by net control. The toggle is the
+      // participant's own single field, so their stated intent is retried
+      // ONCE against the server's version; a second refusal is shown.
+      const stale =
+        error instanceof ProblemError && error.problem.type === "/errors/stale-version";
+      const fresh = stale ? await freshOwnVersion(ownCheckIn.checkInId) : null;
+      if (fresh === null) {
+        setProblem(error instanceof ProblemError ? error.problem : undefined);
+        return;
+      }
+      try {
+        await send(fresh);
+      } catch (retryError: unknown) {
+        setProblem(retryError instanceof ProblemError ? retryError.problem : undefined);
+      }
     } finally {
       setBusy(false);
     }

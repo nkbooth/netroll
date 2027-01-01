@@ -8,7 +8,7 @@ the air right now or coming up.
 No account needed to look: the directory shows which nets are live and which are next, and
 every live net has a public roster you can watch as stations check in.
 
-![The NetRoll directory: nets on the air now and coming up](docs/assets/screenshots/directory.png)
+![The NetRoll directory: the net on the air now, then nets in the next hour, later today, tomorrow and this week, with the filters beside them](docs/assets/screenshots/directory.png)
 
 A repeater directory is only useful because everyone lists in the same one, and NetRoll's
 directory works the same way. A net listed on the public instance is findable by every ham who
@@ -19,18 +19,21 @@ If you run a net, check into nets, or want to find one, this is for you.
 ## What it does
 
 <!-- capabilities:start -->
-- A public directory of live and upcoming nets, filterable by name, band, mode, connection
-  kind and country.
+- A public directory of live and upcoming nets, in sections by when they run, filterable by
+  name, band, mode, connection kind, country, state, grid, category and net type.
 - Net definitions with one or more ways in: HF, repeater, EchoLink, AllStar, DMR, D-STAR, YSF,
   URF or another you name.
 - Schedules with recurrence that follows the net's own time zone through daylight-saving
   changes.
 - Live sessions with a shared roster, a working station and rounds, updated in every open
   browser as they happen.
+- A keyboard-first net control console: check a station in with its callsign and `Enter`, run
+  the roll call from the strip above it, and reach every other action from the same field.
 - Self check-in from a participant's own browser, marked as such on the roster.
 - Per-net roles: owner, net control, logger and relay, each with its own permissions.
-- Hand-off of net control to another operator, and a claim path when net control drops out.
-- Moderation of a session: check-ins can be hidden or removed by the people running it.
+- Hand-off of net control to another operator, and a take-control path when net control drops out.
+- Moderation of a session: net control can remove a station, and block the account behind a
+  self check-in.
 - CSV and ADIF export of the roster when a net closes.
 - On-close delivery by email, signed webhook or Discord.
 - QRZ callbook lookups, with credentials stored encrypted under an instance key.
@@ -39,7 +42,7 @@ If you run a net, check into nets, or want to find one, this is for you.
 - One container image plus PostgreSQL, self-hostable, serving its own documentation at `/docs`.
 <!-- capabilities:end -->
 
-![A live roster: stations checked in, the working station, and each station's way in](docs/assets/screenshots/live-roster.png)
+![The net control console mid-round: the working station and its decisions in the strip, the check-in field under it, and the roster with one station worked and one no answer](docs/assets/screenshots/live-roster.png)
 
 ## Self-hosting
 

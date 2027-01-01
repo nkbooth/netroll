@@ -16,7 +16,8 @@ use crate::middleware::session::CurrentAccount;
 
 use super::admin::PageQuery;
 use super::problem::ApiError;
-use super::{AppState, AppStrictQuery, rfc3339};
+use super::{AppStrictQuery, rfc3339};
+use crate::state::LiveState;
 
 /// One page of the caller's own check-in history (camelCase wire).
 ///
@@ -95,13 +96,13 @@ pub(super) struct CheckInHistoryItem {
 ///   extractor for an **unrecognised** parameter (`?limitt=5`), because
 ///   `PageQuery` is `#[serde(deny_unknown_fields)]` and this read is on the
 ///   *filtered* list. Its `detail` is
-///   user-facing: `ProfilePage.tsx:1200-1201` renders it verbatim.
+///   user-facing: `RecentCheckInsSection.tsx` renders it verbatim.
 pub(super) async fn list_check_in_history(
-    State(state): State<AppState>,
+    State(live): State<LiveState>,
     Extension(current): Extension<CurrentAccount>,
     AppStrictQuery(params): AppStrictQuery<PageQuery>,
 ) -> Result<Json<CheckInHistoryPageBody>, ApiError> {
-    let page = state
+    let page = live
         .session_events
         .self_check_ins_page(
             current.account_id,

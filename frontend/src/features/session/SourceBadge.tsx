@@ -15,8 +15,8 @@ import { tokens } from "../../ui/tokens/tokens";
  *
  * Two variants:
  * - `staff` (amber) — a check-in an operator logged through the staff
- * `LogCheckIn` write path. Every quick-add entry is staff-entered, since the
- * quick-add is the only producer.
+ * `LogCheckIn` write path. Every magic-bar check-in is staff-entered, since the
+ * magic bar is the only producer.
  * - `self` (cyan) — a participant self-check-in.
  *
  * Operator-console only: the public/account-less roster gets no badge, so
@@ -69,10 +69,8 @@ const chipStyle: CSSProperties = {
   borderRadius: "var(--rounded-full)",
   borderStyle: "solid",
   borderWidth: "1px",
-  fontSize: tokens.typography.microCaps.fontSize,
-  fontWeight: tokens.typography.microCaps.fontWeight,
-  letterSpacing: tokens.typography.microCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
 };
 
 export interface SourceBadgeProps {

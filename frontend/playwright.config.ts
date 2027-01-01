@@ -12,9 +12,8 @@ import { defineConfig, devices } from "@playwright/test";
  * the real fold/store/reconnect controller, real DOM) against the built SPA
  * served by `vite preview`. The transport is driven at the browser boundary via
  * Playwright's WebSocket + HTTP route mocking so the reconnect choreography is
- * exercised deterministically. Standing the full Rust-backend + Postgres +
- * magic-link-auth stack behind it (the server's own authoritative fold) is the
- * documented follow-up.
+ * exercised deterministically. The lane with nothing mocked, against the real
+ * server, is `playwright.smoke.config.ts`.
  */
 export default defineConfig({
   testDir: "./e2e",

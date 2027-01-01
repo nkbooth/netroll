@@ -3,7 +3,7 @@ title: "Troubleshoot self-hosting"
 description: "Fix a self-hosted NetRoll instance: containers that exit at boot, magic-link emails that never send, features returning 503, lost avatars, and blocked webhooks."
 docType: "troubleshooting"
 audience: ["self-hoster"]
-lastVerified: "2026-09-14"
+lastVerified: "2027-01-01"
 ---
 
 # Troubleshoot self-hosting
@@ -29,7 +29,11 @@ than a refusal to start.
 | Error mentions | Fix |
 |----------------|-----|
 | `DATABASE_URL` | Set a Postgres connection string. There is no fallback. |
-| `MAIL_FROM` | Set the From address. There is no fallback sender. |
+| `MAIL_FROM` | Set one valid From address. There is no fallback sender. |
+| `SMTP_HOST` must be set, or `SMTP_PORT` | Set both to your relay's host and port, the port a number from 1 to 65535. Neither has a fallback. |
+| `SMTP_HOST` is not `localhost` | If the relay is on loopback, write the host as `localhost`, a `127.x.x.x` address or `::1`, with no brackets and no trailing dot. Otherwise set `SMTP_USERNAME` and `SMTP_PASSWORD`. If the relay takes mail without a login and you trust the network to it, set `SMTP_ALLOW_PLAINTEXT=true` instead. |
+| `SMTP_PASSWORD` is set but `SMTP_USERNAME` is not | Set both, or neither. |
+| `SMTP_ALLOW_PLAINTEXT` must be | Use `true` or `false`. Unset is fine and means `false`. |
 | `PUBLIC_BASE_URL` | Set it to the public origin your proxy serves, as an `https://` URL. There is no fallback when unset. Plain `http://` is accepted only for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`); any other scheme, or an empty host, is refused. |
 | `PORT` | Use a number from 1 to 65535. `0` is refused because it would bind an ephemeral port. |
 | `STATIC_DIR` | Don't set it empty. The path must contain `index.html`. |
@@ -39,7 +43,9 @@ than a refusal to start.
 | `ADMIN_ACCOUNT_EMAILS` | Remove the blank or malformed entry — often a trailing comma. |
 | `AVATAR_DIR` | Give a writable path. The directory is created and probed at boot. |
 | `CSP_POLICY` | Don't set it empty, keep it to a single line of visible ASCII, and make sure it names at least one recognised CSP directive. Unset is fine — the app derives its own policy. |
-| `CSP_REPORT_ONLY` | Exactly `true` or `false`. Unset is fine and means enforce. |
+| `CSP_REPORT_ONLY` | Use `true` or `false`. Unset is fine and means enforce. |
+| `TRUSTED_PROXIES` | Remove the blank, malformed or too-wide entry the message names. |
+| Any other variable | The message says what value it wants; see the configuration reference. |
 
 **Verify:** `podman compose logs app` shows a clean start, and
 `curl -s http://localhost:8080/healthz` prints `{"status":"ok"}`.
@@ -52,9 +58,11 @@ See the [configuration reference](../reference/configuration.md).
 
 **Symptoms:** The instance runs, sign-in requests report success, no email arrives.
 
-**Cause:** The app validates `MAIL_FROM`'s presence at boot but can't validate that your relay
-accepts it. Sign-in is a magic link, so this makes the instance unusable even though it looks
-healthy.
+**Cause:** The app checks at boot that the relay host is set, that the port is a number from 1 to
+65535, and that `MAIL_FROM` is one address. It doesn't check that the host name is valid or that
+the login works, and it doesn't connect to the relay, so it can't tell whether the relay answers
+or accepts `MAIL_FROM`. Sign-in is a magic link, so this makes the instance unusable even though
+it looks healthy.
 
 **Fix:**
 
@@ -62,8 +70,11 @@ healthy.
 2. Confirm `SMTP_HOST` and `SMTP_PORT` reach your relay from inside the container.
 3. Confirm the relay is authorized to send as `MAIL_FROM`, and that the domain has SPF and DKIM
    for it.
-4. If the relay needs no authentication, leave `SMTP_USERNAME` empty. Setting it makes the app
-   attempt an AUTH exchange the relay may reject.
+4. With `SMTP_USERNAME` set, confirm the relay offers STARTTLS on `SMTP_PORT`, with a certificate
+   from a public CA for the name in `SMTP_HOST`. If either is missing, every send fails. If the relay needs no login, leave
+   `SMTP_USERNAME` and `SMTP_PASSWORD` empty; unless the relay is on loopback, that also needs
+   `SMTP_ALLOW_PLAINTEXT=true`. See
+   [Encryption and login](../reference/configuration.md#encryption-and-login).
 
 **Verify:** Request a magic link and confirm delivery, then follow it to sign in.
 
@@ -78,10 +89,74 @@ path, distinct from a boot error.
 
 **Fix:**
 
-- **QRZ credential endpoints:** set `KEK` to a base64-encoded 32 bytes. Once set, don't rotate
+- **Saving QRZ credentials:** set `KEK` to a base64-encoded 32 bytes. Once set, don't rotate
   it casually — credentials sealed under the old key become permanently undecryptable.
 
+If the body's `type` is `/errors/request-timeout`, the server took over 30 seconds to answer.
+`/errors/socket-limit` means too many live connections: 2,048 for the instance (1,536 for public
+live pages), or 64 from one client address. If every visitor hits the second, set
+[`TRUSTED_PROXIES`](../reference/configuration.md#trusted-proxies).
+
 **Verify:** The endpoint responds normally after a restart.
+
+---
+
+## Requests fail with 500 or 503 and the log names a class
+
+**Symptoms:** Requests answer `500 /errors/internal` or `503 /errors/storage-unavailable`, and the
+app log shows `request failed` lines.
+
+**Cause:** Each 500, and each `503 /errors/storage-unavailable`, leaves one `error` line. It
+carries:
+
+- `class`: the kind of fault. `pool-timeout`, `pool-closed`, `connection` and
+  `server-unavailable` mean the app could not get or keep a database connection: none was ready in
+  time, the pool was closed, the connection broke, or Postgres refused or ended it; these answer
+  503. `constraint`, `query`, `decode`, `not-found`, `protocol` and `other` are storage errors
+  that answer 500. `internal` and `panic` are failures in the app itself.
+- `route`: the route template, such as `/api/net-sessions/{id}/live`, never the requested path.
+- `method`: the HTTP method.
+- `sqlstate`: the Postgres error code, when the database answered with one.
+- `reason`: a fixed description, for `internal` and `panic` only.
+
+A background task that fails logs an `error` line with `loop` (for example `token-retention` or
+`delivery-executor`), `class` and `sqlstate`. The maintenance loops run again on their next tick.
+A maintenance tick that panics logs an `error` line with its `loop` and `class` as `panicked`, and
+that loop also runs its next tick. A `presence-monitor` line that carries `net_session_id` is about
+that one session: the tick went on to the others. If the database cannot be reached, the tick
+stops and logs one line without `net_session_id`, and the loop tries again on its next tick.
+
+A delivery started when a session closes is not a loop: its line also carries `net_session_id`,
+and the delivery sweep picks up what it left. A delivery run the sweep started that did not finish
+logs `class` as `panicked` or `cancelled`. A callbook lookup that did not finish logs the same two
+classes on a `warn` line.
+
+A live socket logs three kinds of line, each with `net_session_id`:
+
+- `warn`, "socket storage read failed": a database read for the socket failed. `class` and
+  `sqlstate` are the storage values above.
+- `info`, "socket transport failed": a send or receive on the connection failed. `class` is `io`
+  when the connection itself broke, such as a reset, and `protocol` otherwise, such as a
+  connection that ended without a close frame. This is usually a client going away, not a fault.
+- `info`, "socket fell behind; recovering from storage": `skipped` is the number of live messages
+  the socket missed before it caught up from the database.
+
+`protocol` therefore has two meanings. On an `error` or `warn` line it is the storage class: the
+database driver could not follow what the server sent. On the `info` transport line it is about
+the WebSocket connection, not the database.
+
+None of these lines carry row data, the database's error message, or a panic's text. Rust's own
+panic message, written to standard error beside a `panic` or `panicked` line, still can.
+
+**Fix:** For the reachability classes, check that the database is running and accepting
+connections. For `pool-timeout`, no connection was ready within `DATABASE_ACQUIRE_TIMEOUT_SECS`:
+either every pooled one stayed busy, so look for slow queries or size `DATABASE_MAX_CONNECTIONS`
+as the [configuration reference](../reference/configuration.md#database-pool) describes, or the
+database refused new connections, so check that it is running and not at its connection limit.
+For `constraint` or `query`, look the `sqlstate` up in the Postgres error-code list and report it
+with the `route`.
+
+**Verify:** The same request succeeds, and no new `request failed` line appears.
 
 ---
 
@@ -149,8 +224,10 @@ wrote.
 
 **Cause:** The container side of the port mapping doesn't equal `PORT`.
 
-**Fix:** Make them match. With `PORT=3000`, the mapping is `'8080:3000'`. If you change `PORT`,
-change the mapping too.
+**Fix:** Make them match. With `PORT=3000`, the mapping is `'127.0.0.1:8080:3000'`. If you
+change `PORT`, change the container side of the mapping too. Keep the `127.0.0.1:`: without it
+the port is published on every interface, and a client that reaches it directly can write its
+own forwarded headers.
 
 **Verify:** `curl -sI http://localhost:8080/` returns 200.
 
@@ -175,17 +252,17 @@ SSRF-guarded client, which is what makes it safe to let net owners type in a URL
 
 ---
 
-## Rate limits behave oddly across replicas
+## Live updates or rate limits behave oddly across replicas
 
-**Symptoms:** Limits appear looser than configured.
+**Symptoms:** Nets pause while net control is connected, viewers miss updates, or limits appear
+looser than configured.
 
-**Cause:** The rate limiter is in-app and per-process. Running multiple app replicas multiplies
-the effective limits, because each process counts independently.
+**Cause:** Live updates, edit locks, net control's heartbeat and the rate limits are kept in one
+process's memory. A second replica knows nothing of the first one's.
 
-**Fix:** Run a single app replica. NetRoll is designed for single-node operation at its expected
-load. If you need multiple replicas, expect the limits to scale with them.
+**Fix:** Run a single app replica. More than one is not supported.
 
-**Verify:** Limits behave as configured with one replica.
+**Verify:** With one replica, nets stay live and limits behave as configured.
 
 ---
 

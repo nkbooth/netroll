@@ -6,6 +6,7 @@
 //! All effects (time, persistence, transport) enter through port traits.
 
 pub mod admin;
+pub mod arrange;
 pub mod audit;
 pub mod auth;
 pub mod authz;
@@ -23,10 +24,11 @@ pub mod fold;
 pub mod lookup;
 pub mod model;
 pub mod net;
-/// The traits the domain needs from the outside world; adapters implement them.
+pub mod next_station;
 pub mod ports;
 pub mod profile;
 pub mod qrz;
+pub mod roll_call;
 pub mod session_sm;
 
 use core::time::Duration;

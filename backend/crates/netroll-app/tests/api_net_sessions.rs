@@ -1,87 +1,27 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for start/close/summary of a net session:
-//! real router, real Postgres (testcontainers), capturing fake mailer. Asserts
+//! real router, real Postgres (a database of its own), capturing fake mailer. Asserts
 //! status codes, problem+json `type` slugs, body values, and DB side-effects —
 //! never message prose (house TDD rule).
 
+mod support;
+
+use netroll_adapters::pg::accounts::AccountRepo;
+use netroll_adapters::pg::net_sessions::NetSessionRepo;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
 use netroll_app::presence_monitor::run_presence_monitor_tick;
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, Clock, MailError, Mailer};
+use netroll_domain::ports::Clock;
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::{account_id, reserve_callsign, sign_in_consent_callsign};
+use support::app::{TestApp, test_app};
+use support::http::send_raw;
 use tower::ServiceExt;
-
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
 
 /// A clock whose value the test drives between HTTP requests via a shared
 /// atomic — lets the clamp test script a backward wall-clock step.
@@ -95,44 +35,8 @@ impl Clock for HandleClock {
     }
 }
 
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
+/// [`send_raw`] with the media type added at `__contentType`, for the assertions
+/// on an error's shape: a problem body must carry the RFC 9457 type.
 async fn send_json(
     router: Router,
     method: &str,
@@ -140,102 +44,15 @@ async fn send_json(
     body: Option<Value>,
     cookie: Option<&str>,
 ) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let content_type = response
-        .headers()
+    let (status, headers, mut json) = send_raw(router, method, uri, body, cookie).await;
+    let content_type = headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let mut json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    // Surface the content-type to error-shape assertions without a second
-    // request: problem+json bodies must carry the RFC 9457 media type.
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
     if let Value::Object(ref mut map) = json {
-        map.insert("__contentType".into(), Value::String(content_type));
+        map.insert("__contentType".into(), content_type.into());
     }
     (status, json)
-}
-
-/// Signs in a fresh email, records consent, and reserves a callsign — the full
-/// gate an owner needs to create a net and start a session.
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
 }
 
 fn full_definition_json() -> Value {
@@ -809,7 +626,7 @@ async fn close_clamps_closed_at_to_started_at_under_a_backward_clock_step() {
     const STARTED: u64 = 1_700_000_000_000;
     let mut app = test_app().await;
     let handle = Arc::new(AtomicU64::new(STARTED));
-    app.state.clock = Arc::new(HandleClock {
+    app.state.runtime.clock = Arc::new(HandleClock {
         millis: handle.clone(),
     });
 
@@ -1464,7 +1281,7 @@ async fn adding_a_check_in_with_a_malformed_callsign_is_a_400_and_no_event() {
 
 // ---------------------------------------------------------------------------
 // The clientEventId seam turned ON end-to-end + idempotency on
-// (net_session_id, clientEventId). The optimistic quick-add's server backstop.
+// (net_session_id, clientEventId). The optimistic intake's server backstop.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1923,16 +1740,6 @@ async fn get_public_raw(app: &TestApp, session_id: &str) -> (StatusCode, String)
 
 // --- Presence, stall, handoff, claim, auto-close ----------------
 
-/// The account id (as a `Uuid`) reserved for a callsign — the handoff target id.
-async fn account_id_by_callsign(app: &TestApp, callsign: &str) -> uuid::Uuid {
-    // Callsigns are stored ASCII-uppercased (parse_callsign normalizes on write).
-    sqlx::query_scalar("SELECT id FROM accounts WHERE callsign = upper($1)")
-        .bind(callsign)
-        .fetch_one(&app.pool)
-        .await
-        .expect("account id by callsign")
-}
-
 /// The session id as a `Uuid` (for seeding presence / driving the monitor tick).
 fn session_uuid(session_id: &str) -> uuid::Uuid {
     session_id.parse().expect("session id is a uuid")
@@ -1942,9 +1749,9 @@ fn session_uuid(session_id: &str) -> uuid::Uuid {
 /// (no sleeps) — the injected-clock single-tick test seam.
 async fn tick_monitor(app: &TestApp, now_millis: u64) {
     run_presence_monitor_tick(
-        &app.state.net_sessions,
-        &app.state.hub,
-        &app.state.session_presence,
+        app.state.live.net_sessions.as_ref(),
+        &app.state.commit_publisher(),
+        &app.state.live.session_presence,
         now_millis,
         90_000,
         900_000,
@@ -1967,7 +1774,7 @@ async fn active_ncs_voluntarily_hands_off_to_a_qualified_target_keeping_the_stre
         grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
         StatusCode::OK
     );
-    let target_id = account_id_by_callsign(&app, "n1cck").await;
+    let target_id = account_id(&app.pool, "n1cck").await;
     let _ = target_cookie;
 
     let (status, body) = send_json(
@@ -2000,7 +1807,7 @@ async fn a_handoff_to_self_is_an_inert_no_op_with_no_event() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let session_id = fresh_live_session(&app, &owner).await;
-    let owner_id = account_id_by_callsign(&app, "w1aw").await;
+    let owner_id = account_id(&app.pool, "w1aw").await;
 
     let (status, body) = send_json(
         app.router(),
@@ -2026,7 +1833,7 @@ async fn a_handoff_to_an_unqualified_target_is_422_with_no_event() {
         grant_role(&app, &owner, &session_id, "n1ale", "relay").await,
         StatusCode::OK
     );
-    let target_id = account_id_by_callsign(&app, "n1ale").await;
+    let target_id = account_id(&app.pool, "n1ale").await;
 
     let (status, _body) = send_json(
         app.router(),
@@ -2052,7 +1859,7 @@ async fn a_handoff_by_a_non_active_ncs_is_403() {
         grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
         StatusCode::OK
     );
-    let target_id = account_id_by_callsign(&app, "w1aw").await;
+    let target_id = account_id(&app.pool, "w1aw").await;
 
     let (status, _body) = send_json(
         app.router(),
@@ -2127,7 +1934,7 @@ async fn a_logger_claims_a_stalled_session_and_the_net_returns_to_active_under_t
         grant_role(&app, &owner, &session_id, "n1cck", "logger").await,
         StatusCode::OK
     );
-    let logger_id = account_id_by_callsign(&app, "n1cck").await;
+    let logger_id = account_id(&app.pool, "n1cck").await;
 
     // The owner (active NCS) never beat presence → the first tick stalls the net.
     tick_monitor(&app, 1_000_000).await;
@@ -2254,7 +2061,7 @@ async fn a_returned_active_ncs_presence_resumes_a_stalled_net() {
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let session_id = fresh_live_session(&app, &owner).await;
     let sid = session_uuid(&session_id);
-    let owner_id = account_id_by_callsign(&app, "w1aw").await;
+    let owner_id = account_id(&app.pool, "w1aw").await;
 
     // Stall first (no presence).
     tick_monitor(&app, 1_000_000).await;
@@ -2262,6 +2069,7 @@ async fn a_returned_active_ncs_presence_resumes_a_stalled_net() {
 
     // The active NCS reconnects: a fresh heartbeat lands in the registry.
     app.state
+        .live
         .session_presence
         .heartbeat(sid, owner_id, 1_050_000);
     // The next tick (within the stall threshold of the fresh beat) resumes.
@@ -2289,10 +2097,10 @@ async fn the_stall_threshold_is_a_strict_boundary_not_stale_at_exactly_90s_stale
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let session_id = fresh_live_session(&app, &owner).await;
     let sid = session_uuid(&session_id);
-    let owner_id = account_id_by_callsign(&app, "w1aw").await;
+    let owner_id = account_id(&app.pool, "w1aw").await;
 
     // The starter's last heartbeat lands at t=0.
-    app.state.session_presence.heartbeat(sid, owner_id, 0);
+    app.state.live.session_presence.heartbeat(sid, owner_id, 0);
 
     // A tick at exactly the threshold (delta == 90_000) is NOT stale (strict >).
     tick_monitor(&app, 90_000).await;
@@ -2408,4 +2216,508 @@ async fn a_stored_snapshot_carrying_the_retired_flat_keys_still_decodes_and_rend
             .is_empty(),
         "the session renders from the connection set the snapshot carries"
     );
+}
+
+// --- Who closed the net -----------------------------------------------------
+
+async fn get_summary(app: &TestApp, cookie: &str, session_id: &str) -> Value {
+    let (status, body) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}"),
+        None,
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body
+}
+
+#[tokio::test]
+async fn the_owner_summary_names_the_operator_who_closed_the_net() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    let ncs = sign_in_consent_callsign(&app, "nc@example.com", "n1cck").await;
+    assert_eq!(
+        grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
+        StatusCode::OK
+    );
+
+    let (status, closed) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(&ncs),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    // The closer, not the owner: the event's actor, resolved to its callsign.
+    assert_eq!(closed["closedBy"], "N1CCK");
+    // An operator closed it: the automatic flag is present and false.
+    assert_eq!(closed.get("closedAutomatically"), Some(&json!(false)));
+    let reread = get_summary(&app, &owner, &session_id).await;
+    assert_eq!(reread["closedBy"], "N1CCK");
+    assert_eq!(reread.get("closedAutomatically"), Some(&json!(false)));
+}
+
+#[tokio::test]
+async fn the_owner_summary_does_not_call_a_close_automatic_when_its_operator_can_no_longer_be_named()
+ {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    let ncs = sign_in_consent_callsign(&app, "nc@example.com", "n1cck").await;
+    assert_eq!(
+        grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
+        StatusCode::OK
+    );
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(&ncs),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The closer deletes their account and the grace window passes: the
+    // event still names an actor, but no account answers for it.
+    let (status, _) = send_json(app.router(), "DELETE", "/api/accounts/me", None, Some(&ncs)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_millis(),
+    )
+    .expect("fits");
+    let finalized = AccountRepo::new(app.pool.clone())
+        .finalize_deletions(
+            now + 2 * netroll_domain::deletion::DELETION_GRACE_MILLIS,
+            netroll_domain::deletion::DELETION_GRACE_MILLIS,
+        )
+        .await
+        .expect("finalize");
+    assert_eq!(finalized, 1, "the closer's account is gone");
+
+    let summary = get_summary(&app, &owner, &session_id).await;
+    assert_eq!(summary["lifecycle"], "closed");
+    assert_eq!(summary.get("closedBy"), Some(&Value::Null));
+    assert_eq!(summary.get("closedAutomatically"), Some(&json!(false)));
+}
+
+#[tokio::test]
+async fn the_owner_summary_carries_a_present_null_closer_while_live_and_after_the_automatic_close()
+{
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+
+    let live = get_summary(&app, &owner, &session_id).await;
+    assert_eq!(live.get("closedBy"), Some(&Value::Null));
+    // Not closed is not "closed automatically".
+    assert_eq!(live.get("closedAutomatically"), Some(&json!(false)));
+
+    tick_monitor(&app, 1_000_000).await;
+    tick_monitor(&app, 1_000_000 + 900_000).await;
+    assert_eq!(event_count(&app, "session.closed").await, 1);
+    let closed = get_summary(&app, &owner, &session_id).await;
+    assert_eq!(closed["lifecycle"], "closed");
+    assert_eq!(closed.get("closedBy"), Some(&Value::Null));
+    assert_eq!(closed.get("closedAutomatically"), Some(&json!(true)));
+}
+
+#[tokio::test]
+async fn the_public_summary_never_carries_the_closer() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, public) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}/live"),
+        None,
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(public["lifecycle"], "closed");
+    assert!(
+        !public
+            .as_object()
+            .expect("an object")
+            .contains_key("closedBy")
+    );
+    assert!(
+        !public
+            .as_object()
+            .expect("an object")
+            .contains_key("closedAutomatically")
+    );
+}
+
+// --- The closed summary's net control: `activeNcsCallsign` ----------------
+
+/// Closes `session_id` as `cookie` and returns the close response body.
+async fn close_as(app: &TestApp, cookie: &str, session_id: &str) -> Value {
+    let (status, body) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body
+}
+
+#[tokio::test]
+async fn the_owner_summary_names_the_account_in_control_at_close_not_a_station_it_logged() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    // Net control's first logged station is someone else: the old derivation named it.
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/check-ins"),
+        Some(json!({ "callsign": "K0ABC" })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let closed = close_as(&app, &owner, &session_id).await;
+
+    assert_eq!(closed["activeNcsCallsign"], "W1AW");
+    let reread = get_summary(&app, &owner, &session_id).await;
+    assert_eq!(reread["activeNcsCallsign"], "W1AW");
+}
+
+#[tokio::test]
+async fn the_owner_summary_names_the_ncs_a_hand_off_left_in_control() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    let _ncs = sign_in_consent_callsign(&app, "nc@example.com", "n1cck").await;
+    assert_eq!(
+        grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
+        StatusCode::OK
+    );
+    let target_id = account_id(&app.pool, "n1cck").await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/handoff"),
+        Some(json!({ "targetAccountId": target_id })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The owner closes, but the NCS in control is the hand-off's target.
+    let closed = close_as(&app, &owner, &session_id).await;
+
+    assert_eq!(closed["activeNcsCallsign"], "N1CCK");
+    assert_eq!(
+        get_summary(&app, &owner, &session_id).await["activeNcsCallsign"],
+        "N1CCK"
+    );
+}
+
+#[tokio::test]
+async fn the_owner_summary_keeps_the_ncs_callsign_after_the_account_in_control_is_gone() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    let ncs = sign_in_consent_callsign(&app, "nc@example.com", "n1cck").await;
+    assert_eq!(
+        grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
+        StatusCode::OK
+    );
+    let target_id = account_id(&app.pool, "n1cck").await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/handoff"),
+        Some(json!({ "targetAccountId": target_id })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    close_as(&app, &owner, &session_id).await;
+
+    // The NCS deletes their account and the grace window passes: no callsign answers for it.
+    let (status, _) = send_json(app.router(), "DELETE", "/api/accounts/me", None, Some(&ncs)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_millis(),
+    )
+    .expect("fits");
+    let finalized = AccountRepo::new(app.pool.clone())
+        .finalize_deletions(
+            now + 2 * netroll_domain::deletion::DELETION_GRACE_MILLIS,
+            netroll_domain::deletion::DELETION_GRACE_MILLIS,
+        )
+        .await
+        .expect("finalize");
+    assert_eq!(finalized, 1);
+
+    // Stored on the hand-off, so the closed net still names who ran it.
+    let summary = get_summary(&app, &owner, &session_id).await;
+    assert_eq!(summary["activeNcsCallsign"], "N1CCK");
+}
+
+#[tokio::test]
+async fn the_public_summary_never_carries_the_ncs_callsign() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    close_as(&app, &owner, &session_id).await;
+
+    let (status, public) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}/live"),
+        None,
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let public = public.as_object().expect("an object");
+    assert!(!public.contains_key("activeNcsCallsign"));
+    // Nor any spelling of the callsign anywhere in the view: the closer and NCS is W1AW,
+    // who logged no station.
+    assert!(
+        !serde_json::to_string(public)
+            .expect("json")
+            .contains("W1AW")
+    );
+}
+
+#[tokio::test]
+async fn the_owner_summary_names_net_control_while_live_and_after_a_live_hand_off() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    assert_eq!(
+        get_summary(&app, &owner, &session_id).await["activeNcsCallsign"],
+        "W1AW"
+    );
+    let _ncs = sign_in_consent_callsign(&app, "nc@example.com", "n1cck").await;
+    assert_eq!(
+        grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
+        StatusCode::OK
+    );
+    let target_id = account_id(&app.pool, "n1cck").await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/handoff"),
+        Some(json!({ "targetAccountId": target_id })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        get_summary(&app, &owner, &session_id).await["activeNcsCallsign"],
+        "N1CCK"
+    );
+}
+
+#[tokio::test]
+async fn the_owner_summary_carries_a_present_null_ncs_when_nobody_took_control() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let (definition_id, _) = create_net(&app, &owner).await;
+    let definition = app
+        .state
+        .nets
+        .net_definitions
+        .find_by_id(definition_id.parse().expect("definition id is a uuid"))
+        .await
+        .expect("read the definition")
+        .expect("the definition exists");
+    // A start with no actor leaves the fold with no net control at all.
+    let netroll_domain::ports::live::StartOutcome::Started(row) =
+        NetSessionRepo::new(app.pool.clone())
+            .start(&definition, None, None, 1_700_000_000_000)
+            .await
+            .expect("start")
+    else {
+        panic!("the session starts");
+    };
+
+    let summary = get_summary(&app, &owner, &row.id.to_string()).await;
+
+    assert_eq!(summary.get("activeNcsAccountId"), Some(&Value::Null));
+    assert_eq!(summary.get("activeNcsCallsign"), Some(&Value::Null));
+}
+
+// --- `activeNcsCallsign` is stored on the control events, not read from the account ---
+
+#[tokio::test]
+async fn a_closed_net_keeps_the_starters_callsign_after_they_change_it() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    close_as(&app, &owner, &session_id).await;
+
+    reserve_callsign(&app, &owner, "k1new").await;
+
+    assert_eq!(
+        get_summary(&app, &owner, &session_id).await["activeNcsCallsign"],
+        "W1AW"
+    );
+}
+
+#[tokio::test]
+async fn a_claim_stores_the_claimers_callsign_and_the_close_keeps_it_through_a_rename() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    let logger = sign_in_consent_callsign(&app, "logger@example.com", "n1cck").await;
+    assert_eq!(
+        grant_role(&app, &owner, &session_id, "n1cck", "logger").await,
+        StatusCode::OK
+    );
+    tick_monitor(&app, 1_000_000).await;
+    assert_eq!(event_count(&app, "ncs.stalled").await, 1);
+    let (status, claimed) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/claim-control"),
+        None,
+        Some(&logger),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(claimed["activeNcsCallsign"], "N1CCK");
+    close_as(&app, &owner, &session_id).await;
+
+    reserve_callsign(&app, &logger, "k2abc").await;
+
+    assert_eq!(
+        get_summary(&app, &owner, &session_id).await["activeNcsCallsign"],
+        "N1CCK"
+    );
+}
+
+#[tokio::test]
+async fn a_start_that_stored_no_callsign_names_no_ncs_even_when_the_account_has_one_now() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let owner_id = account_id(&app.pool, "w1aw").await;
+    let (definition_id, _) = create_net(&app, &owner).await;
+    let definition = app
+        .state
+        .nets
+        .net_definitions
+        .find_by_id(definition_id.parse().expect("definition id is a uuid"))
+        .await
+        .expect("read the definition")
+        .expect("the definition exists");
+    // The shape every start written before the callsign was stored has: an actor, no callsign.
+    let netroll_domain::ports::live::StartOutcome::Started(row) =
+        NetSessionRepo::new(app.pool.clone())
+            .start(&definition, Some(owner_id), None, 1_700_000_000_000)
+            .await
+            .expect("start")
+    else {
+        panic!("the session starts");
+    };
+
+    let summary = get_summary(&app, &owner, &row.id.to_string()).await;
+
+    assert_eq!(summary["activeNcsAccountId"], owner_id.to_string());
+    assert_eq!(summary.get("activeNcsCallsign"), Some(&Value::Null));
+}
+
+#[tokio::test]
+async fn the_owner_log_carries_the_stored_ncs_callsigns_and_the_public_log_does_not() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_live_session(&app, &owner).await;
+    let _ncs = sign_in_consent_callsign(&app, "nc@example.com", "n1cck").await;
+    assert_eq!(
+        grant_role(&app, &owner, &session_id, "n1cck", "net-control").await,
+        StatusCode::OK
+    );
+    let target_id = account_id(&app.pool, "n1cck").await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/handoff"),
+        Some(json!({ "targetAccountId": target_id })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let payload_of = |events: &Value, kind: &str| -> Value {
+        events
+            .as_array()
+            .expect("events")
+            .iter()
+            .find(|event| event["kind"] == kind)
+            .unwrap_or_else(|| panic!("a {kind} event"))["payload"]
+            .clone()
+    };
+    let (status, owner_events) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}/events?since=0"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        payload_of(&owner_events, "session.started")["ncsCallsign"],
+        "W1AW"
+    );
+    assert_eq!(
+        payload_of(&owner_events, "control.handed-off")["newNcsCallsign"],
+        "N1CCK"
+    );
+
+    let (status, public_events) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}/live/events?since=0"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for kind in ["session.started", "control.handed-off"] {
+        let payload = payload_of(&public_events, kind);
+        let payload = payload.as_object().expect("payload");
+        assert!(!payload.contains_key("ncsCallsign"), "{kind}");
+        assert!(!payload.contains_key("newNcsCallsign"), "{kind}");
+    }
+    // No spelling of either callsign anywhere on the public log.
+    let public_text = serde_json::to_string(&public_events).expect("json");
+    assert!(!public_text.contains("W1AW") && !public_text.contains("N1CCK"));
 }

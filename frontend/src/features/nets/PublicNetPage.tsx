@@ -101,10 +101,8 @@ const specRowStyle: CSSProperties = {
 };
 
 const labelStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
 };
 

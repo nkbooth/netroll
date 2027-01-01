@@ -6,34 +6,34 @@
 //! retry with per-target isolation, the delivery-off no-op, and
 //! read-never-regenerate of the secret. Asserts state, bytes and counts.
 
+mod support;
+
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
+use axum::http::StatusCode;
+use netroll_app::delivery_sweeper::run_delivery_sweep_tick;
 use netroll_app::presence_monitor::run_presence_monitor_tick;
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
 use netroll_domain::egress::{Egress, EgressError, EgressRequest, EgressResponse};
 use netroll_domain::net::delivery::sign_webhook;
 use netroll_domain::ports::{BoxFuture, MailError, Mailer, NetSummaryMail};
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::sign_in_consent_callsign;
+use support::app::{TestApp, test_app_configured};
+use support::clock::wall_now_millis;
+use support::http::send_json;
+use support::nets::{create_net, start_session};
+use support::staff::staff_every_recipient;
 
 // --- Capturing fake Mailer --------------------------------------------------
 
-#[derive(Default)]
-struct CapturingMailer {
-    /// Sign-in links, so the harness can extract the magic-link token.
-    magic: Mutex<Vec<String>>,
+/// Accepts summaries, which the shared mailer refuses, and hands every other
+/// mail to it so the shared sign-in still finds its link.
+struct SummaryMailer {
+    sign_in_mail: Arc<dyn Mailer + Send + Sync>,
     /// Recorded net-summary sends as `(to, subject)`.
     summaries: Mutex<Vec<(String, String)>>,
     /// Addresses whose summary send always errors (the permanent-fail target).
@@ -44,14 +44,14 @@ struct CapturingMailer {
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.magic
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("a magic link was sent")
-            .clone()
+impl SummaryMailer {
+    fn over(sign_in_mail: Arc<dyn Mailer + Send + Sync>) -> Self {
+        Self {
+            sign_in_mail,
+            summaries: Mutex::default(),
+            fail: Mutex::default(),
+            gate: Mutex::default(),
+        }
     }
     fn summary_recipients(&self) -> Vec<String> {
         self.summaries
@@ -66,30 +66,27 @@ impl CapturingMailer {
     }
 }
 
-impl Mailer for CapturingMailer {
+impl Mailer for SummaryMailer {
     fn send_magic_link<'a>(
         &'a self,
-        _to: &'a str,
+        to: &'a str,
         link: &'a str,
     ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.magic.lock().expect("lock").push(link.to_owned());
-            Ok(())
-        })
+        self.sign_in_mail.send_magic_link(to, link)
     }
     fn send_email_change<'a>(
         &'a self,
-        _to: &'a str,
-        _link: &'a str,
+        to: &'a str,
+        link: &'a str,
     ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
+        self.sign_in_mail.send_email_change(to, link)
     }
     fn send_email_change_notice<'a>(
         &'a self,
-        _to: &'a str,
-        _new_email: &'a str,
+        to: &'a str,
+        new_email: &'a str,
     ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
+        self.sign_in_mail.send_email_change_notice(to, new_email)
     }
     fn send_net_summary<'a>(
         &'a self,
@@ -245,169 +242,50 @@ fn header_value<'a>(req: &'a EgressRequest, name: &str) -> Option<&'a str> {
 
 // --- Harness ----------------------------------------------------------------
 
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
+/// [`TestApp`] with a mailer that accepts summaries and a scripted egress.
+struct DeliveryApp {
+    app: TestApp,
+    mailer: Arc<SummaryMailer>,
     egress: Arc<FakeEgress>,
-    pool: PgPool,
 }
 
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
+impl Deref for DeliveryApp {
+    type Target = TestApp;
+
+    fn deref(&self) -> &TestApp {
+        &self.app
     }
 }
 
-async fn test_app() -> TestApp {
+impl DerefMut for DeliveryApp {
+    fn deref_mut(&mut self) -> &mut TestApp {
+        &mut self.app
+    }
+}
+
+async fn test_app() -> DeliveryApp {
     test_app_with_egress(FakeEgress::ok()).await
 }
 
-async fn test_app_with_egress(egress: Arc<FakeEgress>) -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let egress_dyn: Arc<dyn Egress + Send + Sync> = egress.clone();
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into())
-        .with_egress_for_tests(egress_dyn);
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        egress,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
-fn minimal_definition_json() -> Value {
-    json!({
-        "title": "Sunday Traffic Net",
-        "connections": [
-            { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-        ],
-        "netCategory": "traffic",
-        "netType": "open"
+async fn test_app_with_egress(egress: Arc<FakeEgress>) -> DeliveryApp {
+    let mut summary_mailer = None;
+    let app = test_app_configured(|state| {
+        let mailer = Arc::new(SummaryMailer::over(state.delivery.mailer.clone()));
+        summary_mailer = Some(mailer.clone());
+        let mut state = state.with_egress(egress.clone());
+        state.delivery.mailer = mailer;
+        state
     })
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(minimal_definition_json()),
-        Some(cookie),
-    )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("id").to_owned()
+    DeliveryApp {
+        app,
+        mailer: summary_mailer.expect("the app was configured"),
+        egress,
+    }
 }
 
 async fn set_delivery_config(app: &TestApp, cookie: &str, definition_id: &str, config: Value) {
+    staff_every_recipient(&app.pool, definition_id, &config).await;
     let (status, _) = send_json(
         app.router(),
         "PUT",
@@ -417,20 +295,6 @@ async fn set_delivery_config(app: &TestApp, cookie: &str, definition_id: &str, c
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-}
-
-/// Starts a live session for `definition_id` and returns its id.
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("session id").to_owned()
 }
 
 /// Checks a station in with a POPULATED Maidenhead grid and returns the grid as
@@ -493,9 +357,9 @@ async fn webhook_secret_in_db(app: &TestApp, definition_id: &str) -> Option<Stri
 /// real delivery service (the fake-backed one) — the no-sleep auto-close seam.
 async fn tick_monitor(app: &TestApp, now_millis: u64) {
     run_presence_monitor_tick(
-        &app.state.net_sessions,
-        &app.state.hub,
-        &app.state.session_presence,
+        app.state.live.net_sessions.as_ref(),
+        &app.state.commit_publisher(),
+        &app.state.live.session_presence,
         now_millis,
         90_000,
         900_000,
@@ -516,6 +380,18 @@ async fn eventually(check: impl Fn() -> bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("delivery effect not observed within the bounded wait");
+}
+
+/// The captured webhook POSTs, located POSITIVELY by URL. The egress seam is
+/// shared: a check-in's late callbook enrichment sends its lookup through the
+/// same fake, so "the first captured request" is no longer the webhook and
+/// "exactly one request" counts the lookup too.
+fn webhook_posts(app: &DeliveryApp) -> Vec<EgressRequest> {
+    app.egress
+        .attempts_to("hooks.example.com")
+        .into_iter()
+        .map(|(req, _)| req)
+        .collect()
 }
 
 /// Waits until every delivery leg planned for `session_id` has left `pending`
@@ -639,9 +515,9 @@ async fn close_posts_a_webhook_whose_signature_reverifies_against_the_stored_sec
         close_session(&app, &owner, &session_id).await,
         StatusCode::OK
     );
-    eventually(|| !app.egress.requests().is_empty()).await;
+    eventually(|| !webhook_posts(&app).is_empty()).await;
 
-    let requests = app.egress.requests();
+    let requests = webhook_posts(&app);
     assert_eq!(requests.len(), 1, "exactly one webhook POST");
     let req = &requests[0];
     assert_eq!(req.url, "https://hooks.example.com/net");
@@ -764,8 +640,8 @@ async fn the_webhook_labels_each_station_with_the_frequency_it_was_worked_on_whi
         close_session(&app, &owner, &session_id).await,
         StatusCode::OK
     );
-    eventually(|| !app.egress.requests().is_empty()).await;
-    let requests = app.egress.requests();
+    eventually(|| !webhook_posts(&app).is_empty()).await;
+    let requests = webhook_posts(&app);
     assert_eq!(requests.len(), 1, "exactly one webhook POST");
     let body = requests[0]
         .body
@@ -1084,6 +960,34 @@ async fn a_discord_only_net_delivers_a_formatted_embed_to_the_configured_url() {
              `{station_value}` appears: {rendered}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_announcement_links_to_the_instance_that_sent_it() {
+    let mut app = test_app().await;
+    app.state.runtime.public_base_url = "https://nets.example.org".into();
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &definition_id,
+        json!({ "emails": [], "webhookUrl": null, "discordWebhookUrl": DISCORD_URL }),
+    )
+    .await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+
+    assert_eq!(
+        close_session(&app, &owner, &session_id).await,
+        StatusCode::OK
+    );
+    eventually(|| !app.egress.attempts_to("discord.com").is_empty()).await;
+
+    let embed = sole_embed(&app.egress.attempts_to("discord.com")[0].0);
+    assert_eq!(
+        embed["url"],
+        format!("https://nets.example.org/live/{session_id}")
+    );
 }
 
 #[tokio::test]
@@ -1456,4 +1360,653 @@ async fn a_permanently_failing_webhook_does_not_suppress_the_email_or_the_announ
         1,
         "the announcement delivered despite the generic webhook failing"
     );
+}
+
+// --- The instance-wide summary-mail budget ----------------------------------
+
+/// The app with its summary-mail budget pinned to `sends_per_hour`, so the
+/// budget is reachable with a handful of recipients.
+async fn test_app_with_summary_cap(sends_per_hour: u32) -> DeliveryApp {
+    let mut app = test_app().await;
+    app.state = app.state.clone().with_summary_mail_cap(sends_per_hour);
+    app
+}
+
+/// How many of `session_id`'s email legs sit in `state`.
+async fn email_legs_in(app: &TestApp, session_id: &str, state: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM net_delivery_jobs
+          WHERE session_id = $1::uuid AND destination = 'email' AND state = $2",
+    )
+    .bind(session_id)
+    .bind(state)
+    .fetch_one(&app.pool)
+    .await
+    .expect("count email legs")
+}
+
+fn addresses(prefix: &str, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|n| format!("{prefix}{n}@example.com"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_spent_summary_budget_fails_the_excess_recipients_without_blocking_close() {
+    const BUDGET: u32 = 3;
+    const RECIPIENTS: usize = 5;
+    let app = test_app_with_summary_cap(BUDGET).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &definition_id,
+        json!({ "emails": addresses("club", RECIPIENTS), "webhookUrl": null }),
+    )
+    .await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+
+    let (status, closed) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "close never waits on the budget");
+    assert_eq!(closed["lifecycle"], "closed");
+
+    eventually_settled(&app, &session_id).await;
+    assert_eq!(
+        app.mailer.summary_count(),
+        BUDGET as usize,
+        "the budget admits exactly its cells, one per recipient"
+    );
+    assert_eq!(
+        email_legs_in(&app, &session_id, "succeeded").await,
+        i64::from(BUDGET)
+    );
+    assert_eq!(
+        email_legs_in(&app, &session_id, "failed").await,
+        (RECIPIENTS - BUDGET as usize) as i64,
+        "a refused recipient is settled failed, not rescheduled"
+    );
+
+    // A refused recipient is not retried: a sweep a day later has nothing due.
+    let swept = run_delivery_sweep_tick(
+        app.state.delivery.delivery_jobs.as_ref(),
+        &app.state.delivery_service(),
+        wall_now_millis() + 24 * 60 * 60 * 1000,
+    )
+    .await
+    .expect("sweep tick");
+    assert_eq!(swept.claimed, 0, "no refused leg is owed a retry");
+    assert_eq!(app.mailer.summary_count(), BUDGET as usize);
+}
+
+#[tokio::test]
+async fn operator_close_and_auto_close_draw_on_one_summary_budget() {
+    const BUDGET: u32 = 2;
+    let app = test_app_with_summary_cap(BUDGET).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+
+    // The operator close spends the whole budget.
+    let first_net = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &first_net,
+        json!({ "emails": addresses("first", BUDGET as usize), "webhookUrl": null }),
+    )
+    .await;
+    let first = start_session(&app, &owner, &first_net).await;
+    assert_eq!(close_session(&app, &owner, &first).await, StatusCode::OK);
+    eventually_settled(&app, &first).await;
+    assert_eq!(app.mailer.summary_count(), BUDGET as usize);
+
+    // The auto-close path builds its own deliverer; it must draw on the same
+    // bucket, not a fresh one.
+    let second_net = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &second_net,
+        json!({ "emails": addresses("second", 2), "webhookUrl": null }),
+    )
+    .await;
+    let second = start_session(&app, &owner, &second_net).await;
+    tick_monitor(&app, 1_000_000).await;
+    tick_monitor(&app, 1_000_000 + 900_000).await;
+    eventually_settled(&app, &second).await;
+
+    assert_eq!(
+        app.mailer.summary_count(),
+        BUDGET as usize,
+        "the auto-closed session's recipients found the budget already spent"
+    );
+    assert_eq!(email_legs_in(&app, &second, "failed").await, 2);
+}
+
+#[tokio::test]
+async fn spending_the_summary_budget_leaves_sign_in_mail_flowing() {
+    // The general magic-link pool is pinned at 3 and the owner's sign-in spends
+    // one. If summaries drew on it, the two admitted summaries would spend the
+    // rest and the newcomer below would get no mail.
+    const BUDGET: u32 = 2;
+    let mut app = test_app_with_summary_cap(BUDGET).await;
+    app.state = app.state.clone().with_magic_link_aggregate_cap(3);
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &definition_id,
+        json!({ "emails": addresses("club", 3), "webhookUrl": null }),
+    )
+    .await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    assert_eq!(
+        close_session(&app, &owner, &session_id).await,
+        StatusCode::OK
+    );
+    eventually_settled(&app, &session_id).await;
+    assert_eq!(
+        app.mailer.summary_count(),
+        BUDGET as usize,
+        "the summary budget is spent"
+    );
+
+    let links_before = app.app.mailer.links().len();
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        "/api/magic-links",
+        Some(json!({ "email": "newcomer@example.com" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        app.app.mailer.links().len(),
+        links_before + 1,
+        "an unknown address still gets its sign-in mail"
+    );
+}
+
+#[tokio::test]
+async fn the_retries_inside_one_claim_draw_no_further_budget() {
+    // A budget of one and one recipient whose every send errors. The claim's
+    // retries resend the same message on the one cell it drew, so the leg ends
+    // still owed. A check per attempt would refuse the second attempt and
+    // settle the leg failed.
+    let app = test_app_with_summary_cap(1).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    app.mailer
+        .fail
+        .lock()
+        .expect("lock")
+        .insert("broken@example.com".to_owned());
+    set_delivery_config(
+        &app,
+        &owner,
+        &definition_id,
+        json!({ "emails": ["broken@example.com"], "webhookUrl": null }),
+    )
+    .await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    assert_eq!(
+        close_session(&app, &owner, &session_id).await,
+        StatusCode::OK
+    );
+
+    // The claim is over once the leg is terminal, or back to unclaimed with its
+    // attempt counted.
+    let mut leg: (String, bool, i32) = (String::new(), true, 0);
+    for _ in 0..300 {
+        leg = sqlx::query_as(
+            "SELECT state, claimed_until IS NOT NULL, attempts FROM net_delivery_jobs
+              WHERE session_id = $1::uuid AND destination = 'email'",
+        )
+        .bind(&session_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("read the leg");
+        if leg.0 != "pending" || (!leg.1 && leg.2 >= 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        leg,
+        ("pending".to_owned(), false, 1),
+        "an undeliverable recipient stays owed: its retries did not spend the budget"
+    );
+    assert_eq!(app.mailer.summary_count(), 0);
+}
+
+#[tokio::test]
+async fn only_the_email_legs_draw_on_the_summary_budget() {
+    // A budget of two. The first close has one address, a webhook and a Discord
+    // announcement: it must spend one cell, leaving one for the second close.
+    let app = test_app_with_summary_cap(2).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let first_net = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &first_net,
+        json!({
+            "emails": ["first@example.com"],
+            "webhookUrl": "https://hooks.example.com/net",
+            "discordWebhookUrl": DISCORD_URL
+        }),
+    )
+    .await;
+    let first = start_session(&app, &owner, &first_net).await;
+    assert_eq!(close_session(&app, &owner, &first).await, StatusCode::OK);
+    eventually_settled(&app, &first).await;
+
+    let second_net = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &second_net,
+        json!({ "emails": ["second@example.com"], "webhookUrl": null }),
+    )
+    .await;
+    let second = start_session(&app, &owner, &second_net).await;
+    assert_eq!(close_session(&app, &owner, &second).await, StatusCode::OK);
+    eventually_settled(&app, &second).await;
+
+    assert_eq!(email_legs_in(&app, &second, "succeeded").await, 1);
+    assert_eq!(app.mailer.summary_count(), 2);
+}
+
+/// Waits until the session's one email leg has left its first claim still
+/// owed: unclaimed, `pending`, with that claim's attempt counted.
+async fn email_leg_parked_after_its_first_claim(app: &TestApp, session_id: &str) {
+    let mut leg: (String, bool, i32) = (String::new(), true, 0);
+    for _ in 0..300 {
+        leg = sqlx::query_as(
+            "SELECT state, claimed_until IS NOT NULL, attempts FROM net_delivery_jobs
+              WHERE session_id = $1::uuid AND destination = 'email'",
+        )
+        .bind(session_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("read the leg");
+        if leg.0 != "pending" || (!leg.1 && leg.2 >= 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        leg,
+        ("pending".to_owned(), false, 1),
+        "the first claim ended with the recipient still owed"
+    );
+}
+
+/// One sweep tick a minute from now, when a leg parked by its first claim
+/// (due 30 s after it) is owed its retry.
+async fn sweep_a_minute_from_now(app: &TestApp) -> netroll_app::delivery_sweeper::SweptCounts {
+    run_delivery_sweep_tick(
+        app.state.delivery.delivery_jobs.as_ref(),
+        &app.state.delivery_service(),
+        wall_now_millis() + 60_000,
+    )
+    .await
+    .expect("sweep tick")
+}
+
+/// A session of a new net of `owner`'s whose one summary recipient is
+/// `address`, started and not yet closed.
+async fn live_session_mailing(app: &TestApp, owner: &str, address: &str) -> String {
+    let definition_id = create_net(app, owner).await;
+    set_delivery_config(
+        app,
+        owner,
+        &definition_id,
+        json!({ "emails": [address], "webhookUrl": null }),
+    )
+    .await;
+    start_session(app, owner, &definition_id).await
+}
+
+#[tokio::test]
+async fn a_retried_recipient_is_sent_on_the_cell_its_first_claim_drew() {
+    // A budget of one. The relay refuses the recipient through the whole first
+    // claim, which drew the one cell, and has recovered by the retry. The
+    // retry is the same recipient of the same close, so it must be sent, not
+    // refused by a budget its own first claim spent.
+    let app = test_app_with_summary_cap(1).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    app.mailer
+        .fail
+        .lock()
+        .expect("lock")
+        .insert("late@example.com".to_owned());
+    let session_id = live_session_mailing(&app, &owner, "late@example.com").await;
+    assert_eq!(
+        close_session(&app, &owner, &session_id).await,
+        StatusCode::OK
+    );
+    email_leg_parked_after_its_first_claim(&app, &session_id).await;
+
+    app.mailer.fail.lock().expect("lock").clear();
+    let swept = sweep_a_minute_from_now(&app).await;
+    assert_eq!(swept.claimed, 1, "the owed recipient is claimed again");
+
+    let leg: (String, i32) = sqlx::query_as(
+        "SELECT state, attempts FROM net_delivery_jobs
+          WHERE session_id = $1::uuid AND destination = 'email'",
+    )
+    .bind(&session_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("read the leg");
+    assert_eq!(
+        leg,
+        ("succeeded".to_owned(), 2),
+        "a retry draws nothing, so the spent budget cannot refuse it"
+    );
+    assert_eq!(app.mailer.summary_count(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_draws_no_further_cell_so_the_next_close_keeps_its_budget() {
+    // A budget of two. One undeliverable recipient is claimed twice (the close,
+    // then the sweeper's retry) and must cost one cell, not two: the cell left
+    // is what admits the next close's recipient.
+    let app = test_app_with_summary_cap(2).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    app.mailer
+        .fail
+        .lock()
+        .expect("lock")
+        .insert("broken@example.com".to_owned());
+    let first = live_session_mailing(&app, &owner, "broken@example.com").await;
+    assert_eq!(close_session(&app, &owner, &first).await, StatusCode::OK);
+    email_leg_parked_after_its_first_claim(&app, &first).await;
+
+    let swept = sweep_a_minute_from_now(&app).await;
+    assert_eq!(swept.claimed, 1, "the retry was claimed");
+    assert_eq!(
+        swept.settled.rescheduled, 1,
+        "and ended still owed: the address is still undeliverable"
+    );
+
+    let second = live_session_mailing(&app, &owner, "club@example.com").await;
+    assert_eq!(close_session(&app, &owner, &second).await, StatusCode::OK);
+    eventually_settled(&app, &second).await;
+    assert_eq!(
+        email_legs_in(&app, &second, "succeeded").await,
+        1,
+        "two claims of one recipient spent one cell, leaving one for this close"
+    );
+    assert_eq!(email_legs_in(&app, &second, "failed").await, 0);
+    assert_eq!(app.mailer.summary_count(), 1);
+}
+
+// --- Only the net's staff receive the summary --------------------------------
+
+/// The summary budget is pinned at the count of recipients still eligible at
+/// close, so a draw for the one who left would refuse a real recipient.
+const STILL_ELIGIBLE: u32 = 2;
+
+async fn add_co_owner(app: &TestApp, owner: &str, definition_id: &str, callsign: &str) {
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-definitions/{definition_id}/owners"),
+        Some(json!({ "callsign": callsign })),
+        Some(owner),
+    )
+    .await;
+    assert!(status.is_success(), "add co-owner: {status}");
+}
+
+/// The shared arrangement: an owner and two co-owners, all three saved as
+/// recipients while all three qualify, and a live session. Returns the app,
+/// the owner's cookie, the definition and session ids, and the id of the
+/// co-owner each test then makes ineligible.
+async fn three_staff_recipients_and_a_live_session() -> (DeliveryApp, String, String, String, String)
+{
+    let app = test_app_with_summary_cap(STILL_ELIGIBLE).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    sign_in_consent_callsign(&app, "stays@example.com", "k1sty").await;
+    sign_in_consent_callsign(&app, "leaves@example.com", "k1lvs").await;
+    let definition_id = create_net(&app, &owner).await;
+    add_co_owner(&app, &owner, &definition_id, "k1sty").await;
+    add_co_owner(&app, &owner, &definition_id, "k1lvs").await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &definition_id,
+        json!({
+            "emails": ["owner@example.com", "stays@example.com", "leaves@example.com"],
+            "webhookUrl": null
+        }),
+    )
+    .await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    let leaver: String =
+        sqlx::query_scalar("SELECT id::text FROM accounts WHERE email = 'leaves@example.com'")
+            .fetch_one(&app.pool)
+            .await
+            .expect("the leaver's id");
+    (app, owner, definition_id, session_id, leaver)
+}
+
+/// Closes the session and asserts the leaver's leg was skipped, that no
+/// summary reached the leaver's address, and that both remaining recipients
+/// were mailed on a budget sized for exactly them.
+async fn close_and_assert_only_the_leaver_is_skipped(
+    app: &DeliveryApp,
+    owner: &str,
+    session_id: &str,
+) {
+    assert_eq!(close_session(app, owner, session_id).await, StatusCode::OK);
+    eventually_settled(app, session_id).await;
+
+    let leaver_leg: String = sqlx::query_scalar(
+        "SELECT state FROM net_delivery_jobs
+          WHERE session_id = $1::uuid AND destination = 'email'
+            AND target = 'leaves@example.com'",
+    )
+    .bind(session_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("the leaver's leg");
+    assert_eq!(leaver_leg, "skipped");
+
+    let mut recipients = app.mailer.summary_recipients();
+    recipients.sort();
+    assert_eq!(
+        recipients,
+        vec!["owner@example.com", "stays@example.com"],
+        "the leaver got nothing and drew nothing from the budget"
+    );
+    assert_eq!(email_legs_in(app, session_id, "succeeded").await, 2);
+}
+
+#[tokio::test]
+async fn a_co_owner_removed_before_close_is_skipped_and_draws_no_budget() {
+    let (app, owner, definition_id, session_id, leaver) =
+        three_staff_recipients_and_a_live_session().await;
+    let (status, _) = send_json(
+        app.router(),
+        "DELETE",
+        &format!("/api/net-definitions/{definition_id}/owners/{leaver}"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert!(status.is_success(), "remove co-owner: {status}");
+
+    close_and_assert_only_the_leaver_is_skipped(&app, &owner, &session_id).await;
+}
+
+#[tokio::test]
+async fn a_recipient_disabled_before_close_is_skipped_and_draws_no_budget() {
+    let (app, owner, _definition_id, session_id, leaver) =
+        three_staff_recipients_and_a_live_session().await;
+    sqlx::query("UPDATE accounts SET disabled_at = now() WHERE id = $1::uuid")
+        .bind(&leaver)
+        .execute(&app.pool)
+        .await
+        .expect("disable the leaver");
+
+    close_and_assert_only_the_leaver_is_skipped(&app, &owner, &session_id).await;
+}
+
+#[tokio::test]
+async fn a_recipient_whose_account_moved_to_another_email_is_skipped_at_the_old_one() {
+    let (app, owner, _definition_id, session_id, leaver) =
+        three_staff_recipients_and_a_live_session().await;
+    sqlx::query("UPDATE accounts SET email = 'moved@example.com' WHERE id = $1::uuid")
+        .bind(&leaver)
+        .execute(&app.pool)
+        .await
+        .expect("move the leaver's email");
+
+    close_and_assert_only_the_leaver_is_skipped(&app, &owner, &session_id).await;
+}
+
+/// The state of the session's email leg for exactly `target`.
+async fn email_leg_state(app: &TestApp, session_id: &str, target: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT state FROM net_delivery_jobs
+          WHERE session_id = $1::uuid AND destination = 'email' AND target = $2",
+    )
+    .bind(session_id)
+    .bind(target)
+    .fetch_one(&app.pool)
+    .await
+    .expect("the email leg for that target")
+}
+
+async fn grant_role(app: &TestApp, owner: &str, session_id: &str, callsign: &str, role: &str) {
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/roles"),
+        Some(json!({ "callsign": callsign, "role": role })),
+        Some(owner),
+    )
+    .await;
+    assert!(status.is_success(), "grant {role}: {status}");
+}
+
+#[tokio::test]
+async fn a_logger_regranted_as_participant_before_close_is_skipped_and_draws_no_budget() {
+    // A budget of one, for the owner alone: a draw for the former logger would
+    // leave one of the two unsent.
+    let app = test_app_with_summary_cap(1).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    sign_in_consent_callsign(&app, "logger@example.com", "k1log").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    grant_role(&app, &owner, &session_id, "k1log", "logger").await;
+    // Saved through the endpoint itself, not the fixture helper: the helper
+    // would make the logger a co-owner, and an owner stays eligible.
+    let (status, _) = send_json(
+        app.router(),
+        "PUT",
+        &format!("/api/net-definitions/{definition_id}/delivery-config"),
+        Some(json!({
+            "emails": ["owner@example.com", "logger@example.com"],
+            "webhookUrl": null
+        })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a logger may be saved");
+
+    // A re-grant overwrites: participant is now the only grant this account
+    // holds on any session of the net.
+    grant_role(&app, &owner, &session_id, "k1log", "participant").await;
+    let grants: Vec<String> = sqlx::query_scalar(
+        "SELECT r.role FROM net_session_roles r
+           JOIN accounts a ON a.id = r.account_id
+          WHERE a.email = 'logger@example.com'",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .expect("read the grants");
+    assert_eq!(grants, vec!["participant"]);
+
+    assert_eq!(
+        close_session(&app, &owner, &session_id).await,
+        StatusCode::OK
+    );
+    eventually_settled(&app, &session_id).await;
+
+    assert_eq!(
+        email_leg_state(&app, &session_id, "logger@example.com").await,
+        "skipped"
+    );
+    assert_eq!(
+        email_leg_state(&app, &session_id, "owner@example.com").await,
+        "succeeded"
+    );
+    assert_eq!(
+        app.mailer.summary_recipients(),
+        vec!["owner@example.com"],
+        "the former logger got nothing and drew nothing from the budget"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_address_is_matched_against_the_staff_whatever_its_case() {
+    // Save normalizes what it stores, so only a list written some other way
+    // can hold a capital or a space. The send gate must still read it the way
+    // save would, normalized as save normalizes, trim included: an outsider is
+    // not let through by a capital or a space, and an owner is not dropped for
+    // a capital. A budget of one, for the owner alone.
+    let app = test_app_with_summary_cap(1).await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    set_delivery_config(
+        &app,
+        &owner,
+        &definition_id,
+        json!({ "emails": ["owner@example.com"], "webhookUrl": null }),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE net_delivery_configs
+            SET delivery_emails = ARRAY['Owner@Example.com', ' Outsider@Example.com ']
+          WHERE definition_id = $1::uuid",
+    )
+    .bind(&definition_id)
+    .execute(&app.pool)
+    .await
+    .expect("store the addresses as no save would");
+    let session_id = start_session(&app, &owner, &definition_id).await;
+
+    assert_eq!(
+        close_session(&app, &owner, &session_id).await,
+        StatusCode::OK
+    );
+    eventually_settled(&app, &session_id).await;
+
+    assert_eq!(
+        email_leg_state(&app, &session_id, " Outsider@Example.com ").await,
+        "skipped"
+    );
+    assert_eq!(
+        email_leg_state(&app, &session_id, "Owner@Example.com").await,
+        "succeeded"
+    );
+    let mailed: Vec<String> = app
+        .mailer
+        .summary_recipients()
+        .iter()
+        .map(|to| to.to_ascii_lowercase())
+        .collect();
+    assert_eq!(mailed, vec!["owner@example.com"]);
 }

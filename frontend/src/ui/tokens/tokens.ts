@@ -31,6 +31,12 @@ export const tokens = {
     surface: color("#161B22", "#FFFFFF"),
     surface2: color("#1C232E", "#F1F5F8"),
     border: color("#2A313C", "#D3DCE3"),
+    // Form-control boundary: clears 3:1 on bg, surface and surface-2 (WCAG
+    // 1.4.11); `border` stays the decorative hairline for dividers.
+    controlBorder: color("#64748A", "#768392"),
+    // Focus outline: the raw accent is only 3.86:1 on light bg, so light uses
+    // the deeper teal; clears 3:1 on every surface in both themes.
+    focusRing: color("#2BC8DE", "#0B6E7D"),
     text: color("#D6DEE8", "#16202B"),
     textMuted: color("#8592A3", "#566574"),
 
@@ -41,7 +47,7 @@ export const tokens = {
 
     // Working-cursor coral (station being worked — never fights cyan)
     cursor: color("#FF7A59", "#E8590C"),
-    cursorInk: color("#FFB59E", "#B8460A"),
+    cursorInk: color("#FFB59E", "#A33E08"),
 
     // Connection status — live (cyan in dark, green in light: RATIFIED)
     liveText: color("#6FE0F0", "#1E6B2E"),
@@ -58,7 +64,7 @@ export const tokens = {
     syncText: color("#FF8A8E", "#B42318"),
     syncFill: color("rgba(242,86,91,.12)", "#FEECEB"),
     syncBorder: color("#7A2E31", "#F4C7C4"),
-    syncSolid: color("#F2565B", "#C92A2A"),
+    syncSolid: color("#D42B30", "#C92A2A"),
 
     // Connection status — net-paused (slate)
     pauseText: color("#A6B2C6", "#45505E"),
@@ -147,8 +153,7 @@ export const tokens = {
     report: { fontSize: "15px", fontWeight: "800" },
     body: { fontSize: "14px", lineHeight: "1.45" },
     meta: { fontSize: "12px", fontWeight: "400" },
-    labelCaps: { fontSize: "11px", fontWeight: "800", letterSpacing: "0.06em" },
-    microCaps: { fontSize: "10px", fontWeight: "800", letterSpacing: "0.03em" },
+    label: { fontSize: "12px", fontWeight: "700" },
     keycap: { fontSize: "11px", fontWeight: "800" },
   },
 

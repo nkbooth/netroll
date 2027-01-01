@@ -6,309 +6,23 @@
 //! grant/revoke authz matrix, the widened-mutation matrix, cross-net isolation,
 //! 404-before-403, and the owner regression.
 
-use std::sync::Arc;
-use std::sync::Mutex;
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::{sign_in_consent, sign_in_consent_callsign};
+use support::app::{TestApp, test_app};
+use support::http::send_json;
+use support::nets::{create_net, start_session};
 
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-/// Signs in a fresh email, records consent, and reserves a callsign — the full
-/// gate an operator needs to be an owner or a role target. Returns the session
-/// cookie.
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
-/// Signs in a consented account with NO callsign — a bare Participant (an
-/// authenticated, ungranted, non-owner account).
-async fn sign_in_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    cookie
-}
-
-fn full_definition_json() -> Value {
-    json!({
-        "title": "Sunday Traffic Net",
-        "connections": [
-            { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-        ],
-        "netCategory": "traffic",
-        "netType": "open"
-    })
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(full_definition_json()),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("definition id").to_owned()
-}
-
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("session id").to_owned()
-}
-
-async fn account_id(app: &TestApp, cookie: &str) -> String {
+async fn own_account_id(app: &TestApp, cookie: &str) -> String {
     let (status, body) =
         send_json(app.router(), "GET", "/api/accounts/me", None, Some(cookie)).await;
     assert_eq!(status, StatusCode::OK);
     body["id"].as_str().expect("account id").to_owned()
 }
 
-async fn grant(
+async fn grant_answer(
     app: &TestApp,
     cookie: &str,
     session_id: &str,
@@ -336,7 +50,12 @@ async fn list_roles(app: &TestApp, cookie: Option<&str>, session_id: &str) -> (S
     .await
 }
 
-async fn add_check_in(app: &TestApp, cookie: &str, session_id: &str, callsign: &str) -> StatusCode {
+async fn check_in_status(
+    app: &TestApp,
+    cookie: &str,
+    session_id: &str,
+    callsign: &str,
+) -> StatusCode {
     send_json(
         app.router(),
         "POST",
@@ -390,11 +109,11 @@ async fn an_owner_grants_a_logger_role_and_gets_the_granted_body() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let staff = sign_in_consent_callsign(&app, "staff@example.com", "w2bcd").await;
-    let staff_id = account_id(&app, &staff).await;
+    let staff_id = own_account_id(&app, &staff).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
-    let (status, body) = grant(&app, &owner, &session_id, "w2bcd", "logger").await;
+    let (status, body) = grant_answer(&app, &owner, &session_id, "w2bcd", "logger").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["accountId"], staff_id);
     assert_eq!(body["role"], "logger");
@@ -416,7 +135,7 @@ async fn an_ncs_may_grant_a_logger_but_not_a_peer_or_owner() {
 
     // Owner promotes w2bcd to NCS.
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "net-control")
+        grant_answer(&app, &owner, &session_id, "w2bcd", "net-control")
             .await
             .0,
         StatusCode::OK
@@ -424,15 +143,18 @@ async fn an_ncs_may_grant_a_logger_but_not_a_peer_or_owner() {
 
     // NCS may grant a strictly-lower role.
     assert_eq!(
-        grant(&app, &ncs, &session_id, "w3efg", "logger").await.0,
+        grant_answer(&app, &ncs, &session_id, "w3efg", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 
     // NCS may NOT grant a peer (net-control) or the apex (owner) — the ceiling.
-    let (peer_status, peer_body) = grant(&app, &ncs, &session_id, "w3efg", "net-control").await;
+    let (peer_status, peer_body) =
+        grant_answer(&app, &ncs, &session_id, "w3efg", "net-control").await;
     assert_eq!(peer_status, StatusCode::FORBIDDEN);
     assert_eq!(peer_body["type"], "/errors/forbidden");
-    let (owner_status, owner_body) = grant(&app, &ncs, &session_id, "w3efg", "owner").await;
+    let (owner_status, owner_body) = grant_answer(&app, &ncs, &session_id, "w3efg", "owner").await;
     assert_eq!(owner_status, StatusCode::FORBIDDEN);
     assert_eq!(owner_body["type"], "/errors/forbidden");
 }
@@ -446,7 +168,7 @@ async fn an_owner_may_never_be_granted_through_the_session_surface() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
-    let (status, body) = grant(&app, &owner, &session_id, "w2bcd", "owner").await;
+    let (status, body) = grant_answer(&app, &owner, &session_id, "w2bcd", "owner").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["type"], "/errors/forbidden");
 }
@@ -461,18 +183,22 @@ async fn a_logger_and_a_participant_cannot_grant_roles() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 
     // A Logger holds no ManageRoles capability.
     assert_eq!(
-        grant(&app, &logger, &session_id, "w3efg", "relay").await.0,
+        grant_answer(&app, &logger, &session_id, "w3efg", "relay")
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     // A bare Participant (no grant) likewise.
     assert_eq!(
-        grant(&app, &participant, &session_id, "w3efg", "relay")
+        grant_answer(&app, &participant, &session_id, "w3efg", "relay")
             .await
             .0,
         StatusCode::FORBIDDEN
@@ -487,7 +213,7 @@ async fn an_unknown_role_string_is_a_400_role_invalid() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
-    let (status, body) = grant(&app, &owner, &session_id, "w2bcd", "supreme-leader").await;
+    let (status, body) = grant_answer(&app, &owner, &session_id, "w2bcd", "supreme-leader").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["type"], "/errors/role-invalid");
 }
@@ -499,7 +225,7 @@ async fn granting_to_an_unknown_callsign_is_a_404() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
-    let (status, _) = grant(&app, &owner, &session_id, "w9zzz", "logger").await;
+    let (status, _) = grant_answer(&app, &owner, &session_id, "w9zzz", "logger").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -508,11 +234,13 @@ async fn revoking_a_grant_removes_it_and_a_missing_grant_is_404() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let staff = sign_in_consent_callsign(&app, "staff@example.com", "w2bcd").await;
-    let staff_id = account_id(&app, &staff).await;
+    let staff_id = own_account_id(&app, &staff).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 
@@ -554,7 +282,7 @@ async fn granting_a_role_to_a_current_owner_is_refused() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let co_owner = sign_in_consent_callsign(&app, "coowner@example.com", "w2bcd").await;
-    let co_owner_id = account_id(&app, &co_owner).await;
+    let co_owner_id = own_account_id(&app, &co_owner).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
@@ -568,7 +296,8 @@ async fn granting_a_role_to_a_current_owner_is_refused() {
     .await;
     assert_eq!(status, StatusCode::OK, "co-owner add succeeds");
 
-    let (grant_status, grant_body) = grant(&app, &owner, &session_id, "w2bcd", "net-control").await;
+    let (grant_status, grant_body) =
+        grant_answer(&app, &owner, &session_id, "w2bcd", "net-control").await;
     assert_eq!(grant_status, StatusCode::FORBIDDEN);
     assert_eq!(grant_body["type"], "/errors/forbidden");
     assert_eq!(
@@ -596,13 +325,15 @@ async fn a_session_scoped_grant_survives_a_later_owner_add_and_remove() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let staff = sign_in_consent_callsign(&app, "staff@example.com", "w2bcd").await;
-    let staff_id = account_id(&app, &staff).await;
+    let staff_id = own_account_id(&app, &staff).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
     // Grant Logger to `staff` while `staff` is NOT an owner.
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 
@@ -640,7 +371,7 @@ async fn a_session_scoped_grant_survives_a_later_owner_add_and_remove() {
     // (LogCheckIn yes), not Participant, and NOT RunSession (Logger doesn't
     // hold it) — the grant row survived the ownership round-trip untouched.
     assert_eq!(
-        add_check_in(&app, &staff, &session_id, "k7abc").await,
+        check_in_status(&app, &staff, &session_id, "k7abc").await,
         StatusCode::CREATED,
         "staff falls back to its own Logger grant, not Participant"
     );
@@ -670,7 +401,9 @@ async fn a_relay_is_refused_run_session_and_manage_roles() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "relay").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
 
@@ -692,7 +425,8 @@ async fn a_relay_is_refused_run_session_and_manage_roles() {
         StatusCode::FORBIDDEN,
         "Relay does not hold RunSession"
     );
-    let (grant_status, grant_body) = grant(&app, &relay, &session_id, "w3efg", "participant").await;
+    let (grant_status, grant_body) =
+        grant_answer(&app, &relay, &session_id, "w3efg", "participant").await;
     assert_eq!(
         grant_status,
         StatusCode::FORBIDDEN,
@@ -710,7 +444,7 @@ async fn revoking_an_owners_never_stored_role_is_a_404() {
     let app = test_app().await;
     let owner_a = sign_in_consent_callsign(&app, "ownera@example.com", "w1aw").await;
     let owner_b = sign_in_consent_callsign(&app, "ownerb@example.com", "w2bcd").await;
-    let owner_b_id = account_id(&app, &owner_b).await;
+    let owner_b_id = own_account_id(&app, &owner_b).await;
     let definition_id = create_net(&app, &owner_a).await;
     let session_id = start_session(&app, &owner_a, &definition_id).await;
 
@@ -744,17 +478,17 @@ async fn an_ncs_cannot_revoke_a_peer_ncs() {
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let ncs_a = sign_in_consent_callsign(&app, "ncsa@example.com", "w2bcd").await;
     let ncs_b = sign_in_consent_callsign(&app, "ncsb@example.com", "w3efg").await;
-    let ncs_b_id = account_id(&app, &ncs_b).await;
+    let ncs_b_id = own_account_id(&app, &ncs_b).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "net-control")
+        grant_answer(&app, &owner, &session_id, "w2bcd", "net-control")
             .await
             .0,
         StatusCode::OK
     );
     assert_eq!(
-        grant(&app, &owner, &session_id, "w3efg", "net-control")
+        grant_answer(&app, &owner, &session_id, "w3efg", "net-control")
             .await
             .0,
         StatusCode::OK
@@ -789,19 +523,21 @@ async fn an_ncs_may_qsy_and_close_a_logger_may_only_check_in() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "net-control")
+        grant_answer(&app, &owner, &session_id, "w2bcd", "net-control")
             .await
             .0,
         StatusCode::OK
     );
     assert_eq!(
-        grant(&app, &owner, &session_id, "w3efg", "logger").await.0,
+        grant_answer(&app, &owner, &session_id, "w3efg", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 
     // Logger: LogCheckIn yes, RunSession (frequency/close) no.
     assert_eq!(
-        add_check_in(&app, &logger, &session_id, "k7abc").await,
+        check_in_status(&app, &logger, &session_id, "k7abc").await,
         StatusCode::CREATED
     );
     assert_eq!(
@@ -833,12 +569,14 @@ async fn a_relay_may_add_a_check_in() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "relay").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
 
     assert_eq!(
-        add_check_in(&app, &relay, &session_id, "k7abc").await,
+        check_in_status(&app, &relay, &session_id, "k7abc").await,
         StatusCode::CREATED
     );
 }
@@ -851,26 +589,28 @@ async fn a_relay_check_in_is_logged_on_the_same_session_attributed_to_the_relay(
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let ncs = sign_in_consent_callsign(&app, "ncs@example.com", "w2bcd").await;
     let relay = sign_in_consent_callsign(&app, "relay@example.com", "w3efg").await;
-    let relay_id = account_id(&app, &relay).await;
+    let relay_id = own_account_id(&app, &relay).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
     // The full grant chain: owner promotes an NCS, the NCS grants a Relay
     // strictly below itself.
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "net-control")
+        grant_answer(&app, &owner, &session_id, "w2bcd", "net-control")
             .await
             .0,
         StatusCode::OK
     );
     assert_eq!(
-        grant(&app, &ncs, &session_id, "w3efg", "relay").await.0,
+        grant_answer(&app, &ncs, &session_id, "w3efg", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
 
     // The relay logs a callsign-only check-in on the SAME session.
     assert_eq!(
-        add_check_in(&app, &relay, &session_id, "k7abc").await,
+        check_in_status(&app, &relay, &session_id, "k7abc").await,
         StatusCode::CREATED
     );
 
@@ -908,16 +648,18 @@ async fn a_revoked_relay_can_no_longer_log_an_arbitrary_station() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let relay = sign_in_consent_callsign(&app, "relay@example.com", "w2bcd").await;
-    let relay_id = account_id(&app, &relay).await;
+    let relay_id = own_account_id(&app, &relay).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "relay").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
     // While granted, the relay may check in.
     assert_eq!(
-        add_check_in(&app, &relay, &session_id, "k7abc").await,
+        check_in_status(&app, &relay, &session_id, "k7abc").await,
         StatusCode::CREATED
     );
 
@@ -969,7 +711,7 @@ async fn a_participant_is_refused_every_staff_action() {
 
     // The server-side floor: a Participant holds NO staff capability.
     assert_eq!(
-        add_check_in(&app, &participant, &session_id, "k7abc").await,
+        check_in_status(&app, &participant, &session_id, "k7abc").await,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
@@ -1005,7 +747,9 @@ async fn staff_may_view_the_console_and_the_owner_regression_holds() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 
@@ -1035,7 +779,7 @@ async fn staff_may_view_the_console_and_the_owner_regression_holds() {
         StatusCode::OK
     );
     assert_eq!(
-        add_check_in(&app, &owner, &session_id, "k7abc").await,
+        check_in_status(&app, &owner, &session_id, "k7abc").await,
         StatusCode::CREATED
     );
 }
@@ -1066,7 +810,8 @@ async fn a_nonexistent_session_is_404_before_any_authorization() {
     assert_eq!(body["type"], "/errors/net-session-not-found");
 
     // Same for the role surface.
-    let (grant_status, _) = grant(&app, &participant, &ghost.to_string(), "w1aw", "logger").await;
+    let (grant_status, _) =
+        grant_answer(&app, &participant, &ghost.to_string(), "w1aw", "logger").await;
     assert_eq!(grant_status, StatusCode::NOT_FOUND);
 }
 
@@ -1086,13 +831,15 @@ async fn a_role_granted_on_one_session_grants_nothing_on_another() {
 
     // Grant Logger to staff on session A only.
     assert_eq!(
-        grant(&app, &owner_a, &session_a, "w3efg", "logger").await.0,
+        grant_answer(&app, &owner_a, &session_a, "w3efg", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 
     // Staff may check in on session A ...
     assert_eq!(
-        add_check_in(&app, &staff, &session_a, "k7abc").await,
+        check_in_status(&app, &staff, &session_a, "k7abc").await,
         StatusCode::CREATED
     );
     // ... but on session B the same account holds NO staff role — it is a
@@ -1128,21 +875,23 @@ async fn an_owner_and_an_ncs_can_list_the_grants_with_callsigns() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let ncs = sign_in_consent_callsign(&app, "ncs@example.com", "w2bcd").await;
-    let ncs_id = account_id(&app, &ncs).await;
+    let ncs_id = own_account_id(&app, &ncs).await;
     let relay = sign_in_consent_callsign(&app, "relay@example.com", "w3efg").await;
-    let relay_id = account_id(&app, &relay).await;
+    let relay_id = own_account_id(&app, &relay).await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
     // Owner grants NCS, then NCS grants a Relay below itself.
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "net-control")
+        grant_answer(&app, &owner, &session_id, "w2bcd", "net-control")
             .await
             .0,
         StatusCode::OK
     );
     assert_eq!(
-        grant(&app, &ncs, &session_id, "w3efg", "relay").await.0,
+        grant_answer(&app, &ncs, &session_id, "w3efg", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
 
@@ -1166,7 +915,7 @@ async fn an_owner_and_an_ncs_can_list_the_grants_with_callsigns() {
         // grantedBy is the granting account; grantedAt is an RFC 3339 string.
         assert_eq!(
             ncs_grant["grantedBy"].as_str().unwrap(),
-            account_id(&app, &owner).await
+            own_account_id(&app, &owner).await
         );
         assert!(ncs_grant["grantedAt"].as_str().unwrap().contains('T'));
         let relay_grant = by_account.get(&relay_id).expect("relay grant present");
@@ -1182,7 +931,9 @@ async fn the_roles_list_excludes_owners_and_never_carries_email() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w3efg", "relay").await.0,
+        grant_answer(&app, &owner, &session_id, "w3efg", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
 
@@ -1210,11 +961,15 @@ async fn a_logger_relay_or_participant_cannot_list_the_grants() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
     assert_eq!(
-        grant(&app, &owner, &session_id, "w3efg", "relay").await.0,
+        grant_answer(&app, &owner, &session_id, "w3efg", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
 
@@ -1262,11 +1017,15 @@ async fn the_staff_summary_carries_the_viewers_own_resolved_role() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "relay").await.0,
+        grant_answer(&app, &owner, &session_id, "w2bcd", "relay")
+            .await
+            .0,
         StatusCode::OK
     );
     assert_eq!(
-        grant(&app, &owner, &session_id, "w3efg", "logger").await.0,
+        grant_answer(&app, &owner, &session_id, "w3efg", "logger")
+            .await
+            .0,
         StatusCode::OK
     );
 

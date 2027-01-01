@@ -6,8 +6,11 @@
 //! public/unfiltered one, where "filtered" means a silently-dropped key changes
 //! the answer's MEANING. This file notices when a route ships unclassified.
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+
+use support::source_scan::{char_literal_len, code_only, matching_close, source_files, starts};
 
 /// Query-reading handler call sites in the tree — a DATED SNAPSHOT, not an
 /// invariant. Failing here is not a defect: it means a query-reading route was
@@ -36,7 +39,7 @@ const LENIENT_EXTRACTOR: &str = "AppQuery";
 /// site, and none of which the accountant below can attribute. So this one file
 /// is held to a *count* instead, which is the only place in this file that
 /// treats a source specially.
-const DECLARING_MODULE: &str = "http/mod.rs";
+const DECLARING_MODULE: &str = "http/extract.rs";
 
 /// Occurrences of either extractor identifier in [`DECLARING_MODULE`]'s
 /// production code.
@@ -46,7 +49,7 @@ const DECLARING_MODULE: &str = "http/mod.rs";
 /// three for `AppStrictQuery`.
 ///
 /// **A dated snapshot, like [`CALL_SITES_AS_SHIPPED`], and for the same reason.**
-/// Failing here is not a defect: it means `http/mod.rs` grew or lost a mention of
+/// Failing here is not a defect: it means `http/extract.rs` grew or lost a mention of
 /// a wrapper, and someone has to look at whether it was a route. Comments and
 /// string literals are already gone by the time this is counted, so prose about
 /// the wrappers does not move it.
@@ -55,190 +58,6 @@ const EXTRACTOR_MENTIONS_IN_DECLARING_MODULE: usize = 6;
 // ---------------------------------------------------------------------------
 // Reading Rust as text — the lexer, and why it is not optional
 // ---------------------------------------------------------------------------
-
-/// Whether `chars[i..]` begins with `pat`.
-fn starts(chars: &[char], i: usize, pat: &str) -> bool {
-    pat.chars()
-        .enumerate()
-        .all(|(n, c)| chars.get(i + n) == Some(&c))
-}
-
-/// The index of the delimiter closing the one at `open`, or `None` when the
-/// input is unbalanced from there on.
-fn matching_close(chars: &[char], open: usize, opener: char, closer: char) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, c) in chars.iter().enumerate().skip(open) {
-        if *c == opener {
-            depth += 1;
-        } else if *c == closer {
-            if depth == 0 {
-                return None;
-            }
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-/// The length in CHARS of the raw or byte-raw string literal starting at `i`
-/// (`r"…"`, `r#"…"#`, `br##"…"##`), or `None` when there is none.
-///
-/// Refuses a trailing `r`/`br` of an identifier (`for`, `iter`, `usize`) being
-/// read as a prefix.
-///
-/// Load-bearing, and the fixture now proves it: a raw string may contain a bare
-/// `"`, so a scanner that does not recognise the `r#` prefix resumes reading
-/// *code* in the middle of a string literal. The review found the old fixture
-/// put its raw-string payload where a naive scanner stripped it anyway, which
-/// made all 29 lines of this function a dead guard.
-fn raw_string_len(chars: &[char], i: usize) -> Option<usize> {
-    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
-        return None;
-    }
-    let mut at = i;
-    if chars.get(at) == Some(&'b') {
-        at += 1;
-    }
-    if chars.get(at) != Some(&'r') {
-        return None;
-    }
-    at += 1;
-    let first_hash = at;
-    while chars.get(at) == Some(&'#') {
-        at += 1;
-    }
-    let terminator = format!("\"{}", "#".repeat(at - first_hash));
-    if chars.get(at) != Some(&'"') {
-        return None;
-    }
-    at += 1;
-    while at < chars.len() {
-        if starts(chars, at, &terminator) {
-            return Some(at + terminator.chars().count() - i);
-        }
-        at += 1;
-    }
-    None
-}
-
-/// The length in CHARS of the char literal starting at `i` (`'x'`, `'\n'`,
-/// `'\''`, `'\u{2026}'`), or `None` when that `'` opens a LIFETIME (`'a`,
-/// `'static`).
-///
-/// Skipped rather than ignored for one reason: an unskipped `'"'` would open a
-/// phantom string literal and swallow the rest of the file, which would make
-/// every scan below vacuous. `'\''` is the case the review found returning 3 for
-/// a four-char literal, leaving a stray `'` behind — pinned directly by
-/// [`the_char_literal_scan_measures_every_escape`].
-fn char_literal_len(chars: &[char], i: usize) -> Option<usize> {
-    if chars.get(i + 1) == Some(&'\\') {
-        // The escaped char comes first, so an escaped quote is not the closer.
-        let mut at = i + 3;
-        while at < chars.len() && chars[at] != '\'' {
-            at += 1;
-        }
-        return (at < chars.len()).then_some(at + 1 - i);
-    }
-    (chars.get(i + 2) == Some(&'\'')).then_some(3)
-}
-
-/// The source with every COMMENT and the BODY of every string literal removed —
-/// Rust code, and nothing that merely looks like it.
-///
-/// Not tidiness. On this project a register's guard has been **inverted** by
-/// prose twice: once by a `///` doc comment quoting the shape the guard forbids,
-/// and once by a `/* … */` block comment quoting the correct shape above a call
-/// site that did the wrong thing. This file's own module doc contains the literal
-/// text `AppQuery<` and `deny_unknown_fields`, so without this the scans below
-/// would be reading their own documentation.
-///
-/// A small lexer rather than a list of rejected shapes, because the shape that
-/// breaks a list is always the one not on it. It drops line comments (`//`,
-/// `///`, `//!`), NESTED block comments (Rust permits `/* /* */ */`, so a
-/// non-nesting scanner stops at the wrong `*/`), and the CONTENTS of ordinary,
-/// raw and byte string literals.
-///
-/// **Every newline of the input survives, including newlines inside a multi-line
-/// string literal**, and [`the_lexer_never_loses_a_line`] asserts that per source
-/// file. That is the general tripwire for the failure this file shipped with:
-/// a parse that silently swallows part of a file reads as a pass.
-fn code_only(source: &str) -> String {
-    let chars: Vec<char> = source.chars().collect();
-    let mut out = String::with_capacity(chars.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        if starts(&chars, i, "//") {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if starts(&chars, i, "/*") {
-            let mut depth = 0usize;
-            while i < chars.len() {
-                if starts(&chars, i, "/*") {
-                    depth += 1;
-                    i += 2;
-                } else if starts(&chars, i, "*/") {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    if chars[i] == '\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if let Some(consumed) = raw_string_len(&chars, i) {
-            out.push_str("\"\"");
-            for c in &chars[i..i + consumed] {
-                if *c == '\n' {
-                    out.push('\n');
-                }
-            }
-            i += consumed;
-            continue;
-        }
-        if chars[i] == '"' {
-            let mut newlines = 0usize;
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' {
-                    i += 1;
-                }
-                if chars.get(i) == Some(&'\n') {
-                    newlines += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            out.push_str("\"\"");
-            for _ in 0..newlines {
-                out.push('\n');
-            }
-            continue;
-        }
-        // A lifetime falls through to the default arm — see `char_literal_len`.
-        if chars[i] == '\''
-            && let Some(consumed) = char_literal_len(&chars, i)
-        {
-            out.push_str("' '");
-            i += consumed;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
 
 /// The char index just past the item a `#[cfg(test)]` at `from` gates.
 ///
@@ -289,10 +108,10 @@ fn cfg_test_item_end(chars: &[char], from: usize) -> usize {
 ///
 /// **This used to truncate the file at the first `#[cfg(test)]`, and that was
 /// H2.** `#[cfg(test)]` is legal on a single item mid-file:
-/// `src/http/rate_limit.rs:73` is `#[cfg(test)] fn tracked_keys(&self)` — a
-/// test-only accessor inside a **production** `impl` — at line 73 of 1241, so the
+/// `src/rate_limit.rs` has `#[cfg(test)] fn tracked_keys(&self)` — a
+/// test-only accessor inside a **production** `impl` — then at line 73 of 1241, so the
 /// register read 72 lines of that file and discarded ~544 lines of production
-/// code. Same shape at `known_addresses.rs:133`, `http/undefinable.rs:84` and
+/// code. Same shape at `known_addresses.rs:133`, `undefinable.rs:84` and
 /// `http/tokens.rs:82`. A review mutation put a correctly-shaped, unclassified
 /// thirteenth call site below that line and every test here passed.
 ///
@@ -321,11 +140,11 @@ fn strip_cfg_test_items(lexed: &str) -> String {
 }
 
 /// The production Rust of one source: lexed, then with `#[cfg(test)]` items
-/// blanked. **Lex first** — the raw source of `src/http/mod.rs` has two doc
-/// comments that *quote* `#[cfg(test)]` (`:539`, `:550`, both explaining why
-/// something is NOT gated), and cutting before lexing landed on the first of
-/// them and discarded the following ~1200 lines. Found by mutation M7a on
-/// 2026-08-27, when a thirteenth call site added to that file came back GREEN.
+/// blanked. **Lex first** — a doc comment can *quote* `#[cfg(test)]`. The raw
+/// source of `src/http/mod.rs` had two that did (one is in `src/http/extract.rs`
+/// now), and cutting before lexing landed on the first of them and discarded the
+/// following ~1200 lines. Found by mutation M7a on 2026-08-27, when a thirteenth
+/// call site added to that file came back GREEN.
 fn production_code(source: &str) -> String {
     strip_cfg_test_items(&code_only(source))
 }
@@ -350,43 +169,6 @@ fn brace_balance(code: &str) -> (i64, bool) {
 // ---------------------------------------------------------------------------
 // The derivation
 // ---------------------------------------------------------------------------
-
-/// Every `.rs` file under the crate's `src/`, as (path relative to `src/`,
-/// contents).
-///
-/// Walked at run time rather than a hand-listed set of `include_str!`s: a new
-/// handler module under `src/http/` would be invisible to a fixed list, which is
-/// the same "derived coverage that is actually restated" failure this file exists
-/// to avoid. `CARGO_MANIFEST_DIR` is compile-time and does not depend on the
-/// runner's working directory.
-fn source_files() -> Vec<(String, String)> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut out = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read src/") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let rel = path
-                    .strip_prefix(&root)
-                    .expect("under src/")
-                    .to_string_lossy()
-                    .into_owned();
-                out.push((rel, std::fs::read_to_string(&path).expect("read source")));
-            }
-        }
-    }
-    assert!(
-        out.len() > 5,
-        "the src/ walk found only {} files — the walk itself is broken, and every \
-         assertion below would be vacuous",
-        out.len()
-    );
-    out.sort();
-    out
-}
 
 /// One derived handler call site.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -450,7 +232,7 @@ fn path_start(chars: &[char], i: usize) -> usize {
 ///
 /// A `::`-prefixed occurrence (`assert_from_request_parts::<AppQuery<…>>()`) is
 /// rejected by looking at the char BEFORE the colon, which is what keeps the
-/// trait assertion in `http/mod.rs` out of the derived set.
+/// trait assertion in `http/extract.rs` out of the derived set.
 fn is_argument_ascription(chars: &[char], at: usize) -> bool {
     let mut back = path_start(chars, at);
     while back > 0 && chars[back - 1].is_whitespace() {
@@ -945,7 +727,7 @@ fn the_call_site_count_is_the_tripwire_on_a_dated_snapshot() {
     // Failing here is not a defect: it means a query-reading route was added,
     // moved or removed, and someone should look at its classification. What it is
     // NOT is the thing standing between the tree and an unclassified route —
-    // `http/mod.rs`'s `QueryKeyPolicy` bound is, and that is a compile error.
+    // `http/extract.rs`'s `QueryKeyPolicy` bound is, and that is a compile error.
     let sites = call_sites();
     assert_eq!(
         sites.len(),
@@ -1081,7 +863,9 @@ const MENTION_SHAPES: &str = r##"
 /* AppQuery<NeverSeenInABlockComment> */
 const PROSE: &str = "AppStrictQuery<NeverSeenInAStringLiteral>";
 
-use super::{AppState, AppStrictQuery, rfc3339};
+use netroll_app::state::AppState;
+
+use super::{AppStrictQuery, rfc3339};
 use crate::http::AppQuery;
 pub use crate::http::AppStrictQuery;
 
@@ -1192,8 +976,8 @@ const CALL_SITE_SHAPES: &str = r##"
 //! AppQuery(doc): AppQuery<NeverSeenInModuleDoc>
 //!
 //! A doc comment that QUOTES `#[cfg(test)]` while explaining why something is not
-//! gated. `src/http/mod.rs` has two of these (`:539`, `:550`) and they truncated
-//! this register's view of that whole file until 2026-08-27 — see
+//! gated. `src/http/mod.rs` had two of these (one is in `src/http/extract.rs`
+//! now) and they truncated this register's view of that file until 2026-08-27 — see
 //! `production_code`. Every real call site below sits AFTER this line, so a
 //! parse that cuts the raw source instead of the lexed source sees none of them.
 const ALSO_NOT_A_CUT: &str = "#[cfg(test)]";
@@ -1263,7 +1047,7 @@ async fn other_extractors(
 }
 
 // REVIEW (MUT-1): an item-level `#[cfg(test)]` inside a PRODUCTION impl, the
-// exact shape of `src/http/rate_limit.rs:73`. The old truncating cut discarded
+// exact shape of `tracked_keys` in `src/rate_limit.rs`. The old truncating cut discarded
 // everything below this point — including the production method beside it and
 // the call site after it.
 struct HasATestOnlyAccessor;

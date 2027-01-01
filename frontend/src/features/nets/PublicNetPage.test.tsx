@@ -7,20 +7,7 @@ import { RouterProvider, createMemoryRouter } from "react-router";
 
 import { messageForProblemType } from "../../errors/problemMessages";
 import { PublicNetPage } from "./PublicNetPage";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
-
-function noContent(): Response {
-  return new Response(null, { status: 204 });
-}
+import { jsonResponse, noContent } from "../../test/fetchStubs";
 
 /** One served connection, flat with `null`s exactly as the API serves it. */
 function connection(overrides: Record<string, unknown>): Record<string, unknown> {

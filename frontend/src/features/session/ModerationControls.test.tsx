@@ -198,3 +198,20 @@ describe("ModerationControls", () => {
   });
 
 });
+
+// A refused or timed-out moderation must not leave the controls busy for good.
+describe("ModerationControls after a refusal", () => {
+  it("lets go of the action, so a second press sends again", async () => {
+    const moderateCheckIn = vi
+      .fn()
+      .mockRejectedValueOnce(new ProblemError({ type: "/errors/request-timeout", status: 0 }))
+      .mockResolvedValue(summary());
+    renderControls({ deps: { moderateCheckIn } });
+
+    await userEvent.click(screen.getByRole("button", { name: /^remove$/i }));
+    await screen.findByRole("alert");
+    await userEvent.click(screen.getByRole("button", { name: /^remove$/i }));
+
+    await waitFor(() => expect(moderateCheckIn).toHaveBeenCalledTimes(2));
+  });
+});

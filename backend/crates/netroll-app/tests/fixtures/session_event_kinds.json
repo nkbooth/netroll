@@ -1,0 +1,21 @@
+[
+  "session.started",
+  "frequency.changed",
+  "checkin.added",
+  "checkin.updated",
+  "checkin.removed",
+  "roster.reordered",
+  "station.worked-set",
+  "session.note-set",
+  "roster.order-mode-set",
+  "session.closed",
+  "ncs.stalled",
+  "ncs.resumed",
+  "control.handed-off",
+  "station.blocked",
+  "station.outcome-set",
+  "cursor.moved",
+  "round.started",
+  "roster.arranged",
+  "checkin.enriched"
+]

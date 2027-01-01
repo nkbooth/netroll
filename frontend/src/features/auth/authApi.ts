@@ -1,24 +1,12 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-/**
- * Fetch wrapper for the auth API. Same-origin cookies carry the session;
- * failures arrive as RFC 9457 problem+json and surface as `ProblemError`.
- */
+/** The auth API, and the signed-in account's wire shape. */
 
+import { SLOW_REQUEST_TIMEOUT_MS, requestJson, requestJsonOrNull, requestNothing } from "../../api/client";
 import type { BotMitigationFields } from "../botMitigation/botMitigation";
 
-/** Wire shape of an RFC 9457 problem response. */
-export interface Problem {
-  type: string;
-  title?: string;
-  status: number;
-  detail?: string;
-  /** RFC 9457 extension member: which entry of a submitted connection list was
-   * refused, zero-based, as this client numbered it. Absent on
-   * every problem that is not about one connection — including a refusal about
-   * the connection SET, which belongs at the list head rather than on a row. */
-  connectionIndex?: number;
-}
+export { ProblemError } from "../../api/problem";
+export type { Problem } from "../../api/problem";
 
 /** The signed-in account as returned by the API (camelCase wire). */
 export interface Account {
@@ -54,81 +42,29 @@ export interface Account {
   isAdmin: boolean;
 }
 
-/** A failed API call, carrying the parsed problem for slug-based mapping. */
-export class ProblemError extends Error {
-  readonly problem: Problem;
-
-  constructor(problem: Problem) {
-    super(problem.title ?? problem.type);
-    this.name = "ProblemError";
-    this.problem = problem;
-  }
-}
-
-const JSON_HEADERS = { "content-type": "application/json" };
-
-/** Parses a failed response's problem+json and throws it as `ProblemError`. */
-export async function throwProblem(response: Response): Promise<never> {
-  let problem: Problem;
-  try {
-    problem = (await response.json()) as Problem;
-  } catch {
-    problem = { type: "/errors/unknown", status: response.status };
-  }
-  throw new ProblemError(problem);
-}
-
 /** Requests a magic link for `email`. Resolves on 202. */
 export async function requestMagicLink(
   email: string,
   bot?: BotMitigationFields,
 ): Promise<void> {
-  const response = await fetch("/api/magic-links", {
+  return requestNothing("/api/magic-links", {
     method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ email, ...bot }),
+    json: { email, ...bot },
+    timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
 }
 
 /** Consumes a magic-link token, establishing the cookie session. */
 export async function createSession(token: string): Promise<Account> {
-  const response = await fetch("/api/sessions", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ token }),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as Account;
+  return requestJson("/api/sessions", { method: "POST", json: { token } });
 }
 
 /** The current account, or null when signed out (401 is not an error). */
 export async function fetchCurrentAccount(): Promise<Account | null> {
-  const response = await fetch("/api/accounts/me", {
-    credentials: "same-origin",
-  });
-  if (response.status === 401) {
-    return null;
-  }
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as Account;
+  return requestJsonOrNull("/api/accounts/me", 401);
 }
 
 /** Revokes the current session server-side (sign-out). */
 export async function deleteCurrentSession(): Promise<void> {
-  const response = await fetch("/api/sessions/current", {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok && response.status !== 401) {
-    await throwProblem(response);
-  }
+  return requestNothing("/api/sessions/current", { method: "DELETE" }, [401]);
 }

@@ -52,7 +52,7 @@ describe("router", () => {
       screen.getByRole("heading", { level: 1, name: /netroll/i }),
     ).toBeInTheDocument();
     expect(
-      await screen.findByText(/no nets are live right now/i),
+      await screen.findByText(/nothing is live right now/i),
     ).toBeInTheDocument();
   });
 

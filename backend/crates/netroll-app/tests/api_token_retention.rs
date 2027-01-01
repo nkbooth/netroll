@@ -6,8 +6,7 @@
 //! `schema_token_retention.rs` covers the three prune predicates; this covers
 //! the composition. Time is an INPUT, so there are no sleeps and no timing flake.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod support;
 
 use chrono::{DateTime, Utc};
 use netroll_adapters::pg::email_changes::EmailChangeRepo;
@@ -17,57 +16,19 @@ use netroll_app::retention::run_retention_prune_tick;
 use netroll_domain::ports::Clock;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::clock::FakeClock;
 use uuid::Uuid;
 
-/// Wall clock the test owns outright — the sweep's cutoff is derived from it,
-/// so "past the window" is set rather than waited for.
-#[derive(Clone)]
-struct FakeClock {
-    millis: Arc<AtomicU64>,
-}
-
-impl FakeClock {
-    fn new(start: u64) -> Self {
-        Self {
-            millis: Arc::new(AtomicU64::new(start)),
-        }
-    }
-}
-
-impl Clock for FakeClock {
-    fn now_epoch_millis(&self) -> u64 {
-        self.millis.load(Ordering::SeqCst)
-    }
-}
-
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support::postgres::TestDatabase, PgPool) {
+    let database = support::postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 const NOW_MILLIS: u64 = 1_800_000_000_000;
@@ -95,7 +56,7 @@ const COUNT_EMAIL_CHANGES: &str = "SELECT count(*) FROM email_change_tokens";
 /// cutoff is an argument rather than an elapsed duration.
 #[tokio::test]
 async fn one_tick_prunes_every_table_and_reports_what_it_removed() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let clock = FakeClock::new(NOW_MILLIS);
     let cutoff = NOW_MILLIS - RETENTION_MILLIS;
 
@@ -203,7 +164,7 @@ async fn one_tick_prunes_every_table_and_reports_what_it_removed() {
 async fn a_tick_with_nothing_dead_removes_nothing() {
     // The quiet-instance case: a sweep over a database with no dead rows is a
     // no-op that still succeeds, which is what makes hourly re-running safe.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let clock = FakeClock::new(NOW_MILLIS);
 
     let account_id = Uuid::now_v7();

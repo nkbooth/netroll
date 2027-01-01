@@ -28,3 +28,10 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Vitest coverage reports, never committed.
+/coverage/
+
+# Stryker — its sandbox and mutation reports, never committed.
+/.stryker-tmp/
+/reports/

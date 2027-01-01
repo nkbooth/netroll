@@ -1,217 +1,20 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for profile management: real router,
-//! real Postgres (testcontainers), capturing fake mailer. Asserts status
+//! real Postgres (a database of its own), capturing fake mailer. Asserts status
 //! codes, problem+json `type` slugs, and body values — never message prose
 //! (house TDD rule).
 
-use std::sync::{Arc, Mutex};
+mod support;
 
-use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use netroll_domain::profile::gravatar_url;
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::sign_in_consent;
+use support::app::test_app;
+use support::http::send_json;
 use tower::ServiceExt;
-
-/// Mailer that records sends instead of speaking SMTP.
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool, mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("read body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-/// Signs a fresh email all the way in and records consent (profile
-/// management is gated on `ConsentedAccount`). Returns the session cookie
-/// pair.
-async fn sign_in_and_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("link carries a token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route request");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("201 sets the session cookie")
-        .to_str()
-        .expect("cookie header is ascii")
-        .split(';')
-        .next()
-        .expect("cookie pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    cookie
-}
 
 fn full_profile_json() -> Value {
     json!({
@@ -225,7 +28,7 @@ fn full_profile_json() -> Value {
 #[tokio::test]
 async fn putting_a_full_profile_persists_normalizes_grid_and_me_agrees() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     let (status, body) = send_json(
         app.router(),
@@ -253,7 +56,7 @@ async fn putting_a_full_profile_persists_normalizes_grid_and_me_agrees() {
 #[tokio::test]
 async fn gravatar_url_defaults_from_the_stored_email_and_survives_a_custom_avatar() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     // Before any avatar is set: avatarUrl null, gravatarUrl derived from
     // the stored email — pinned to the known vector for op@example.com.
@@ -285,7 +88,7 @@ async fn gravatar_url_defaults_from_the_stored_email_and_survives_a_custom_avata
 #[tokio::test]
 async fn invalid_grid_is_a_400_grid_invalid_with_reason_specific_detail() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     let (status_a, problem_a) = send_json(
         app.router(),
@@ -327,7 +130,7 @@ async fn invalid_grid_is_a_400_grid_invalid_with_reason_specific_detail() {
 #[tokio::test]
 async fn invalid_display_name_and_avatar_url_are_400_validation_problems() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     let (status, problem) = send_json(
         app.router(),
@@ -364,7 +167,7 @@ async fn a_too_long_and_a_control_character_display_name_carry_distinct_detail()
     // and answered by reciting BOTH rules. This asserts WHICH FAULT reached the
     // wire — behaviour, not wording — so the sentence stays free to change.
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     let mut details = Vec::new();
     for bad in [json!("x".repeat(65)), json!("Mar\u{0085}ia")] {
@@ -410,7 +213,7 @@ async fn a_too_long_and_a_control_character_display_name_carry_distinct_detail()
 #[tokio::test]
 async fn null_omitted_and_empty_all_clear_a_previously_set_field() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     for clearing_body in [
         json!({ "displayName": null, "location": "Hartford, CT" }),
@@ -455,7 +258,7 @@ async fn null_omitted_and_empty_all_clear_a_previously_set_field() {
 #[tokio::test]
 async fn null_and_empty_clear_location_grid_and_avatar_url_explicitly() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     for (field, clearing_value) in [
         ("location", Value::Null),
@@ -570,7 +373,7 @@ async fn signed_in_but_unconsented_account_is_403_consent_required() {
 #[tokio::test]
 async fn profile_put_never_touches_the_callsign_and_me_reads_null_before_set() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     // Before anything is set: the four new fields read null on /me and all
     // already-shipped fields are still present.

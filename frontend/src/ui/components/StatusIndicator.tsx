@@ -54,9 +54,8 @@ const containerStyle: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   gap: "var(--space-1)",
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
 };
 
 /** Color + icon + label status pill. All three signals always render. */

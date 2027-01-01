@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-/**
- * Fetch wrapper for net-definition CRUD. Cookie-authenticated
- * like the other account endpoints; failures arrive as problem+json and
- * surface as `ProblemError` (reusing `authApi`'s `throwProblem`).
- */
+/** Net-definition CRUD: a net's connections, owners, schedule and delivery targets, and their wire shapes. */
 
-import { throwProblem } from "../auth/authApi";
+import { requestJson, requestJsonOrNull, requestNothing } from "../../api/client";
 import type { BotMitigationFields } from "../botMitigation/botMitigation";
 
 /** One owner of a net, for display in the owner panel. The
@@ -239,17 +235,9 @@ export async function getOwnedNets(cursor?: string): Promise<OwnedNetsPage> {
     search.set("cursor", cursor);
   }
   const query = search.toString();
-  const response = await fetch(
+  const body = await requestJson<{ items?: unknown; nextCursor?: string | null }>(
     query === "" ? "/api/net-definitions" : `/api/net-definitions?${query}`,
-    { credentials: "same-origin" },
   );
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  const body = (await response.json()) as {
-    items?: unknown;
-    nextCursor?: string | null;
-  };
   // Our own server always sends both keys (`nextCursor` is `null` on the last
   // page), so a missing one is a contract break. It surfaces here rather than
   // being smoothed: `?? null` would read every page as the last one, and an
@@ -398,34 +386,18 @@ export function formatFrequencyMhz(hz: number): string {
   return `${sign}${whole}.${khz}.${subKhz}`;
 }
 
-async function readDefinition(response: Response): Promise<NetDefinition> {
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as NetDefinition;
-}
-
 /** Creates a net definition, born with the connection list `fields` names.
  * Resolves with the created definition on 201. */
 export async function createNetDefinition(
   fields: NetDefinitionCreateFields,
   bot?: BotMitigationFields,
 ): Promise<NetDefinition> {
-  const response = await fetch("/api/net-definitions", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...fields, ...bot }),
-  });
-  return readDefinition(response);
+  return requestJson("/api/net-definitions", { method: "POST", json: { ...fields, ...bot } });
 }
 
 /** Loads a net definition the signed-in account owns. */
 export async function getNetDefinition(id: string): Promise<NetDefinition> {
-  const response = await fetch(`/api/net-definitions/${id}`, {
-    credentials: "same-origin",
-  });
-  return readDefinition(response);
+  return requestJson(`/api/net-definitions/${id}`);
 }
 
 /** Edits a net definition's scalar fields; the server increments the version.
@@ -435,13 +407,7 @@ export async function updateNetDefinition(
   id: string,
   fields: NetDefinitionFields,
 ): Promise<NetDefinition> {
-  const response = await fetch(`/api/net-definitions/${id}`, {
-    method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(fields),
-  });
-  return readDefinition(response);
+  return requestJson(`/api/net-definitions/${id}`, { method: "PUT", json: fields });
 }
 
 /**
@@ -451,14 +417,7 @@ export async function updateNetDefinition(
  * 404). No session is required, though same-origin cookies are harmless.
  */
 export async function getNetByToken(token: string): Promise<PublicNetView> {
-  const response = await fetch(
-    `/api/net-definitions/by-token/${token}`,
-    { credentials: "same-origin" },
-  );
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as PublicNetView;
+  return requestJson(`/api/net-definitions/by-token/${token}`);
 }
 
 /**
@@ -520,24 +479,15 @@ export async function setNetConnections(
   expectedDefinitionVersion: number,
   connections: NetConnectionInput[],
 ): Promise<NetDefinition> {
-  const response = await fetch(`/api/net-definitions/${id}/connections`, {
+  return requestJson(`/api/net-definitions/${id}/connections`, {
     method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ expectedDefinitionVersion, connections }),
+    json: { expectedDefinitionVersion, connections },
   });
-  return readDefinition(response);
 }
 
 /** Deletes a net definition. Resolves on 204. */
 export async function deleteNetDefinition(id: string): Promise<void> {
-  const response = await fetch(`/api/net-definitions/${id}`, {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(`/api/net-definitions/${id}`, { method: "DELETE" });
 }
 
 /**
@@ -549,13 +499,7 @@ export async function addNetOwner(
   id: string,
   callsign: string,
 ): Promise<NetDefinition> {
-  const response = await fetch(`/api/net-definitions/${id}/owners`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ callsign }),
-  });
-  return readDefinition(response);
+  return requestJson(`/api/net-definitions/${id}/owners`, { method: "POST", json: { callsign } });
 }
 
 /**
@@ -567,13 +511,7 @@ export async function removeNetOwner(
   id: string,
   accountId: string,
 ): Promise<void> {
-  const response = await fetch(
-    `/api/net-definitions/${id}/owners/${accountId}`,
-    { method: "DELETE", credentials: "same-origin" },
-  );
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(`/api/net-definitions/${id}/owners/${accountId}`, { method: "DELETE" });
 }
 
 /**
@@ -585,16 +523,11 @@ export async function setNetSchedule(
   id: string,
   schedule: Schedule,
 ): Promise<Occurrence[]> {
-  const response = await fetch(`/api/net-definitions/${id}/schedule`, {
+  const answer = await requestJson<OccurrencesResponse>(`/api/net-definitions/${id}/schedule`, {
     method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(schedule),
+    json: schedule,
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return ((await response.json()) as OccurrencesResponse).occurrences;
+  return answer.occurrences;
 }
 
 /** Loads a net's STORED schedule rule — the seam the edit
@@ -602,52 +535,26 @@ export async function setNetSchedule(
  * net with no schedule returns; a schedule has no meaningful empty shape, so
  * the absent body IS the "unscheduled" signal and must not be read as JSON. */
 export async function getNetSchedule(id: string): Promise<Schedule | null> {
-  const response = await fetch(`/api/net-definitions/${id}/schedule`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  if (response.status === 204) {
-    return null;
-  }
-  return (await response.json()) as Schedule;
+  return requestJsonOrNull(`/api/net-definitions/${id}/schedule`, 204);
 }
 
 /** Clears a net's schedule and its future occurrences.
  * Resolves on 204. */
 export async function clearNetSchedule(id: string): Promise<void> {
-  const response = await fetch(`/api/net-definitions/${id}/schedule`, {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(`/api/net-definitions/${id}/schedule`, { method: "DELETE" });
 }
 
 /** Loads a net's upcoming planned occurrences, ascending. */
 export async function getNetOccurrences(id: string): Promise<Occurrence[]> {
-  const response = await fetch(`/api/net-definitions/${id}/occurrences`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return ((await response.json()) as OccurrencesResponse).occurrences;
+  const answer = await requestJson<OccurrencesResponse>(`/api/net-definitions/${id}/occurrences`);
+  return answer.occurrences;
 }
 
 /** Loads a net's delivery config. A net with no config yet
  * resolves with the empty/off shape (200), not an error. The webhook secret
  * plaintext is never present here — only `webhookSecretSet`. */
 export async function getDeliveryConfig(id: string): Promise<DeliveryConfig> {
-  const response = await fetch(`/api/net-definitions/${id}/delivery-config`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as DeliveryConfig;
+  return requestJson(`/api/net-definitions/${id}/delivery-config`);
 }
 
 /**
@@ -656,32 +563,20 @@ export async function getDeliveryConfig(id: string): Promise<DeliveryConfig> {
  * `webhookSecret` in plaintext — the ONLY time it is ever returned, so the owner
  * must copy it now. A `/errors/delivery-config-invalid` problem (e.g. a
  * non-https or blocked webhook URL) throws `ProblemError` with the field-level
- * detail.
+ * detail. A `/errors/delivery-recipient-not-staff` problem throws one whose
+ * `refusedEmails` lists, normalized, each address that is not an owner's or a
+ * net control's, logger's or relay's on this net, or whose account is disabled,
+ * being deleted or unverified; nothing was stored.
  */
 export async function setDeliveryConfig(
   id: string,
   input: DeliveryConfigInput,
 ): Promise<DeliveryConfigResult> {
-  const response = await fetch(`/api/net-definitions/${id}/delivery-config`, {
-    method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as DeliveryConfigResult;
+  return requestJson(`/api/net-definitions/${id}/delivery-config`, { method: "PUT", json: input });
 }
 
 /** Clears a net's delivery config — the "delivery off" state.
  * Resolves on 204. */
 export async function clearDeliveryConfig(id: string): Promise<void> {
-  const response = await fetch(`/api/net-definitions/${id}/delivery-config`, {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(`/api/net-definitions/${id}/delivery-config`, { method: "DELETE" });
 }

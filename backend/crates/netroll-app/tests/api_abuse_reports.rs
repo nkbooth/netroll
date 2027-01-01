@@ -1,99 +1,28 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for the public abuse-report endpoint:
-//! real router, real Postgres (testcontainers), capturing fake mailer. Asserts
+//! real router, real Postgres (a database of its own), capturing fake mailer. Asserts
 //! status codes and DB side-effects (the recorded ROW), never response prose
 //! (house TDD rule). Reuses the bot-mitigation + IP-limiter hardening.
 
-use std::sync::Arc;
+mod support;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use netroll_app::bot_mitigation::BotMitigation;
 use netroll_app::config::resolve_bot_mitigation_secret;
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::bot_mitigation::issue_form_token;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::app::{TestApp, test_app_configured};
+use support::bot_mitigation::{BOT_SECRET_RAW, human_form_token};
 use tower::ServiceExt;
 
-const BOT_SECRET_RAW: &str = "test-bot-mitigation-secret";
-const BOT_SECRET_BYTES: &[u8] = b"test-bot-mitigation-secret";
-
-#[derive(Default)]
-struct NoopMailer;
-
-impl Mailer for NoopMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        _to: &'a str,
-        _link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        _to: &'a str,
-        _link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        _to: &'a str,
-        _n: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    pool: PgPool,
-}
-
 impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
     async fn report_rows(&self) -> i64 {
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM abuse_reports")
             .fetch_one(&self.pool)
             .await
             .expect("count reports")
-    }
-}
-
-async fn test_app(customize: impl FnOnce(AppState) -> AppState) -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-    let state = customize(AppState::new(
-        pool.clone(),
-        Arc::new(NoopMailer),
-        "http://localhost:5173".into(),
-    ));
-    TestApp {
-        _container: container,
-        state,
-        pool,
     }
 }
 
@@ -110,20 +39,9 @@ async fn post_report(router: Router, body: Value, forwarded_for: Option<&str>) -
     router.oneshot(request).await.expect("route").status()
 }
 
-fn wall_now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("after epoch")
-        .as_millis() as u64
-}
-
-fn human_form_token() -> String {
-    issue_form_token(BOT_SECRET_BYTES, wall_now_millis() - 5_000)
-}
-
 #[tokio::test]
 async fn a_valid_report_is_recorded_as_a_row() {
-    let app = test_app(|s| s).await;
+    let app = test_app_configured(|s| s).await;
     let status = post_report(
         app.router(),
         json!({ "body": "someone is spamming net titles", "reporterContact": "W1RPT" }),
@@ -136,7 +54,7 @@ async fn a_valid_report_is_recorded_as_a_row() {
 
 #[tokio::test]
 async fn an_empty_or_overlong_body_is_rejected_and_writes_no_row() {
-    let app = test_app(|s| s).await;
+    let app = test_app_configured(|s| s).await;
 
     let empty = post_report(app.router(), json!({ "body": "   " }), Some("203.0.113.2")).await;
     assert_eq!(empty, StatusCode::BAD_REQUEST);
@@ -158,7 +76,7 @@ async fn an_empty_or_overlong_body_is_rejected_and_writes_no_row() {
 
 #[tokio::test]
 async fn a_filled_honeypot_is_dropped_with_a_neutral_202_and_no_row() {
-    let app = test_app(|s| {
+    let app = test_app_configured(|s| {
         let secret = resolve_bot_mitigation_secret(Some(BOT_SECRET_RAW.into()))
             .expect("resolves")
             .expect("enabled");
@@ -183,7 +101,7 @@ async fn a_filled_honeypot_is_dropped_with_a_neutral_202_and_no_row() {
 
 #[tokio::test]
 async fn a_valid_human_report_passes_bot_mitigation_and_records() {
-    let app = test_app(|s| {
+    let app = test_app_configured(|s| {
         let secret = resolve_bot_mitigation_secret(Some(BOT_SECRET_RAW.into()))
             .expect("resolves")
             .expect("enabled");
@@ -203,7 +121,7 @@ async fn a_valid_human_report_passes_bot_mitigation_and_records() {
 
 #[tokio::test]
 async fn reports_over_the_ip_rate_limit_are_429_and_a_different_ip_is_unaffected() {
-    let app = test_app(|s| s).await;
+    let app = test_app_configured(|s| s).await;
     let noisy = "203.0.113.9";
 
     // The burst of 5 from one IP passes.
@@ -237,7 +155,7 @@ async fn a_blank_leading_hop_in_x_forwarded_for_still_keys_on_the_real_ip() {
     // header must still be found and given its OWN bucket — not fall through
     // to the shared `unknown` bucket, which would let this traffic exhaust a
     // bucket other, genuinely-headerless requests also share.
-    let app = test_app(|s| s).await;
+    let app = test_app_configured(|s| s).await;
     let messy = ", 203.0.113.9";
 
     for n in 0..5 {
@@ -263,5 +181,131 @@ async fn a_blank_leading_hop_in_x_forwarded_for_still_keys_on_the_real_ip() {
         headerless,
         StatusCode::ACCEPTED,
         "the unknown bucket was never touched by the messy-header traffic"
+    );
+}
+
+/// The production router with `TRUSTED_PROXIES` resolved from `raw`.
+async fn trusting_router(raw: &str) -> (TestApp, Router) {
+    let proxies = netroll_app::config::resolve_trusted_proxies(Some(raw.to_owned()))
+        .expect("valid TRUSTED_PROXIES");
+    let app = test_app_configured(|s| s.with_trusted_proxies(proxies)).await;
+    let router = netroll_app::http::api_router_ip_limited(app.state.clone());
+    (app, router)
+}
+
+/// POSTs a report from the TCP `peer` with the given `X-Forwarded-For`.
+async fn post_report_from(
+    router: Router,
+    peer: std::net::SocketAddr,
+    forwarded_for: &str,
+    n: usize,
+) -> StatusCode {
+    use axum::extract::ConnectInfo;
+
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/abuse-reports")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", forwarded_for.to_owned())
+        .body(Body::from(
+            json!({ "body": format!("report {n}") }).to_string(),
+        ))
+        .expect("build");
+    request.extensions_mut().insert(ConnectInfo(peer));
+    router.oneshot(request).await.expect("route").status()
+}
+
+#[tokio::test]
+async fn a_spoofed_forwarded_for_from_an_untrusted_peer_shares_the_peers_bucket() {
+    use std::net::SocketAddr;
+
+    let (_app, router) = trusting_router("10.0.0.0/8").await;
+    let direct_peer = SocketAddr::from(([192, 0, 2, 30], 40_000));
+
+    let mut statuses = Vec::new();
+    for n in 0..6 {
+        statuses.push(
+            post_report_from(router.clone(), direct_peer, &format!("203.0.113.{n}"), n).await,
+        );
+    }
+    assert!(
+        statuses[..5].iter().all(|s| *s == StatusCode::ACCEPTED),
+        "the burst is admitted: {statuses:?}"
+    );
+    assert_eq!(
+        statuses[5],
+        StatusCode::TOO_MANY_REQUESTS,
+        "a spoofed header must not buy a fresh bucket"
+    );
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_reports_key_on_the_rightmost_hop() {
+    use std::net::SocketAddr;
+
+    let (_app, router) = trusting_router("10.0.0.0/8").await;
+    let proxy_peer = SocketAddr::from(([10, 0, 0, 2], 40_000));
+
+    // Seven real clients behind one forged leftmost hop: keying on the forged
+    // hop would trip at the sixth.
+    for n in 0..7 {
+        let status = post_report_from(
+            router.clone(),
+            proxy_peer,
+            &format!("198.51.100.66, 203.0.113.{n}"),
+            n,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "distinct real clients get distinct buckets (client {n})"
+        );
+    }
+
+    // One real client behind a fresh forged prefix each time trips its own
+    // bucket.
+    let mut last = StatusCode::ACCEPTED;
+    for n in 100..106 {
+        last = post_report_from(
+            router.clone(),
+            proxy_peer,
+            &format!("192.0.2.{n}, 198.51.100.7"),
+            n,
+        )
+        .await;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn reports_with_no_decidable_address_share_one_bucket() {
+    let app = test_app_configured(|s| s).await;
+
+    let mut statuses = Vec::new();
+    for n in 0..6 {
+        statuses
+            .push(post_report(app.router(), json!({ "body": format!("anon {n}") }), None).await);
+    }
+    assert!(
+        statuses[..5].iter().all(|s| *s == StatusCode::ACCEPTED),
+        "the burst is admitted: {statuses:?}"
+    );
+    assert_eq!(
+        statuses[5],
+        StatusCode::TOO_MANY_REQUESTS,
+        "addressless reports share one bucket"
+    );
+
+    let addressed = post_report(
+        app.router(),
+        json!({ "body": "has an address" }),
+        Some("203.0.113.77"),
+    )
+    .await;
+    assert_eq!(
+        addressed,
+        StatusCode::ACCEPTED,
+        "an address keeps its own bucket"
     );
 }

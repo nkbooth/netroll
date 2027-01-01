@@ -3,6 +3,16 @@
   "plugins": ["react", "typescript", "oxc"],
   "rules": {
     "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
+    "react/only-export-components": ["warn", { "allowConstantExport": true }],
+    "no-restricted-globals": [
+      "error",
+      { "name": "fetch", "message": "Call the client in src/api/client.ts: it gives every request a time limit." }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["src/api/client.ts", "**/*.test.ts", "**/*.test.tsx", "e2e/**"],
+      "rules": { "no-restricted-globals": "off" }
+    }
+  ]
 }

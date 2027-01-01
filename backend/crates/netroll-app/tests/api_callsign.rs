@@ -1,227 +1,27 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for callsign reservation & change: real
-//! router, real Postgres (testcontainers), capturing fake mailer. This
+//! router, real Postgres (a database of its own), capturing fake mailer. This
 //! route is the first production consumer of the `ConsentedAccount` guard.
 //! Asserts status codes and problem+json `type` slugs, never
 //! message strings (house TDD rule).
 
-use std::sync::{Arc, Mutex};
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
+use axum::http::StatusCode;
+use netroll_adapters::pg::sessions::SessionRepo;
 use netroll_domain::auth::hash_token;
 use netroll_domain::consent::{CURRENT_TERMS_VERSION, ConsentRecord};
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
-use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use serde_json::json;
+use support::accounts::sign_in_consent;
+use support::app::{TestApp, test_app};
+use support::http::send_json_with_cookie;
 use uuid::Uuid;
 
 /// Mirrors the private constant in `netroll_app::http` — the wire cookie
 /// name is a fixed contract, not an implementation detail worth exposing
 /// just for tests.
 const SESSION_COOKIE: &str = "__Host-netroll-session";
-
-/// Mailer that records sends instead of speaking SMTP.
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    pool: PgPool,
-    mailer: Arc<CapturingMailer>,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        pool,
-        mailer,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Option<String>, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let set_cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .map(|v| v.to_str().expect("cookie header is ascii").to_owned());
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("read body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, set_cookie, json)
-}
-
-/// Signs a fresh email all the way in and records consent, since callsign
-/// reservation is gated on `ConsentedAccount`. Returns the session cookie
-/// pair.
-async fn sign_in_and_consent(app: &TestApp, email: &str) -> String {
-    let (status, _, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("link carries a token")
-        .1
-        .to_owned();
-    let (status, set_cookie, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/sessions",
-        Some(json!({ "token": token })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let cookie = set_cookie
-        .expect("201 sets the session cookie")
-        .split(';')
-        .next()
-        .expect("cookie pair")
-        .to_owned();
-
-    let (status, _, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    cookie
-}
 
 /// Fabricates a live session for `account_id` bypassing the normal
 /// magic-link flow (needed to model states — like an unverified email —
@@ -236,8 +36,7 @@ async fn mint_session_cookie(app: &TestApp, account_id: Uuid) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock after epoch")
         .as_millis() as u64;
-    app.state
-        .sessions
+    SessionRepo::new(app.pool.clone())
         .insert(account_id, hash, now, now + 60 * 60 * 1000)
         .await
         .expect("insert session directly");
@@ -250,9 +49,9 @@ async fn mint_session_cookie(app: &TestApp, account_id: Uuid) -> String {
 #[tokio::test]
 async fn setting_a_callsign_normalizes_and_the_change_persists() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
-    let (status, _, body) = send_json(
+    let (status, _, body) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -263,16 +62,17 @@ async fn setting_a_callsign_normalizes_and_the_change_persists() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["callsign"], "W1AW");
 
-    let (_, _, me) = send_json(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
+    let (_, _, me) =
+        send_json_with_cookie(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
     assert_eq!(me["callsign"], "W1AW", "a subsequent GET /me agrees");
 }
 
 #[tokio::test]
 async fn malformed_callsign_is_a_400_with_a_reason_specific_detail() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
-    let (status_a, _, problem_a) = send_json(
+    let (status_a, _, problem_a) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -288,7 +88,7 @@ async fn malformed_callsign_is_a_400_with_a_reason_specific_detail() {
         .to_owned();
     assert!(!detail_a.is_empty());
 
-    let (status_b, _, problem_b) = send_json(
+    let (status_b, _, problem_b) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -313,10 +113,10 @@ async fn malformed_callsign_is_a_400_with_a_reason_specific_detail() {
 #[tokio::test]
 async fn reserving_a_callsign_held_by_another_account_is_a_409_taken_problem() {
     let app = test_app().await;
-    let cookie_a = sign_in_and_consent(&app, "a@example.com").await;
-    let cookie_b = sign_in_and_consent(&app, "b@example.com").await;
+    let cookie_a = sign_in_consent(&app, "a@example.com").await;
+    let cookie_b = sign_in_consent(&app, "b@example.com").await;
 
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -326,7 +126,7 @@ async fn reserving_a_callsign_held_by_another_account_is_a_409_taken_problem() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, _, problem) = send_json(
+    let (status, _, problem) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -341,10 +141,10 @@ async fn reserving_a_callsign_held_by_another_account_is_a_409_taken_problem() {
 #[tokio::test]
 async fn changing_a_callsign_frees_it_for_another_account_through_the_real_api() {
     let app = test_app().await;
-    let cookie_a = sign_in_and_consent(&app, "a@example.com").await;
-    let cookie_b = sign_in_and_consent(&app, "b@example.com").await;
+    let cookie_a = sign_in_consent(&app, "a@example.com").await;
+    let cookie_b = sign_in_consent(&app, "b@example.com").await;
 
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -354,7 +154,7 @@ async fn changing_a_callsign_frees_it_for_another_account_through_the_real_api()
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, _, body) = send_json(
+    let (status, _, body) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -365,7 +165,7 @@ async fn changing_a_callsign_frees_it_for_another_account_through_the_real_api()
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["callsign"], "K1ABC");
 
-    let (status, _, body) = send_json(
+    let (status, _, body) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -385,7 +185,7 @@ async fn changing_a_callsign_frees_it_for_another_account_through_the_real_api()
 async fn unauthenticated_put_is_401() {
     let app = test_app().await;
 
-    let (status, _, problem) = send_json(
+    let (status, _, problem) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -403,7 +203,7 @@ async fn signed_in_but_unconsented_account_is_403_consent_required() {
 
     // Sign in WITHOUT recording consent — this route is the first
     // production consumer of the `ConsentedAccount` extractor.
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -419,7 +219,7 @@ async fn signed_in_but_unconsented_account_is_403_consent_required() {
         .expect("link carries a token")
         .1
         .to_owned();
-    let (status, set_cookie, _) = send_json(
+    let (status, set_cookie, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -435,7 +235,7 @@ async fn signed_in_but_unconsented_account_is_403_consent_required() {
         .expect("cookie pair")
         .to_owned();
 
-    let (status, _, problem) = send_json(
+    let (status, _, problem) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -462,6 +262,7 @@ async fn unverified_email_is_403_email_unverified() {
         .await
         .expect("seed unverified account");
     app.state
+        .identity
         .consents
         .record(
             account_id,
@@ -475,7 +276,7 @@ async fn unverified_email_is_403_email_unverified() {
 
     let cookie = mint_session_cookie(&app, account_id).await;
 
-    let (status, _, problem) = send_json(
+    let (status, _, problem) = send_json_with_cookie(
         app.router(),
         "PUT",
         "/api/accounts/me/callsign",
@@ -490,17 +291,17 @@ async fn unverified_email_is_403_email_unverified() {
 #[tokio::test]
 async fn no_callsign_is_no_regression_on_me_or_sign_out() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "op@example.com").await;
+    let cookie = sign_in_consent(&app, "op@example.com").await;
 
     let (status, _, me) =
-        send_json(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
+        send_json_with_cookie(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         me["callsign"].is_null(),
         "an account without a callsign still reads null, never an error"
     );
 
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "DELETE",
         "/api/sessions/current",

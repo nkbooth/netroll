@@ -6,37 +6,23 @@
 //! index the planner can use is what the filter surface depends on, and a doc
 //! comment claiming one exists is not evidence.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use std::collections::HashSet;
 
 use sqlx::PgPool;
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-    (container, pool)
+    (database, pool)
 }
 
 async fn columns(pool: &PgPool, table: &str) -> HashSet<String> {
@@ -78,7 +64,7 @@ async fn audit_log_carries_typed_context_columns() {
     // The linkage to a session/net must be a real uuid column, not a text
     // rendering inside jsonb — a text match agrees with a uuid only by accident
     // of formatting, and would fail silently (fewer rows, no error).
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let cols = columns(&pool, "audit_log").await;
 
     assert!(cols.contains("context_session_id"));
@@ -106,7 +92,7 @@ async fn audit_log_carries_typed_context_columns() {
 async fn the_context_columns_stay_pii_free_and_nullable() {
     // Most rows (sign-ins, admin reads) have no context at all — a NOT NULL
     // would force a sentinel, and the partial indexes assume real NULLs.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let nullable: Vec<String> = sqlx::query(
         "SELECT is_nullable FROM information_schema.columns
          WHERE table_name = 'audit_log'
@@ -137,7 +123,7 @@ async fn the_backfill_lifts_an_existing_metadata_session_id_into_the_typed_colum
     // metadata->>'netSessionId'. If the backfill missed them they would be
     // invisible to the new filter — the exact silent-underreporting failure the
     // typed column exists to prevent.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let actor = Uuid::now_v7();
     let session = Uuid::now_v7();
 
@@ -177,7 +163,7 @@ async fn every_audit_filter_has_a_supporting_ordered_index() {
     // Each filter walks the index in the review surface's own sort order so the
     // LIMIT terminates early. An index missing the DESC ordering would still be
     // "present" while forcing a full sort — assert the ordering, not just the name.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let defs = index_defs(&pool, "audit_log").await;
 
     for (name, key) in [
@@ -202,7 +188,7 @@ async fn every_audit_filter_has_a_supporting_ordered_index() {
 async fn the_target_and_context_indexes_are_partial() {
     // Most rows have no target/context; indexing their NULLs would bloat the
     // index with rows no filter can ever select.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let defs = index_defs(&pool, "audit_log").await;
 
     for name in [
@@ -219,7 +205,7 @@ async fn the_target_and_context_indexes_are_partial() {
 async fn there_is_no_index_on_the_low_selectivity_action_column() {
     // ~16 closed verbs: `action` is a post-filter, not a driving index. An index
     // here would be dead weight the planner ignores.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let defs = index_defs(&pool, "audit_log").await;
     assert!(
         !defs
@@ -235,7 +221,7 @@ async fn account_prefix_search_indexes_use_the_pattern_operator_class() {
     // non-C collation. Without text_pattern_ops the bounded prefix search
     // silently degrades to a sequential scan — trading the anti-harvesting
     // fence for a full table read.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let defs = index_defs(&pool, "accounts").await;
 
     for (name, key) in [
@@ -256,7 +242,7 @@ async fn email_gets_no_prefix_index_so_it_stays_exact_match_only() {
     // The anti-harvesting fence: callsign and display name are public radio
     // data and may be prefix-searched; an address must not be. No pattern-ops
     // index on email is the structural half of that decision.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let defs = index_defs(&pool, "accounts").await;
     assert!(
         !defs

@@ -1,298 +1,21 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for the check-in detail edit / remove / soft-lock
-//! surface: real router, real Postgres (testcontainers), capturing
+//! surface: real router, real Postgres (a database of its own), capturing
 //! fake mailer. Asserts status codes, problem+json `type` slugs, body values,
 //! and DB/log side-effects — never message prose (house TDD rule).
 
-use std::sync::Arc;
-use std::sync::Mutex;
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::StatusCode;
 use netroll_app::http::net_sessions::EDITABLE_CHECK_IN_FIELDS;
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::{sign_in_consent, sign_in_consent_callsign};
+use support::app::{TestApp, test_app};
+use support::http::send_json;
+use support::nets::{add_check_in, create_net, start_session};
 
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
-async fn sign_in_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    cookie
-}
-
-fn full_definition_json() -> Value {
-    json!({
-        "title": "Sunday Traffic Net",
-        "connections": [
-            { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-        ],
-        "netCategory": "traffic",
-        "netType": "open"
-    })
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(full_definition_json()),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("definition id").to_owned()
-}
-
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("session id").to_owned()
-}
-
-async fn grant(
+async fn grant_status(
     app: &TestApp,
     cookie: &str,
     session_id: &str,
@@ -308,28 +31,6 @@ async fn grant(
     )
     .await
     .0
-}
-
-/// Adds a callsign-only check-in and returns its `checkInId`.
-async fn add_check_in(app: &TestApp, cookie: &str, session_id: &str, callsign: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        &format!("/api/net-sessions/{session_id}/check-ins"),
-        Some(json!({ "callsign": callsign })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["roster"]
-        .as_array()
-        .expect("roster")
-        .iter()
-        .find(|e| e["callsign"] == callsign)
-        .expect("the added row")["checkInId"]
-        .as_str()
-        .expect("checkInId")
-        .to_owned()
 }
 
 fn edit(callsign: &str, version: u64) -> Value {
@@ -785,7 +486,7 @@ async fn a_logger_edits_a_check_in_and_the_summary_folds_the_update() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await,
+        grant_status(&app, &owner, &session_id, "w2bcd", "logger").await,
         StatusCode::OK
     );
 
@@ -947,7 +648,7 @@ async fn a_relay_cannot_edit_a_check_in() {
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "relay").await,
+        grant_status(&app, &owner, &session_id, "w2bcd", "relay").await,
         StatusCode::OK
     );
     let check_in_id = add_check_in(&app, &owner, &session_id, "W9XYZ").await;
@@ -1206,7 +907,7 @@ async fn acquire_returns_the_lease_and_a_competing_account_gets_409_lock_held() 
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await,
+        grant_status(&app, &owner, &session_id, "w2bcd", "logger").await,
         StatusCode::OK
     );
     let check_in_id = add_check_in(&app, &owner, &session_id, "W9XYZ").await;
@@ -1277,7 +978,7 @@ async fn a_different_account_holding_the_lock_blocks_an_edit_with_409_lock_held(
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
     assert_eq!(
-        grant(&app, &owner, &session_id, "w2bcd", "logger").await,
+        grant_status(&app, &owner, &session_id, "w2bcd", "logger").await,
         StatusCode::OK
     );
     let check_in_id = add_check_in(&app, &owner, &session_id, "W9XYZ").await;
@@ -1904,4 +1605,541 @@ async fn an_edited_relaying_station_derives_its_own_correction_annotation() {
     );
     assert_eq!(corrections[1]["from"], "W1ABC");
     assert_eq!(corrections[1]["to"], "W1ABD");
+}
+
+// --- A Relay corrects what it logged ------------------------------------------
+
+/// A live net whose owner granted W2BCD the Relay role: `(owner, relay, session)`.
+async fn net_with_a_relay(app: &TestApp) -> (String, String, String) {
+    let owner = sign_in_consent_callsign(app, "owner@example.com", "w1aw").await;
+    let relay = sign_in_consent_callsign(app, "relay@example.com", "w2bcd").await;
+    let definition_id = create_net(app, &owner).await;
+    let session_id = start_session(app, &owner, &definition_id).await;
+    assert_eq!(
+        grant_status(app, &owner, &session_id, "w2bcd", "relay").await,
+        StatusCode::OK
+    );
+    (owner, relay, session_id)
+}
+
+/// The three fields a Relay may set, with the CAS and the stored callsign.
+fn relay_sheet(callsign: &str, version: u64) -> Value {
+    json!({
+        "callsign": callsign,
+        "staying": "staying-for-comments",
+        "via": { "kind": "unlisted", "text": "Bill's phone patch" },
+        "relayedBy": "W3REL",
+        "expectedVersion": version,
+    })
+}
+
+async fn lock(
+    app: &TestApp,
+    method: &str,
+    cookie: &str,
+    session_id: &str,
+    check_in_id: &str,
+) -> StatusCode {
+    send_json(
+        app.router(),
+        method,
+        &format!("/api/net-sessions/{session_id}/check-ins/{check_in_id}/lock"),
+        None,
+        Some(cookie),
+    )
+    .await
+    .0
+}
+
+async fn put_check_in(
+    app: &TestApp,
+    cookie: &str,
+    session_id: &str,
+    check_in_id: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    send_json(
+        app.router(),
+        "PUT",
+        &format!("/api/net-sessions/{session_id}/check-ins/{check_in_id}"),
+        Some(body),
+        Some(cookie),
+    )
+    .await
+}
+
+/// The kinds of the events appended after `since`.
+async fn kinds_since(app: &TestApp, cookie: &str, session_id: &str, since: u64) -> Vec<String> {
+    let (status, body) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}/events?since={since}"),
+        None,
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body.as_array()
+        .expect("events")
+        .iter()
+        .map(|event| event["kind"].as_str().expect("kind").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_relay_locks_renews_and_releases_a_check_in_it_logged_but_not_one_the_owner_logged() {
+    let app = test_app().await;
+    let (owner, relay, session_id) = net_with_a_relay(&app).await;
+    let mine = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    let owners = add_check_in(&app, &owner, &session_id, "W9XYZ").await;
+
+    assert_eq!(
+        lock(&app, "POST", &relay, &session_id, &mine).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        lock(&app, "POST", &relay, &session_id, &mine).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        lock(&app, "DELETE", &relay, &session_id, &mine).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        lock(&app, "POST", &relay, &session_id, &owners).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        lock(&app, "DELETE", &relay, &session_id, &owners).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn a_relays_own_self_check_in_takes_the_self_path_not_the_relay_path() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let relay = sign_in_consent_callsign(&app, "relay@example.com", "w2bcd").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    // Checked in as a participant first: source self, added by the account that becomes the Relay.
+    let (status, body) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/check-ins"),
+        Some(json!({ "callsign": "W2BCD" })),
+        Some(&relay),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let self_entry = body["roster"]
+        .as_array()
+        .expect("roster")
+        .iter()
+        .find(|e| e["source"] == "self")
+        .expect("the self row")["checkInId"]
+        .as_str()
+        .expect("checkInId")
+        .to_owned();
+    assert_eq!(
+        grant_status(&app, &owner, &session_id, "w2bcd", "relay").await,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        lock(&app, "POST", &relay, &session_id, &self_entry).await,
+        StatusCode::FORBIDDEN
+    );
+    // The self path, unchanged: Staying moves, Way in and Relayed by are kept as stored.
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &self_entry,
+        relay_sheet("W2BCD", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = entry_of(&body, &self_entry);
+    assert_eq!(entry["staying"], "staying-for-comments");
+    assert_eq!(
+        entry.get("via").cloned().unwrap_or(Value::Null),
+        Value::Null
+    );
+    assert_eq!(
+        entry.get("relayedBy").cloned().unwrap_or(Value::Null),
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn a_relay_clears_the_way_in_and_the_relay_with_explicit_nulls() {
+    let app = test_app().await;
+    let (_owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    let (status, set) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("K2ABC", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Both are set first, or clearing them would prove nothing.
+    let before = entry_of(&set, &check_in_id);
+    assert_eq!(
+        before["via"],
+        json!({ "kind": "unlisted", "text": "Bill's phone patch" })
+    );
+    assert_eq!(before["relayedBy"], "W3REL");
+
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        json!({ "callsign": "K2ABC", "via": null, "relayedBy": null, "expectedVersion": 2 }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = entry_of(&body, &check_in_id);
+    assert_eq!(
+        entry.get("via").cloned().unwrap_or(Value::Null),
+        Value::Null
+    );
+    assert_eq!(
+        entry.get("relayedBy").cloned().unwrap_or(Value::Null),
+        Value::Null
+    );
+    // Staying was not sent, so it is kept.
+    assert_eq!(entry["staying"], "staying-for-comments");
+}
+
+#[tokio::test]
+async fn a_relay_cannot_lock_or_release_a_check_in_that_is_not_in_the_roster() {
+    let app = test_app().await;
+    let (_owner, relay, session_id) = net_with_a_relay(&app).await;
+    let unknown = uuid::Uuid::now_v7().to_string();
+
+    assert_eq!(
+        lock(&app, "POST", &relay, &session_id, &unknown).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        lock(&app, "DELETE", &relay, &session_id, &unknown).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn a_relays_staying_only_edit_keeps_the_way_in_and_the_relay() {
+    let app = test_app().await;
+    let (_owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    let (status, _) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("K2ABC", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        json!({ "callsign": "K2ABC", "staying": "in-and-out", "expectedVersion": 2 }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = entry_of(&body, &check_in_id);
+    assert_eq!(entry["staying"], "in-and-out");
+    assert_eq!(
+        entry["via"],
+        json!({ "kind": "unlisted", "text": "Bill's phone patch" })
+    );
+    assert_eq!(entry["relayedBy"], "W3REL");
+}
+
+#[tokio::test]
+async fn a_relay_sets_staying_way_in_and_relayed_by_on_its_own_check_in_and_keeps_the_rest() {
+    let app = test_app().await;
+    let (owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    // The owner fills every other field first, so keeping them is visible.
+    let mut seeded = serde_json::Map::new();
+    seeded.insert("callsign".into(), json!("K2ABC"));
+    seeded.insert("expectedVersion".into(), json!(1));
+    for (field, value) in seeded_field_values() {
+        if !["staying", "via", "relayedBy"].contains(&field) {
+            seeded.insert(field.into(), value);
+        }
+    }
+    let (status, before) = put_check_in(
+        &app,
+        &owner,
+        &session_id,
+        &check_in_id,
+        Value::Object(seeded),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = entry_of(&before, &check_in_id).clone();
+    let seq_before = event_count(&app, &owner, &session_id).await;
+
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("K2ABC", 2),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = entry_of(&body, &check_in_id);
+    assert_eq!(entry["staying"], "staying-for-comments");
+    assert_eq!(
+        entry["via"],
+        json!({ "kind": "unlisted", "text": "Bill's phone patch" })
+    );
+    assert_eq!(entry["relayedBy"], "W3REL");
+    for field in [
+        "callsign",
+        "name",
+        "location",
+        "grid",
+        "signalReport",
+        "precedence",
+        "traffic",
+        "notes",
+        "publicNote",
+    ] {
+        assert_eq!(entry[field], stored[field], "{field} is kept as stored");
+    }
+    assert_eq!(
+        kinds_since(&app, &owner, &session_id, seq_before).await,
+        vec!["checkin.updated".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn a_relay_sending_any_other_field_with_a_value_is_refused_and_appends_nothing() {
+    let app = test_app().await;
+    let (owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    let refused: [(&str, Value); 8] = [
+        ("signalReport", json!("59")),
+        ("precedence", json!("priority")),
+        ("traffic", json!(2)),
+        ("notes", json!("a staff note")),
+        ("publicNote", json!("a public note")),
+        ("name", json!("Bob")),
+        ("location", json!("Hartford, CT")),
+        ("grid", json!("FN31pr")),
+    ];
+    for (field, value) in refused {
+        let seq_before = event_count(&app, &owner, &session_id).await;
+        let mut body = relay_sheet("K2ABC", 1);
+        body[field] = value;
+
+        let (status, problem) = put_check_in(&app, &relay, &session_id, &check_in_id, body).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN, "{field}: {problem}");
+        assert_eq!(problem["type"], "/errors/forbidden", "{field}");
+        assert_eq!(
+            event_count(&app, &owner, &session_id).await,
+            seq_before,
+            "{field} appends nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_relay_sending_a_different_callsign_keeps_the_stored_one() {
+    let app = test_app().await;
+    let (_owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("W9ZZZ", 1),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(entry_of(&body, &check_in_id)["callsign"], "K2ABC");
+    assert_eq!(entry_of(&body, &check_in_id)["relayedBy"], "W3REL");
+}
+
+#[tokio::test]
+async fn a_relay_cannot_lock_or_edit_another_relays_check_in_or_a_self_check_in() {
+    let app = test_app().await;
+    let (owner, relay, session_id) = net_with_a_relay(&app).await;
+    let other_relay = sign_in_consent_callsign(&app, "relay2@example.com", "w4def").await;
+    assert_eq!(
+        grant_status(&app, &owner, &session_id, "w4def", "relay").await,
+        StatusCode::OK
+    );
+    let participant = sign_in_consent_callsign(&app, "participant@example.com", "k5ghi").await;
+    let theirs = add_check_in(&app, &other_relay, &session_id, "K2ABC").await;
+    let (status, body) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/check-ins"),
+        Some(json!({ "callsign": "K5GHI" })),
+        Some(&participant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let self_entry = body["roster"]
+        .as_array()
+        .expect("roster")
+        .iter()
+        .find(|e| e["source"] == "self")
+        .expect("the self row")["checkInId"]
+        .as_str()
+        .expect("checkInId")
+        .to_owned();
+
+    for (check_in_id, callsign) in [(theirs.as_str(), "K2ABC"), (self_entry.as_str(), "K5GHI")] {
+        assert_eq!(
+            lock(&app, "POST", &relay, &session_id, check_in_id).await,
+            StatusCode::FORBIDDEN,
+            "{callsign}: lock"
+        );
+        assert_eq!(
+            lock(&app, "DELETE", &relay, &session_id, check_in_id).await,
+            StatusCode::FORBIDDEN,
+            "{callsign}: release"
+        );
+        let (status, _) = put_check_in(
+            &app,
+            &relay,
+            &session_id,
+            check_in_id,
+            relay_sheet(callsign, 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{callsign}: edit");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_still_corrects_an_earlier_check_in_after_logging_a_later_one() {
+    let app = test_app().await;
+    let (_owner, relay, session_id) = net_with_a_relay(&app).await;
+    let earlier = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    let _later = add_check_in(&app, &relay, &session_id, "K3ABC").await;
+
+    assert_eq!(
+        lock(&app, "POST", &relay, &session_id, &earlier).await,
+        StatusCode::OK
+    );
+    let (status, body) =
+        put_check_in(&app, &relay, &session_id, &earlier, relay_sheet("K2ABC", 1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_relays_edit_is_refused_on_a_stale_version_and_under_another_holders_lock() {
+    let app = test_app().await;
+    let (owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("K2ABC", 7),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["type"], "/errors/stale-version");
+
+    assert_eq!(
+        lock(&app, "POST", &owner, &session_id, &check_in_id).await,
+        StatusCode::OK
+    );
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("K2ABC", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["type"], "/errors/lock-held");
+    assert_eq!(
+        lock(&app, "POST", &relay, &session_id, &check_in_id).await,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn a_relays_edit_is_refused_on_a_closed_session() {
+    let app = test_app().await;
+    let (owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("K2ABC", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["type"], "/errors/session-already-closed");
+}
+
+#[tokio::test]
+async fn a_relays_edit_is_refused_while_the_net_is_paused() {
+    let app = test_app().await;
+    let (_owner, relay, session_id) = net_with_a_relay(&app).await;
+    let check_in_id = add_check_in(&app, &relay, &session_id, "K2ABC").await;
+    // No NCS presence was ever beaten, so one tick stalls the net.
+    netroll_app::presence_monitor::run_presence_monitor_tick(
+        app.state.live.net_sessions.as_ref(),
+        &app.state.commit_publisher(),
+        &app.state.live.session_presence,
+        1_000_000,
+        90_000,
+        900_000,
+        &app.state.delivery_service(),
+    )
+    .await
+    .expect("monitor tick");
+
+    let (status, body) = put_check_in(
+        &app,
+        &relay,
+        &session_id,
+        &check_in_id,
+        relay_sheet("K2ABC", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["type"], "/errors/session-paused");
 }

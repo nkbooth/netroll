@@ -18,6 +18,8 @@ _bmad-output/
 
 # Build output
 backend/target/
+# cargo-mutants output (mutants.out, and mutants.out.old from the run before)
+mutants.out*/
 frontend/dist/
 frontend/node_modules/
 
@@ -34,3 +36,4 @@ backend/.sqlx-tools/
 # Uploaded avatars in local dev (AVATAR_DIR default is data/avatars).
 # Runtime user data — never committed.
 data/
+audits/

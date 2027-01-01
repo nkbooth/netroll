@@ -9,12 +9,17 @@
 use chrono::{DateTime, Utc};
 use netroll_domain::fold::{SessionState, replay};
 use netroll_domain::net::connection::NetConnectionSet;
-use netroll_domain::net::discovery::DiscoveryQuery;
-use netroll_domain::net::enums::{NetCategory, NetType};
+use netroll_domain::net::discovery::{
+    DiscoverableNet, DiscoveryMatch, DiscoveryQuery, match_discovery_filters,
+};
 use netroll_domain::net::wire::{NetConnectionWire, connection_set_from_wire};
+use netroll_domain::ports::nets::{BoundedRows, DiscoveryStore, DiscoveryUpcomingRow};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decode::category_and_type;
+use super::fault::storage_error;
 use super::session_events::SessionEventLog;
 use super::{like_contains, millis_from_utc, utc_from_millis};
 
@@ -48,95 +53,6 @@ pub struct DiscoveryRepo {
     pool: PgPool,
 }
 
-/// One upcoming, discoverable occurrence joined with its definition's display
-/// fields. Carries the occurrence pointer (`occurrence_id`,
-/// `scheduled_start_at_millis`) plus the SAME descriptive field set the public
-/// `PublicNetBody` exposes, plus the definition's `link_token` —
-/// and, by construction, NO owner id or `visibility` (every row here is
-/// `listed`). The HTTP layer maps this directly to the redacted
-/// `DiscoveryNetBody`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveryUpcomingRow {
-    /// The occurrence's UUIDv7 id when sourced from
-    /// [`DiscoveryRepo::list_discovery_upcoming`] — or the LIVE SESSION's id
-    /// when sourced from [`DiscoveryRepo::list_active_now`] (a live session
-    /// need not have a scheduled occurrence at all). The wire field name
-    /// (`occurrenceId`) stays the same either way; the frontend hero's
-    /// "Watch live"/"Check in" links just need SOMETHING that resolves via
-    /// `/live/:id`, and for an `activeNow` entry that's the session id.
-    pub occurrence_id: Uuid,
-    /// Absolute planned start (upcoming) or actual start (active now), epoch
-    /// millis.
-    pub scheduled_start_at_millis: u64,
-    /// The definition's id.
-    pub definition_id: Uuid,
-    /// The definition's monotonic version at read time.
-    pub definition_version: i32,
-    /// Net title.
-    pub title: String,
-    /// Free-text description, or `None`.
-    pub description: Option<String>,
-    /// Country, or `None`.
-    pub country: Option<String>,
-    /// State/province, or `None`.
-    pub state: Option<String>,
-    /// Canonical Maidenhead grid, or `None`.
-    pub grid: Option<String>,
-    /// Net category.
-    pub net_category: NetCategory,
-    /// Net type.
-    pub net_type: NetType,
-    /// Expected duration in minutes, or `None`.
-    pub expected_duration_minutes: Option<i32>,
-    /// The definition's permalink token — the client builds
-    /// `/nets/t/{linkToken}` from it. Read from `net_definitions` on BOTH reads,
-    /// never from a session snapshot: a token is a property of the definition
-    /// and has no frozen-at-start meaning. Serving it here is safe only because
-    /// every row on this read model is `listed` — see the module doc.
-    pub link_token: String,
-    /// Every way this net can be reached, in the owner's order.
-    ///
-    /// `None` only between `into_row` and the reader that fills it: the
-    /// UPCOMING read attaches the definition's set and DROPS a row that has
-    /// none (a definition with zero `net_connections` rows is damage, skipped
-    /// and logged — the list posture `net_definitions::skip_missing_connections`
-    /// documents); the ACTIVE-NOW read fills it
-    /// from the session's snapshot and drops a card it cannot read. Neither
-    /// reader returns a row with `None`, so a card never renders a net as
-    /// reachable by nothing.
-    pub connections: Option<NetConnectionSet>,
-    /// The connection that satisfied the band, mode or connection-kind filter,
-    /// when one was applied — the
-    /// lowest-`position` match, and `None` when none of the three was applied.
-    ///
-    /// Returned by the query rather than re-derived by the caller: re-deriving
-    /// it means hand-writing a twin of the filter predicate, and a twin that
-    /// drifts highlights a connection the server did not match on — a confident
-    /// wrong answer to the one question the field exists to answer.
-    pub matched_connection_id: Option<Uuid>,
-}
-
-/// Rows to serve, plus whether the query matched more than the bound admits
-///
-/// A two-field struct rather than a bare tuple at the call site, and NOT a
-/// `Page<T>`: there is no cursor on either discovery read, and returning the
-/// paged shape would advertise one.
-#[derive(Debug)]
-pub struct BoundedRows {
-    /// The rows to serve, at most the bound's worth — and possibly FEWER, even
-    /// none, when a row inside the served window was dropped in Rust after the
-    /// query (see `truncated`).
-    pub rows: Vec<DiscoveryUpcomingRow>,
-    /// True when the SQL returned more raw rows than the bound. Decided on the
-    /// RAW rows, BEFORE any Rust-side skip, so a dropped card can never read
-    /// as an exhausted list: split AFTER the skip and one damaged row inside an
-    /// exactly-full window lets the probe row be promoted onto the page, the
-    /// length reads as the bound, and the answer says COMPLETE while more
-    /// matched — the silence this flag exists to remove, re-created by it
-    /// (measured, and inherited here).
-    pub truncated: bool,
-}
-
 /// The raw row shape decoded from the JOIN (enum columns as text, instant as
 /// `timestamptz`); mapped to [`DiscoveryUpcomingRow`] decoding enums through
 /// the domain `TryFrom`.
@@ -160,14 +76,9 @@ struct DiscoveryRow {
     snapshot_connections: Option<serde_json::Value>,
 }
 
-/// Maps an out-of-vocabulary enum value read from storage to a decode error
-/// (only reachable if a non-Rust writer bypassed the domain).
-fn decode_error(column: &str) -> sqlx::Error {
-    sqlx::Error::Decode(format!("net_definitions.{column} holds an unknown enum value").into())
-}
-
 impl DiscoveryRow {
     fn into_row(self) -> Result<DiscoveryUpcomingRow, sqlx::Error> {
+        let (net_category, net_type) = category_and_type(&self.net_category, &self.net_type)?;
         Ok(DiscoveryUpcomingRow {
             occurrence_id: self.occurrence_id,
             scheduled_start_at_millis: millis_from_utc(self.scheduled_start_at),
@@ -178,10 +89,8 @@ impl DiscoveryRow {
             country: self.country,
             state: self.state,
             grid: self.grid,
-            net_category: NetCategory::try_from(self.net_category.as_str())
-                .map_err(|()| decode_error("net_category"))?,
-            net_type: NetType::try_from(self.net_type.as_str())
-                .map_err(|()| decode_error("net_type"))?,
+            net_category,
+            net_type,
             expected_duration_minutes: self.expected_duration_minutes,
             link_token: self.link_token,
             // Left empty here, and filled differently by the two readers:
@@ -501,8 +410,18 @@ impl DiscoveryRepo {
     /// reads still replays cleanly: the card shows the net that WAS live when
     /// the row was read, and nothing routine is mistaken for loss.
     ///
-    /// `matched_connection_id` is always `NULL` here: `activeNow` takes no query
-    /// and is never filtered, so no connection ever "matched".
+    /// **Filtered in Rust, after replay, by `query.filters`.** A live card's
+    /// connections are only knowable once its log is folded, so the SQL cannot
+    /// judge them; [`match_discovery_filters`] judges the card as built — the
+    /// definition's current title and geography, the session's connections —
+    /// and sets `matched_connection_id` from its verdict. `query.sort` is NOT
+    /// applied: the order stays `(started_at, id)`, which the cut needs to be
+    /// stable.
+    ///
+    /// **The cut is made BEFORE the filter.** `truncated` is decided on the raw
+    /// rows, so a filter can leave this collection short or empty while it is
+    /// still named as cut, and a live net past the bound is unreachable
+    /// whatever the filter.
     ///
     /// **Bounded at `limit`, in SQL, BEFORE the per-row replay.**
     /// The cost of this read is the replay loop below — one events query and one
@@ -518,7 +437,14 @@ impl DiscoveryRepo {
     /// ever compared against itself inside this one query — there is no cursor
     /// to re-anchor on — so its precision needs no clamping; the keyset
     /// reads' millisecond write does NOT transfer here.
-    pub async fn list_active_now(&self, limit: i64) -> Result<BoundedRows, sqlx::Error> {
+    pub async fn list_active_now(
+        &self,
+        query: &DiscoveryQuery,
+        limit: i64,
+    ) -> Result<BoundedRows, sqlx::Error> {
+        // `matched_connection_id` is a placeholder column: the filter verdict
+        // that fills it is made in Rust below. Kept in the SELECT so this
+        // statement decodes into the same row type as the upcoming one.
         let rows = sqlx::query_as!(
             DiscoveryRow,
             r#"SELECT
@@ -577,12 +503,58 @@ impl DiscoveryRepo {
                 // this session — still answer.
                 continue;
             };
+            let verdict = match_discovery_filters(
+                &query.filters,
+                &DiscoverableNet {
+                    title: &row.title,
+                    country: row.country.as_deref(),
+                    state: row.state.as_deref(),
+                    grid: row.grid.as_deref(),
+                    net_category: row.net_category,
+                    net_type: row.net_type,
+                    connections: &set,
+                },
+            );
+            let DiscoveryMatch::Included {
+                matched_connection_id,
+            } = verdict
+            else {
+                continue;
+            };
+            row.matched_connection_id = matched_connection_id;
             row.connections = Some(set);
             out.push(row);
         }
         Ok(BoundedRows {
             rows: out,
             truncated,
+        })
+    }
+}
+
+impl DiscoveryStore for DiscoveryRepo {
+    fn list_discovery_upcoming<'a>(
+        &'a self,
+        query: &'a DiscoveryQuery,
+        now_millis: u64,
+        limit: i64,
+    ) -> StorageFuture<'a, BoundedRows> {
+        Box::pin(async move {
+            self.list_discovery_upcoming(query, now_millis, limit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn list_active_now<'a>(
+        &'a self,
+        query: &'a DiscoveryQuery,
+        limit: i64,
+    ) -> StorageFuture<'a, BoundedRows> {
+        Box::pin(async move {
+            self.list_active_now(query, limit)
+                .await
+                .map_err(storage_error)
         })
     }
 }

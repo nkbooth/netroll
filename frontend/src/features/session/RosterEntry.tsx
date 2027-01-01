@@ -6,35 +6,34 @@ import { absoluteLocalTime, humanizeTime } from "../../ui/util/humanizeTime";
 import { PrecedenceChip } from "./PrecedenceChip";
 import { SourceBadge } from "./SourceBadge";
 import { StayingIndicator } from "./StayingIndicator";
-import { WorkingCursor } from "./WorkingCursor";
 import { YourTurnIndicator } from "./YourTurnIndicator";
 import type { Correction } from "./sessionReducer";
 import type { DisplayRosterEntry } from "./sessionStore";
 import { tokens } from "../../ui/tokens/tokens";
+import { visuallyHiddenStyle } from "../../ui/a11y/visuallyHidden";
 
 /**
- * One roster row. The callsign in the monospace radio-data face, stable
- * `seq` order. An optimistic (not-yet-echoed) entry is dimmed and flagged via
- * `data-optimistic`. On the operator console (`showSource`) it also carries the
- * check-in source badge, the mode-shaped signal report, the staying
- * indicator, the amber correction annotations + an Edit affordance,
- * and — when ANOTHER operator holds the soft-lock — a read-only amber-wash lock
- * flag with the edit control disabled.
+ * One roster row of the list rosters: the participant page, the roster before
+ * the net starts and the closed summary (the live console draws `RosterGrid`).
+ * The callsign in the monospace radio-data face, stable `seq` order. An
+ * optimistic (not-yet-echoed) entry is dimmed and flagged via
+ * `data-optimistic`. Under `showSource` it also carries the check-in source
+ * badge, the mode-shaped signal report, the staying indicator, the amber
+ * correction annotations and, when ANOTHER operator holds the soft-lock, a
+ * read-only amber-wash lock flag.
  *
- * `showSource` is the STAFF-console flag, NOT "the public surface": the
+ * `showSource` is the STAFF display flag, NOT "the public surface": the
  * observer surfaces pass `showStaying` and `showPrecedence`, and the public
- * note renders unconditionally, while the signal report, the soft-lock flag,
- * the correction annotations, the working-cursor control and Edit stay
- * operator-only.
+ * note renders unconditionally, while the signal report, the soft-lock flag
+ * and the correction annotations stay operator-only.
  *
  * Layout (design handoff `2a`/`2b`): flex cells at the SAME proportions as the
  * mock's fixed `grid-template-columns` (participant `26px 1.9fr 92px 84px 74px`,
  * operator adds a 96px Precedence cell) — reproduced as `flex-basis` on plain
  * flex children rather than switching to CSS grid, so the existing flex-wrap
  * responsive behavior (`ResponsiveList`/`responsive.ts`) stays intact. Fields the
- * mock has no column for (staying, traffic, lock flag, corrections, the working/
- * edit affordances) nest inside the growing "info" cell or trail the fixed
- * columns, wrapping onto their own line when space runs out.
+ * mock has no column for (staying, traffic, lock flag, corrections) nest inside
+ * the growing "info" cell, wrapping onto their own line when space runs out.
  */
 
 const rowStyle: CSSProperties = {
@@ -183,15 +182,43 @@ const workedTickIcon: ReactNode = (
   </svg>
 );
 
-const editButtonStyle: CSSProperties = {
-  marginLeft: "auto",
-  padding: "var(--space-1) var(--space-3)",
-  background: "transparent",
+/** The neutral no-answer marker: muted ink, never a dim (DESIGN state-column). */
+const noAnswerStyle: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: "var(--space-1)",
+  color: "var(--text-muted)",
+  fontSize: tokens.typography.meta.fontSize,
+  fontWeight: 700,
+};
+
+const noAnswerGlyphStyle: CSSProperties = { display: "inline-flex", alignItems: "center" };
+
+/** A dashed ring for a station called this round with no answer. */
+const noAnswerIcon: ReactNode = (
+  <svg
+    width="12"
+    height="12"
+    viewBox="0 0 10 10"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeDasharray="2 1.5"
+    aria-hidden="true"
+  >
+    <circle cx="5" cy="5" r="3.75" />
+  </svg>
+);
+
+/** The neutral "next" tag (DESIGN next-tag): cyan and coral are both spoken for. */
+const nextTagStyle: CSSProperties = {
+  padding: "0 var(--space-1)",
+  background: "var(--surface-2)",
   color: "var(--text)",
-  border: "1px solid var(--border)",
-  borderRadius: "var(--rounded-md)",
-  font: "inherit",
-  cursor: "pointer",
+  border: "1px solid var(--control-border)",
+  borderRadius: "var(--rounded-sm)",
+  fontSize: tokens.typography.meta.fontSize,
+  fontWeight: 700,
 };
 
 /** Human labels for the correction field tokens. */
@@ -219,45 +246,54 @@ function latestCorrectionsPerField(
   return [...byField.values()];
 }
 
+/** The amber correction annotations, one per corrected field (staff surfaces only). */
+export function CorrectionNotes({
+  corrections,
+}: {
+  readonly corrections: readonly Correction[];
+}): ReactElement {
+  return (
+    <>
+      {latestCorrectionsPerField(corrections).map((correction) => (
+        <span key={correction.field} data-correction={correction.field} style={correctionStyle}>
+          Correcting {FIELD_LABELS[correction.field]}: {correction.to ?? "—"} (was{" "}
+          {correction.from ?? "—"})
+        </span>
+      ))}
+    </>
+  );
+}
+
 export interface RosterEntryProps {
   readonly entry: DisplayRosterEntry;
   /**
-   * Render the operator-console affordances — source badge, report, staying,
-   * corrections, the Edit control, and the working/worked treatments.
-   * Defaults to `false` so the public view shows none of them.
+   * Render the staff display — source badge, report, staying, corrections, the
+   * lock flag, and the working/worked treatments. Defaults to `false` so the
+   * public view shows none of them.
    */
   readonly showSource?: boolean;
-  /** Opens the detail modal for this entry (operator console only). */
-  readonly onEdit?: () => void;
-  /** Toggles the working cursor on this entry. Passing it renders
-   * the inline `w` set-working control on the operator surface. */
-  readonly onSetWorking?: (key: string) => void;
-  /** Marks this entry the selected row — the `w` hotkey target.
-   * Wired to click/focus; passing it makes the row focusable/selectable. */
-  readonly onSelect?: (key: string) => void;
-  /** Whether this row is the currently selected one (for the `w` hotkey). */
-  readonly selected?: boolean;
   /**
    * Render the source badge WITHOUT the rest of the staff affordances — the
    * account-less public roster advertises provenance (Self/Staff).
    * `showSource` implies this. The public view passes
-   * `showStaying`/`showPrecedence` beside it; the report and the edit controls
-   * stay operator-only.
+   * `showStaying`/`showPrecedence` beside it; the report stays operator-only.
    */
   readonly showSourceBadge?: boolean;
   /**
-   * Render the worked/working coral treatment WITHOUT the rest of the staff
-   * affordances — the public view shows the worked-station
-   * highlight (completing) but no interactive set-working control (which is
-   * gated on `onSetWorking`, never passed publicly). `showSource` implies this.
+   * Render the coral working treatment WITHOUT the rest of the staff
+   * affordances — the public view shows which station is being worked.
+   * `showSource` implies this. The worked dim is staff-only: the
+   * public stream carries no outcomes or round starts to keep it true.
    */
-  readonly showWorked?: boolean;
+  readonly showWorking?: boolean;
+  /** Whether this row is the server's next station: the neutral "next" tag. */
+  readonly isNext?: boolean;
   /** The 1-based list position (the stable roster ordinal), rendered for every
    * viewer when provided. */
   readonly position?: number;
-  /** Render the YourTurnIndicator on this row — set by the
-   * pure `selectYourTurnCheckInId` selector when this row is the viewer's own
-   * next-up entry. Adds the cyan left-bar + wash + "You" chip + note. */
+  /** Render the YourTurnIndicator on this row — set when the server's next
+   * station is this row and the row is the viewer's own. Adds the cyan
+   * left-bar + wash + "You" chip + note. */
   readonly yourTurn?: boolean;
   /** The reference instant the Heard column's relative time is computed
    * against. Defaults to the render instant — inject an explicit `Date` for
@@ -274,8 +310,8 @@ export interface RosterEntryProps {
    * Render the Report cell WITHOUT the rest of the staff affordances —
    * `showSource` implies this too. Lets a non-interactive summary surface
    * (the post-net roster table) show Report/Precedence alongside the source
-   * badge without the staying indicator, lock flag, corrections, working
-   * cursor, or Edit control, none of which apply once a session is closed.
+   * badge without the staying indicator, lock flag or corrections, none of
+   * which apply once a session is closed.
    */
   readonly showReport?: boolean;
   /** Render the Precedence (+ traffic) cell WITHOUT the rest of the staff
@@ -287,9 +323,9 @@ export interface RosterEntryProps {
    * `showReport`/`showPrecedence`.
    *
    * A DISTINCT prop rather than a widening of `showSource`: that flag also
-   * carries the soft-lock flag, the correction annotations, the working-cursor
-   * control and the Edit affordance, none of which belong on an observer's
-   * roster. Passing it separately is what keeps the observer surface read-only.
+   * carries the soft-lock flag and the correction annotations, neither of which
+   * belongs on an observer's roster. Passing it separately is what keeps the
+   * observer surface read-only.
    */
   readonly showStaying?: boolean;
 }
@@ -298,12 +334,9 @@ export interface RosterEntryProps {
 export function RosterEntry({
   entry,
   showSource = false,
-  onEdit,
-  onSetWorking,
-  onSelect,
-  selected = false,
   showSourceBadge = false,
-  showWorked = false,
+  showWorking = false,
+  isNext = false,
   position,
   yourTurn = false,
   now = new Date(),
@@ -313,22 +346,22 @@ export function RosterEntry({
   showStaying = false,
 }: RosterEntryProps): ReactElement {
   const lockedByOther = entry.lockedBy !== null;
-  const corrections = showSource ? latestCorrectionsPerField(entry.corrections) : [];
-  // The source badge and the worked/working treatment render on the public view
+  // The source badge and the working treatment render on the public view
   // too: `showSource` (staff) implies both; the public view
-  // opts into them individually via `showSourceBadge` / `showWorked`.
+  // opts into them individually via `showSourceBadge` / `showWorking`.
   //
   // An account-less viewer gets no WRITE affordance; visibility is a separate
   // question from that, and staying, precedence, the traffic count and the
   // public note are all visible to an observer.
   const badge = showSource || showSourceBadge;
-  const workedTreatment = showSource || showWorked;
-  // Working takes visual precedence over worked.
-  const isWorking = workedTreatment && entry.working;
-  const isWorked = workedTreatment && entry.worked && !entry.working;
+  const isWorking = (showSource || showWorking) && entry.working;
+  // This round's outcome only: a round start un-marks every row.
+  const outcomeKind = showSource && !entry.working ? (entry.outcome?.kind ?? null) : null;
+  const isWorked = outcomeKind === "worked";
+  const isNoAnswer = outcomeKind === "no-answer";
   // Row background precedence: the coral working wash, else the cyan your-turn
-  // wash, else another operator's amber lock wash, else none. Opacity: optimistic
-  // dim, else worked dim, else 1. (Working and your-turn are mutually exclusive —
+  // wash, else another operator's amber lock wash, else none. Opacity dims only an
+  // optimistic row; worked is muted by ink. (Working and your-turn are mutually exclusive —
   // your-turn is the entry AFTER the cursor — but working wins defensively.)
   const background = isWorking
     ? "color-mix(in srgb, var(--cursor) 14%, transparent)"
@@ -337,27 +370,18 @@ export function RosterEntry({
       : lockedByOther
         ? "color-mix(in srgb, var(--warn) 12%, transparent)"
         : undefined;
-  const opacity = entry.optimistic ? 0.6 : isWorked ? 0.55 : 1;
-  // A still-pending (optimistic) row has no real checkInId yet — excluded
-  // from selection the same way the inline set-working control already
-  // excludes it (review finding: selecting a pending row and pressing `w`
-  // would send a bogus/temporary key to the server).
-  const selectable = showSource && !entry.optimistic && onSelect !== undefined;
+  // A worked row is de-emphasized by muted ink on its callsign, not opacity:
+  // 0.55 opacity dropped its muted text to ~2.6:1, below AA.
+  const opacity = entry.optimistic ? 0.6 : 1;
   return (
     <li
       data-optimistic={String(entry.optimistic)}
       data-locked={String(lockedByOther)}
       data-working={String(isWorking)}
       data-worked={String(isWorked)}
+      data-outcome={outcomeKind ?? undefined}
+      data-next={String(isNext)}
       data-your-turn={String(yourTurn)}
-      data-selected={selectable ? String(selected) : undefined}
-      // `aria-current` (valid on any element) marks the `w`-hotkey target row;
-      // `aria-selected` is NOT allowed on a `listitem` role and would fail the
-      // axe floor, so it is deliberately not used here.
-      aria-current={selectable && selected ? "true" : undefined}
-      tabIndex={selectable ? 0 : undefined}
-      onClick={selectable ? () => onSelect(entry.key) : undefined}
-      onFocus={selectable ? () => onSelect(entry.key) : undefined}
       style={{
         ...rowStyle,
         opacity,
@@ -382,9 +406,25 @@ export function RosterEntry({
           everything the mock's fixed columns have no slot for. */}
       <div style={infoCellStyle}>
         <span style={{ display: "inline-flex", alignItems: "center", gap: "var(--space-2)" }}>
-          <span className="mono" data-callsign>
+          <span
+            className="mono"
+            data-callsign
+            style={isWorked ? { color: "var(--text-muted)" } : undefined}
+          >
             {entry.callsign}
           </span>
+          {/* The hidden word sits beside the callsign, not inside it: the cell
+              reads "W1AW next" while the callsign element stays the callsign. */}
+          {isNext && (
+            <span data-next-label style={visuallyHiddenStyle}>
+              next
+            </span>
+          )}
+          {isNext && (
+            <span data-next-tag aria-hidden="true" style={nextTagStyle}>
+              next
+            </span>
+          )}
           {/* `role="img"` on the tick below is load-bearing, not decoration:
               `aria-label` is PROHIBITED on a bare span (role=generic) and axe
               fails it. The worked block collapses behind a
@@ -396,6 +436,14 @@ export function RosterEntry({
               {workedTickIcon}
             </span>
           )}
+          {isNoAnswer && (
+            <span style={noAnswerStyle}>
+              <span data-no-answer-glyph role="img" aria-label="No answer" style={noAnswerGlyphStyle}>
+                {noAnswerIcon}
+              </span>
+              <span aria-hidden="true">no answer</span>
+            </span>
+          )}
         </span>
         {yourTurn && <YourTurnIndicator />}
         {(showSource || showStaying) && <StayingIndicator staying={entry.staying} />}
@@ -404,22 +452,13 @@ export function RosterEntry({
             {entry.lockedBy} is editing…
           </span>
         )}
-        {showSource &&
-          corrections.map((correction) => (
-            <span key={correction.field} data-correction={correction.field} style={correctionStyle}>
-              Correcting {FIELD_LABELS[correction.field]}: {correction.to ?? "—"} (was{" "}
-              {correction.from ?? "—"})
-            </span>
-          ))}
-        {showSource && !entry.optimistic && onSetWorking !== undefined && (
-          <WorkingCursor working={entry.working} onSetWorking={() => onSetWorking(entry.key)} />
-        )}
+        {showSource && <CorrectionNotes corrections={entry.corrections} />}
         {/* The PUBLIC note — prose the operator wrote FOR
             observers, so it renders on every roster surface with no flag to opt
             into. The STAFF note has no roster render at all and stays in the
-            detail modal. Deliberately NOT dimmed or truncated: 0.55 on the muted
-            token is already near the AA floor, so "make it quieter to keep the
-            row clean" is unavailable. */}
+            detail modal. Deliberately NOT dimmed or truncated: the muted token is
+            the quietest ink that still clears AA, so "make it quieter to keep
+            the row clean" is unavailable. */}
         {entry.publicNote !== null && (
           <span data-public-note style={publicNoteStyle}>
             {entry.publicNote}
@@ -495,17 +534,6 @@ export function RosterEntry({
       <span style={heardCellStyle}>
         {heardAbsolute ? absoluteLocalTime(entry.addedAt) : humanizeTime(entry.addedAt, now)}
       </span>
-      {showSource && !entry.optimistic && onEdit !== undefined && (
-        <button
-          type="button"
-          style={editButtonStyle}
-          onClick={onEdit}
-          disabled={lockedByOther}
-          aria-label={`Edit ${entry.callsign}`}
-        >
-          Edit
-        </button>
-      )}
     </li>
   );
 }

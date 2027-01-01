@@ -6,13 +6,13 @@
 //! Consent is read per-request from Postgres, so revocation takes effect at
 //! once. It is never cached in the session row or a cookie.
 
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
 use netroll_domain::consent::{CURRENT_TERMS_VERSION, ConsentVerdict, consent_verdict};
 
 use super::session::CurrentAccount;
-use crate::http::AppState;
 use crate::http::problem::ApiError;
+use crate::state::IdentityState;
 
 /// The authenticated AND consented account for this request. Extraction
 /// fails with `/errors/consent-required` (403) until consent to
@@ -20,10 +20,14 @@ use crate::http::problem::ApiError;
 #[derive(Debug, Clone, Copy)]
 pub struct ConsentedAccount(pub CurrentAccount);
 
-impl FromRequestParts<AppState> for ConsentedAccount {
+impl<S> FromRequestParts<S> for ConsentedAccount
+where
+    IdentityState: FromRef<S>,
+    S: Send + Sync,
+{
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         // Session middleware runs first; a missing extension means the
         // route forgot `require_session`, which must read as unauthenticated,
         // never as consented.
@@ -33,7 +37,8 @@ impl FromRequestParts<AppState> for ConsentedAccount {
             .copied()
             .ok_or(ApiError::Unauthenticated)?;
 
-        let versions = state
+        let identity = IdentityState::from_ref(state);
+        let versions = identity
             .consents
             .consented_versions(current.account_id)
             .await?;

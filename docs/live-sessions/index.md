@@ -3,7 +3,7 @@ title: "Live sessions"
 description: "Run a net on NetRoll: start and close a session, log check-ins, work the roster, delegate roles, hand off net control, moderate, and export the log."
 docType: "landing"
 audience: ["operator"]
-lastVerified: "2026-08-30"
+lastVerified: "2026-12-03"
 ---
 
 # Live sessions
@@ -20,10 +20,10 @@ is on the air.
 
 ## Guides
 
-- **[Log check-ins](log-check-ins.md)** — the quick-add hot path, signal reports, staying
-  status, precedence, and the detail modal.
-- **[Work the roster](work-the-roster.md)** — the working-station cursor, rounds, notes, and
-  ordering.
+- **[Log check-ins](log-check-ins.md)** — the magic bar, signal reports, staying status, the way
+  in, precedence, and the edit dialog.
+- **[Work the roster](work-the-roster.md)** — the now-working strip, rounds, arranging the call
+  order, sinking worked stations, and notes.
 - **[Grant roles and relays](grant-roles-and-relays.md)** — bring in loggers and relay stations
   for the session.
 - **[Hand off net control](hand-off-net-control.md)** — planned handoff, and recovery when the
@@ -41,6 +41,7 @@ is on the air.
 ## Reference
 
 - **[Roles and permissions](../reference/roles-and-permissions.md)** — who may do what.
+- **[Keyboard](../reference/keyboard.md)** — every key on the console.
 - **[WebSocket protocol](../reference/websocket-protocol.md)** — the wire format, for
   integrators.
 - **[Troubleshooting live sessions](../troubleshooting/live-sessions.md)** — when things stop

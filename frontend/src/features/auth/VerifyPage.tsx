@@ -7,6 +7,7 @@ import { Link, useNavigate, useSearchParams } from "react-router";
 import { tokens } from "../../ui/tokens/tokens";
 import { Card } from "../../ui/components/Card";
 import { postSignInDestination } from "../consent/consentGate";
+import { publishAccount } from "./accountStore";
 import { createSession } from "./authApi";
 import { messageForProblem } from "../../errors/problemMessages";
 import { useAuthRequest } from "./useAuthRequest";
@@ -60,6 +61,9 @@ export function VerifyPage(): ReactElement {
 
   useEffect(() => {
     if (state.status === "success") {
+      // The shell stays mounted across this client-side navigation, so it
+      // learns of the new session here rather than by re-reading /me.
+      publishAccount(state.data);
       // Consent gates the landing when required; the gate carries the
       // intended destination and returns there after acceptance.
       void navigate(postSignInDestination(state.data.consentRequired), {

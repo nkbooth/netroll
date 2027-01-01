@@ -9,17 +9,14 @@ use chrono::{DateTime, Utc, Weekday};
 use netroll_domain::net::schedule::{
     Frequency, NetOccurrence, RecurringSchedule, Schedule, occurrences_between,
 };
+use netroll_domain::ports::nets::{MATERIALIZATION_HORIZON_MILLIS, ScheduleStore};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decode::decode_error;
+use super::fault::storage_error;
 use super::{millis_from_utc, utc_from_millis};
-
-/// Rolling look-ahead window recurring occurrences are materialized into (60
-/// days). A judgment call — long enough for useful discovery look-ahead,
-/// short enough to bound row volume; tune here or lift into `config.rs` if it
-/// needs to be instance-tunable. `ON CONFLICT DO NOTHING` is what makes a
-/// rolling, repeatedly-materialized window safe.
-pub const MATERIALIZATION_HORIZON_MILLIS: u64 = 60 * 24 * 60 * 60 * 1000;
 
 /// Postgres repository for `net_schedules` + `net_occurrences`.
 #[derive(Clone)]
@@ -40,12 +37,6 @@ struct ScheduleRow {
     day_of_month: Option<i16>,
 }
 
-/// Maps an out-of-vocabulary schedule value read from storage to a decode
-/// error (only reachable if a non-Rust writer bypassed the domain).
-fn decode_error(column: &str) -> sqlx::Error {
-    sqlx::Error::Decode(format!("net_schedules.{column} holds an unknown value").into())
-}
-
 impl ScheduleRow {
     /// Reconstructs the typed [`Schedule`] from the stored columns, decoding
     /// enum/timezone columns through the domain vocabulary.
@@ -53,12 +44,12 @@ impl ScheduleRow {
         let timezone = self
             .timezone
             .parse::<chrono_tz::Tz>()
-            .map_err(|_| decode_error("timezone"))?;
+            .map_err(|_| decode_error("net_schedules", "timezone"))?;
         match self.kind.as_str() {
             "one-off" => {
                 let start = self
                     .one_off_start_at
-                    .ok_or_else(|| decode_error("one_off_start_at"))?;
+                    .ok_or_else(|| decode_error("net_schedules", "one_off_start_at"))?;
                 Ok(Schedule::OneOff {
                     start_at_millis: millis_from_utc(start),
                     timezone,
@@ -69,16 +60,21 @@ impl ScheduleRow {
                     .frequency
                     .as_deref()
                     .and_then(|s| Frequency::try_from(s).ok())
-                    .ok_or_else(|| decode_error("frequency"))?;
-                let hour = self.local_hour.ok_or_else(|| decode_error("local_hour"))? as u8;
-                let minute =
-                    self.local_minute
-                        .ok_or_else(|| decode_error("local_minute"))? as u8;
+                    .ok_or_else(|| decode_error("net_schedules", "frequency"))?;
+                let hour = self
+                    .local_hour
+                    .ok_or_else(|| decode_error("net_schedules", "local_hour"))?
+                    as u8;
+                let minute = self
+                    .local_minute
+                    .ok_or_else(|| decode_error("net_schedules", "local_minute"))?
+                    as u8;
                 let weekday = match self.weekday {
                     None => None,
-                    Some(n) => {
-                        Some(Weekday::try_from(n as u8).map_err(|_| decode_error("weekday"))?)
-                    }
+                    Some(n) => Some(
+                        Weekday::try_from(n as u8)
+                            .map_err(|_| decode_error("net_schedules", "weekday"))?,
+                    ),
                 };
                 let day_of_month = self.day_of_month.map(|n| n as u8);
                 Ok(Schedule::Recurring(RecurringSchedule {
@@ -90,7 +86,7 @@ impl ScheduleRow {
                     day_of_month,
                 }))
             }
-            _ => Err(decode_error("kind")),
+            _ => Err(decode_error("net_schedules", "kind")),
         }
     }
 }
@@ -432,5 +428,60 @@ impl ScheduleRepo {
                 scheduled_start_at_millis: millis_from_utc(r.scheduled_start_at),
             })
             .collect())
+    }
+}
+
+impl ScheduleStore for ScheduleRepo {
+    fn set_schedule<'a>(
+        &'a self,
+        definition_id: Uuid,
+        schedule: &'a Schedule,
+        now_millis: u64,
+    ) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            self.set_schedule(definition_id, schedule, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn get_schedule(&self, definition_id: Uuid) -> StorageFuture<'_, Option<Schedule>> {
+        Box::pin(async move {
+            self.get_schedule(definition_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn clear_schedule(&self, definition_id: Uuid, now_millis: u64) -> StorageFuture<'_, ()> {
+        Box::pin(async move {
+            self.clear_schedule(definition_id, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn spawn_due_occurrences(
+        &self,
+        now_millis: u64,
+        horizon_millis: u64,
+    ) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.spawn_due_occurrences(now_millis, horizon_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn upcoming_for_definition(
+        &self,
+        definition_id: Uuid,
+        now_millis: u64,
+    ) -> StorageFuture<'_, Vec<NetOccurrence>> {
+        Box::pin(async move {
+            self.upcoming_for_definition(definition_id, now_millis)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

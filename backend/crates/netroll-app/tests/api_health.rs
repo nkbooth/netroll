@@ -4,18 +4,19 @@
 //! `unavailable` when it is refused or silent — and the silent case answers
 //! inside a probe's own timeout, not after the pool's 30 s acquire default.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use netroll_app::http::api_router;
+use netroll_app::state::AppState;
 use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::mail::CapturingMailer;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
@@ -23,34 +24,12 @@ use tower::ServiceExt;
 /// bound, so only a handler that bounds the ping itself passes.
 const PROMPT: Duration = Duration::from_secs(10);
 
-struct NullMailer;
-
-impl Mailer for NullMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 async fn probe(pool: PgPool) -> (StatusCode, HeaderMap, Value, Duration) {
-    let state = AppState::new(pool, Arc::new(NullMailer), "http://localhost".into());
+    let state = AppState::new(
+        pool,
+        Arc::new(CapturingMailer::default()),
+        "http://localhost".into(),
+    );
     let started = Instant::now();
     let response = api_router(state)
         .oneshot(
@@ -119,13 +98,9 @@ async fn a_silent_database_answers_503_before_the_pool_gives_up() {
 
 #[tokio::test]
 async fn a_live_database_answers_200_ok_uncached() {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let database = support::postgres::empty_database().await;
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect");
 

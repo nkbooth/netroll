@@ -68,6 +68,68 @@ describe("color tokens", () => {
   });
 });
 
+const luminance = (hex: string): number => {
+  const channels = [1, 3, 5].map((start) => parseInt(hex.slice(start, start + 2), 16) / 255);
+  const [r, g, b] = channels.map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+
+const contrast = (a: string, b: string): number => {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+describe("form-control boundary", () => {
+  it("clears 3:1 non-text contrast on every surface a control sits on, in both themes", () => {
+    for (const theme of ["dark", "light"] as const) {
+      for (const surface of [tokens.colors.bg, tokens.colors.surface, tokens.colors.surface2]) {
+        expect(contrast(tokens.colors.controlBorder[theme], surface[theme])).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it("keeps the decorative hairline below that bar, so it cannot stand in for a control boundary", () => {
+    for (const theme of ["dark", "light"] as const) {
+      expect(contrast(tokens.colors.border[theme], tokens.colors.surface[theme])).toBeLessThan(3);
+    }
+  });
+});
+
+const blend = (top: string, alpha: number, base: string): string =>
+  "#" +
+  [1, 3, 5]
+    .map((start) => {
+      const t = parseInt(top.slice(start, start + 2), 16);
+      const b = parseInt(base.slice(start, start + 2), 16);
+      return Math.round(t * alpha + b * (1 - alpha))
+        .toString(16)
+        .padStart(2, "0");
+    })
+    .join("");
+
+describe("working-cursor ink", () => {
+  it("reads at 4.5:1 on the working row's coral wash over bg and surface, in both themes", () => {
+    for (const theme of ["dark", "light"] as const) {
+      for (const base of [tokens.colors.bg, tokens.colors.surface]) {
+        const wash = blend(tokens.colors.cursor[theme], 0.14, base[theme]);
+        expect(contrast(tokens.colors.cursorInk[theme], wash)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+});
+
+describe("focus ring", () => {
+  // 3:1 is the WCAG floor; the spine picked the deeper light teal because the
+  // raw accent sat at 3.86:1 with no margin, so hold the ring to 4.5:1.
+  it("keeps a clear margin over the 3:1 floor against every surface, in both themes", () => {
+    for (const theme of ["dark", "light"] as const) {
+      for (const surface of [tokens.colors.bg, tokens.colors.surface, tokens.colors.surface2]) {
+        expect(contrast(tokens.colors.focusRing[theme], surface[theme])).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+});
+
 describe("elevation tokens", () => {
   it("uses a single deep drop on dark and a soft double shadow on light", () => {
     expect(tokens.elevation.shadow.dark).toBe("0 20px 50px rgba(0,0,0,.45)");
@@ -120,6 +182,12 @@ describe("scales", () => {
 
   it("rations rounded.full to its documented 9999px pill value", () => {
     expect(tokens.rounded.full).toBe("9999px");
+  });
+
+  it("sets labels in one sentence-case label face and retires the caps faces", () => {
+    expect(tokens.typography.label).toEqual({ fontSize: "12px", fontWeight: "700" });
+    expect(Object.keys(tokens.typography)).not.toContain("labelCaps");
+    expect(Object.keys(tokens.typography)).not.toContain("microCaps");
   });
 });
 

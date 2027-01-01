@@ -2,16 +2,16 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 import type { CSSProperties, ReactElement } from "react";
 
+import { alertText } from "./alertQueue";
 import type { ConnectionState } from "./sessionStore";
 import { tokens } from "../../ui/tokens/tokens";
 
 /**
- * The full-width recovery banner above the roster. While
- * `catching-up` it shows an amber "reconnecting" status; when `out-of-sync` it
- * shows a red "lost the server — showing last known roster" alert plus a SOLID
- * resync button that restarts the recovery choreography. It renders NOTHING when
- * `live` (or `net-paused`, which has no server trigger). It NEVER
- * prompts a manual page refresh (EXPERIENCE.md:119).
+ * The full-width recovery banner above the roster: amber "reconnecting" while
+ * `catching-up`, red Lost the server plus a SOLID resync button when
+ * `out-of-sync`, nothing when `live` or `net-paused`. Visual only: channels 3
+ * and 4 speak these, so a live role here would say each twice. It NEVER
+ * prompts a manual page refresh.
  */
 
 const bannerBase: CSSProperties = {
@@ -48,7 +48,7 @@ export function ReplayingState({
   if (connection === "catching-up") {
     return (
       <div
-        role="status"
+        data-replaying="catching-up"
         style={{
           ...bannerBase,
           background: "var(--catch-fill)",
@@ -64,7 +64,7 @@ export function ReplayingState({
   if (connection === "out-of-sync") {
     return (
       <div
-        role="alert"
+        data-replaying="out-of-sync"
         style={{
           ...bannerBase,
           background: "var(--sync-fill)",
@@ -72,7 +72,7 @@ export function ReplayingState({
           border: "1px solid var(--sync-border)",
         }}
       >
-        <span>Lost the server — showing last known roster.</span>
+        <span>{alertText({ emergencies: null, lostServer: true })}</span>
         <button type="button" onClick={onResync} style={resyncButtonStyle}>
           Resync
         </button>

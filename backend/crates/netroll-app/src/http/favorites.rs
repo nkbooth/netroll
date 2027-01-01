@@ -12,9 +12,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
-use netroll_adapters::pg::favorites::FavoriteRow;
 use netroll_domain::admin::{MAX_PAGE_LIMIT, clamp_limit, encode_cursor};
 use netroll_domain::net::wire::NetConnectionWire;
+use netroll_domain::ports::nets::FavoriteRow;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -23,7 +23,8 @@ use crate::middleware::consent::ConsentedAccount;
 use super::admin::PageQuery;
 use super::net_definitions::connection_bodies;
 use super::problem::ApiError;
-use super::{AppState, AppStrictQuery, rfc3339};
+use super::{AppStrictQuery, rfc3339};
+use crate::state::{AppState, NetsState, RuntimeState};
 
 /// The session-gated favorite routes, merged into the protected tree (kebab
 /// plural; the HTTP method carries the verb, so `PUT`/`DELETE` share the
@@ -109,20 +110,18 @@ struct FavoritesPageBody {
 /// There is NO visibility gate: an Unlisted net's id is only learnable by
 /// holding its token, so id-knowledge is itself the capability (Dev Notes).
 async fn favorite(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(net_definition_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    if let Err(retry_after_secs) = state
-        .favorite_limiter
-        .check(&current.account_id.to_string())
-    {
+    if let Err(retry_after_secs) = nets.favorite_limiter.check(&current.account_id.to_string()) {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
     // Existence check before the write: a favorite for a net that does
     // not exist is a 404, never an orphan row.
-    if state
+    if nets
         .net_definitions
         .find_by_id(net_definition_id)
         .await?
@@ -131,12 +130,11 @@ async fn favorite(
         return Err(ApiError::NetDefinitionNotFound);
     }
 
-    state
-        .favorites
+    nets.favorites
         .add(
             current.account_id,
             net_definition_id,
-            state.clock.now_epoch_millis(),
+            runtime.clock.now_epoch_millis(),
         )
         .await?;
     // Ids only — no PII.
@@ -152,19 +150,15 @@ async fn favorite(
 /// Idempotent: removing an absent favorite is a success no-op, so no existence
 /// check is needed. Rate-limited per account on the write path.
 async fn unfavorite(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(net_definition_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    if let Err(retry_after_secs) = state
-        .favorite_limiter
-        .check(&current.account_id.to_string())
-    {
+    if let Err(retry_after_secs) = nets.favorite_limiter.check(&current.account_id.to_string()) {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
-    state
-        .favorites
+    nets.favorites
         .remove(current.account_id, net_definition_id)
         .await?;
     tracing::info!(
@@ -179,7 +173,7 @@ async fn unfavorite(
 /// Newest-favorited first, keyset-paginated. Returns
 /// ONLY the calling account's favorites, each redacted to [`FavoriteNetBody`].
 /// Rate-limited per ACCOUNT via
-/// `state.favorites_read_limiter` — NOT the IP tower layer, since this is an
+/// [`NetsState::favorites_read_limiter`] — NOT the IP tower layer, since this is an
 /// authenticated, account-isolated read (IP-keying would collapse NAT'd users).
 /// Its bucket is separate from the favorite-write limiter's.
 ///
@@ -192,7 +186,7 @@ async fn unfavorite(
 /// that issued it. Unauthenticated is `401` before any of that
 /// (`require_session` is a route layer).
 async fn list_favorites(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     AppStrictQuery(params): AppStrictQuery<PageQuery>,
 ) -> Result<Json<FavoritesPageBody>, ApiError> {
@@ -201,14 +195,14 @@ async fn list_favorites(
     // (`?limitt=5`, `?limit=abc`) is a 400 that never reaches this check and
     // costs no limiter budget. What the limiter gates is everything below it:
     // the cursor parse and the query.
-    if let Err(retry_after_secs) = state
+    if let Err(retry_after_secs) = nets
         .favorites_read_limiter
         .check(&current.account_id.to_string())
     {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
-    let page = state
+    let page = nets
         .favorites
         .list_for_account_page(
             current.account_id,
@@ -289,18 +283,18 @@ struct MembershipBody {
 /// runs; the limiter gates the id parse and the query. Unauthenticated is `401`
 /// before any of that.
 async fn membership(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     AppStrictQuery(params): AppStrictQuery<MembershipQuery>,
 ) -> Result<Json<MembershipBody>, ApiError> {
-    if let Err(retry_after_secs) = state
+    if let Err(retry_after_secs) = nets
         .favorites_read_limiter
         .check(&current.account_id.to_string())
     {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
-    let favorited = state
+    let favorited = nets
         .favorites
         .membership(current.account_id, &params.ids()?)
         .await?;

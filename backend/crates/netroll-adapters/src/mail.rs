@@ -75,7 +75,7 @@ pub struct SmtpConfig {
     pub host: String,
     /// SMTP server port.
     pub port: u16,
-    /// Auth username; empty selects the unauthenticated dev path (mailpit).
+    /// Auth username; empty sends with no TLS and no login.
     pub username: String,
     /// Auth password.
     pub password: String,
@@ -91,7 +91,8 @@ pub struct SmtpMailer {
 
 impl SmtpMailer {
     /// Builds the transport: STARTTLS + credentials when a username is
-    /// configured, plain unauthenticated SMTP otherwise (dev mail catcher).
+    /// configured, plain unauthenticated SMTP otherwise. Nothing here judges
+    /// whether the host may be sent to in clear; the caller's config does.
     pub fn new(config: &SmtpConfig) -> Result<Self, MailError> {
         let from: Mailbox = config
             .from
@@ -346,7 +347,10 @@ impl Mailer for SmtpMailer {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -354,6 +358,122 @@ mod tests {
         "NetRoll by N1CCK <no-reply@n1cck.radio>"
             .parse()
             .expect("test sender parses")
+    }
+
+    /// A relay on loopback that offers logins but never STARTTLS, accepts
+    /// everything, and records each command before answering it.
+    struct RelayWithoutTls {
+        port: u16,
+        commands: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RelayWithoutTls {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let commands = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&commands);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(converse(stream, Arc::clone(&recorded)));
+                }
+            });
+            Self { port, commands }
+        }
+
+        /// The verbs received so far, in order.
+        fn verbs(&self) -> Vec<String> {
+            self.commands
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter_map(|line| line.split_whitespace().next())
+                .map(str::to_ascii_uppercase)
+                .collect()
+        }
+    }
+
+    async fn converse(stream: TcpStream, commands: Arc<Mutex<Vec<String>>>) {
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write
+            .write_all(b"220 relay ESMTP\r\n")
+            .await
+            .expect("greet");
+        let mut in_message = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if in_message && line != "." {
+                continue;
+            }
+            let verb = line
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let reply: &[u8] = match verb.as_str() {
+                "EHLO" => b"250-relay\r\n250 AUTH PLAIN LOGIN\r\n",
+                "AUTH" => b"235 ok\r\n",
+                "DATA" => b"354 go on\r\n",
+                "QUIT" => b"221 bye\r\n",
+                _ => b"250 ok\r\n",
+            };
+            in_message = verb == "DATA";
+            if verb != "." {
+                commands.lock().expect("lock").push(line);
+            }
+            // The client may hang up without waiting for the answer to QUIT.
+            if write.write_all(reply).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn mailer_for(relay: &RelayWithoutTls, username: &str, password: &str) -> SmtpMailer {
+        SmtpMailer::new(&SmtpConfig {
+            host: "127.0.0.1".into(),
+            port: relay.port,
+            username: username.into(),
+            password: password.into(),
+            from: "no-reply@n1cck.radio".into(),
+        })
+        .expect("build the mailer")
+    }
+
+    #[tokio::test]
+    async fn a_login_is_never_sent_to_a_relay_without_starttls() {
+        let relay = RelayWithoutTls::start().await;
+
+        let sent = mailer_for(&relay, "user", "pass")
+            .send_magic_link("op@example.com", "http://localhost/x")
+            .await;
+
+        let verbs = relay.verbs();
+        assert!(
+            verbs.iter().any(|verb| verb == "EHLO"),
+            "the relay was reached, so the failure is not a refused connection: {verbs:?}"
+        );
+        for forbidden in ["AUTH", "MAIL", "RCPT", "DATA"] {
+            assert!(
+                !verbs.iter().any(|verb| verb == forbidden),
+                "{forbidden} went out in clear: {verbs:?}"
+            );
+        }
+        assert!(sent.is_err(), "the send fails: {verbs:?}");
+    }
+
+    #[tokio::test]
+    async fn without_a_login_mail_goes_through_a_relay_without_starttls() {
+        // The control for the test above: this relay does take mail.
+        let relay = RelayWithoutTls::start().await;
+
+        mailer_for(&relay, "", "")
+            .send_magic_link("op@example.com", "http://localhost/x")
+            .await
+            .expect("the relay accepts the message");
+
+        let verbs = relay.verbs();
+        assert!(verbs.iter().any(|verb| verb == "MAIL"), "{verbs:?}");
+        assert!(!verbs.iter().any(|verb| verb == "AUTH"), "{verbs:?}");
     }
 
     #[test]
@@ -750,10 +870,12 @@ mod tests {
     /// this, with no second list here to fall out of step. A hand-written list of
     /// four paths in a test is precisely the shape a fifth template escapes.
     fn generated_email_templates() -> Vec<(String, String)> {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(3)
-            .expect("backend/crates/netroll-adapters sits three levels below the repo root");
+        // Named by the environment, not found from the manifest directory:
+        // cargo-mutants runs this test in a copy of backend/ alone.
+        let repo = std::env::var_os("NETROLL_REPO_ROOT")
+            .filter(|root| !root.is_empty())
+            .map(std::path::PathBuf::from)
+            .expect("NETROLL_REPO_ROOT names the checkout; run through scripts/dev-cargo.sh");
         let lock_path = repo.join("tools/email/palette.lock.json");
         let lock = fs::read_to_string(&lock_path)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", lock_path.display()));

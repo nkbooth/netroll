@@ -2,11 +2,14 @@
 # Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 name: dependabot-auto-merge
 
-# Enable GitHub's native auto-merge on Dependabot's patch and minor action
-# bumps, so they land once the five required checks in `main-ci-gate` are
-# green and without a human clicking merge. Majors wait for a person.
+# Enable GitHub's native auto-merge on Dependabot's patch and minor GitHub
+# Actions bumps, so they land once the required checks in `main-ci-gate` are
+# green and without a human clicking merge. A person merges everything else:
+# action majors, and every cargo, npm, base-image and compose-image PR, the
+# cargo and npm security ones included, because those can reach the binary, the
+# page or the image.
 #
-# Safe to do because deploy.yml fires only on `release: published` and
+# Safe for actions because deploy.yml fires only on `release: published` and
 # `workflow_dispatch` — never on a push to main — so an auto-merged bump can
 # never deploy anything. And it cannot mint a release either: the subject is
 # `ci(deps): …`, which release-please does not release on.
@@ -23,9 +26,12 @@ name: dependabot-auto-merge
 # Requires the repository setting `allow_auto_merge: true`, applied by
 # scripts/github-settings.sh.
 #
-# A major, or any Dependabot PR this job did not merge, is merged by hand with
-# the same body as the step below:
+# Any Dependabot PR this job did not merge is merged by hand with the same body
+# as the step below:
 #   gh pr merge --squash --body "Release notes and commits are on the pull request." <url>
+# Add `--subject "build(deps): …"` when the title plus the ` (#123)` GitHub
+# appends is over 100 characters, which main's push run refuses, or
+# `--subject "fix(deps): …"` when the update should cut a release.
 # The web UI's default squash body is Dependabot's, whose compare URL breaks
 # the body line limit main's push run enforces, so that commit reds main's
 # commitlint after the merge, when it can no longer be blocked.
@@ -47,13 +53,18 @@ jobs:
               with:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
-            - if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
+            # `github_actions`, with an underscore: the output is read from the
+            # branch name, not from dependabot.yml's `github-actions`.
+            - if: >-
+                  steps.metadata.outputs.package-ecosystem == 'github_actions' &&
+                  (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+                  steps.metadata.outputs.update-type == 'version-update:semver-minor')
               # --squash because the repo squash-merges with
               # squash_merge_commit_title COMMIT_OR_PR_TITLE: the conventional
               # PR title becomes the one commit that reaches main. --body
               # because the default body is Dependabot's, whose compare URL
               # breaks the body line limit that main's push run enforces with
-              # no exemption. A major merged by hand needs the same --body
+              # no exemption. A PR merged by hand needs the same --body
               # (the header gives the command).
               run: gh pr merge --auto --squash --body "Release notes and commits are on the pull request." "$PR_URL"
               env:

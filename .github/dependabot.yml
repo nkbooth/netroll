@@ -1,22 +1,24 @@
 # SPDX-License-Identifier: RPL-1.5
 # Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-# Dependabot version updates for the GitHub Actions ecosystem ONLY.
+# Dependabot version updates. A fix to a pinned image or tool arrives only when
+# its pin moves: by one of these pull requests, or by a person for the pins
+# Dependabot cannot read, which CONTRIBUTING.md ("Pinned build inputs") lists.
 #
-# Why not cargo or npm here: those trees are audited on a schedule instead
-# (ci.yml's `audit` job runs `cargo audit` and `npm audit` weekly), and a
-# version-update stream for two lockfiles this size is PR fatigue with no
-# security signal. Dependabot SECURITY updates for cargo and npm are a
-# repository toggle, not an entry in this file — scripts/github-settings.sh
-# turns them on (`automated-security-fixes`).
+# GitHub reads this file from main only. SECURITY updates for cargo and npm are
+# a repository toggle, not an entry here: scripts/github-settings.sh turns them
+# on (`automated-security-fixes`).
 #
-# Why `ci` and not `deps`: commitlint extends config-conventional, whose
-# `type-enum` has no `deps` type, so a `deps:` subject would red the
-# commitlint check and the PR could never auto-merge. `include: scope`
-# makes the subject `ci(deps): bump …`, which release-please-config.json
-# hides from the changelog — a bumped action is not a user-visible change.
+# Why `ci` and `build` and not `deps`: commitlint extends config-conventional,
+# whose `type-enum` has no `deps` type, so a `deps:` subject would red the
+# commitlint check. `include: scope` makes the subjects `ci(deps): bump …` and
+# `build(deps): bump …` (`deps-dev` for an npm development dependency), which
+# release-please does not release on. To have an update cut a release, merge it with a
+# `fix(deps):` subject; workflows/dependabot-auto-merge.yml gives the command.
 #
-# No `groups:` on purpose — a grouped PR reports the highest update-type in
-# the group, so one major bump would stall every patch beside it.
+# Only patch and minor github-actions pull requests merge by themselves (see
+# workflows/dependabot-auto-merge.yml). They are not grouped on purpose: a
+# grouped PR reports the highest update-type in the group, so one major bump
+# would stall every patch beside it.
 version: 2
 updates:
     - package-ecosystem: github-actions
@@ -26,3 +28,64 @@ updates:
       commit-message:
           prefix: ci
           include: scope
+
+    - package-ecosystem: cargo
+      directory: /backend
+      schedule:
+          interval: weekly
+      commit-message:
+          prefix: build
+          include: scope
+      groups:
+          cargo-minor-patch:
+              patterns: ['*']
+              update-types: [minor, patch]
+
+    - package-ecosystem: npm
+      directories: [/frontend, /tools/email]
+      schedule:
+          interval: weekly
+      commit-message:
+          prefix: build
+          include: scope
+      groups:
+          npm-minor-patch:
+              patterns: ['*']
+              update-types: [minor, patch]
+
+    - package-ecosystem: docker
+      directories: [/, /.devcontainer]
+      schedule:
+          interval: weekly
+      commit-message:
+          prefix: build
+          include: scope
+      groups:
+          # No update-types: the base images are tagged `latest`, which is not a
+          # version, and Dependabot leaves an unversioned tag out of a group
+          # that names update types. The two Containerfiles must move in one PR,
+          # because the convention test refuses two digests for one image.
+          base-images:
+              patterns: ['*']
+      ignore:
+          # A new version means checking the vendored overrides/ and mermaid
+          # bundle by hand, and moving the copies in ci.yml, CONTRIBUTING.md,
+          # mkdocs.yml and scripts/gates.sh with it.
+          - dependency-name: squidfunk/mkdocs-material
+
+    - package-ecosystem: docker-compose
+      directories: [/, /deploy]
+      schedule:
+          interval: weekly
+      commit-message:
+          prefix: build
+          include: scope
+      groups:
+          service-images:
+              patterns: ['*']
+              update-types: [minor, patch]
+      ignore:
+          # A new major cannot read the old one's data; moving to one is a
+          # migration, not a bump.
+          - dependency-name: postgres
+            update-types: ['version-update:semver-major']

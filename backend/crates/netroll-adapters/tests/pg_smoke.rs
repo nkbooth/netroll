@@ -1,30 +1,21 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-//! Smoke test for the testcontainers-backed Postgres harness: proves
-//! integration tests run against a REAL Postgres, not mocked SQL. Establishes
-//! the harness for the event store; no schema yet.
+//! Smoke test for the shared Postgres harness: proves integration tests run
+//! against a REAL Postgres, not mocked SQL, and that the server a run starts
+//! is the major production runs.
+
+#[path = "support/postgres.rs"]
+mod support_postgres;
 
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 #[tokio::test]
 async fn postgres_round_trip_query() {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+    let database = support_postgres::empty_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
@@ -34,4 +25,15 @@ async fn postgres_round_trip_query() {
         .expect("execute round-trip query");
     let value: i32 = row.get(0);
     assert_eq!(value, 2);
+
+    // Proven on the server, not inferred from the image the run asked for.
+    let major = support_postgres::PRODUCTION_MAJOR;
+    let server_version: String = sqlx::query_scalar("SHOW server_version")
+        .fetch_one(&pool)
+        .await
+        .expect("read the server version");
+    assert!(
+        server_version.starts_with(&format!("{major}.")),
+        "the test server reports {server_version}, not the {major}.x production runs"
+    );
 }

@@ -6,6 +6,7 @@ import { Outlet } from "react-router";
 import { useAppConfig } from "./features/appConfig/useAppConfig";
 import { useCurrentAccount } from "./features/auth/useCurrentAccount";
 import { LiveRegion } from "./ui/a11y/LiveRegion";
+import { CallsignBanner } from "./ui/components/CallsignBanner";
 import { Logomark } from "./ui/components/Logomark";
 import { ThemeToggle } from "./ui/components/ThemeToggle";
 import { tokens } from "./ui/tokens/tokens";
@@ -31,7 +32,10 @@ const headerRowStyle: CSSProperties = {
   display: "flex",
   alignItems: "center",
   justifyContent: "space-between",
-  gap: "var(--space-4)",
+  // At 320 CSS px the cluster drops under the wordmark and wraps itself,
+  // rather than pushing links off the edge.
+  flexWrap: "wrap",
+  gap: "var(--space-3) var(--space-4)",
 };
 
 const wordmarkStyle: CSSProperties = {
@@ -63,13 +67,18 @@ const bylineStyle: CSSProperties = {
 const authAreaStyle: CSSProperties = {
   display: "flex",
   alignItems: "baseline",
-  gap: "var(--space-3)",
+  flexWrap: "wrap",
+  minWidth: 0,
+  gap: "var(--space-2) var(--space-3)",
   fontSize: tokens.typography.body.fontSize,
 };
 
-// Email is identity, not radio data — sans, never mono.
+// Email is identity, not radio data — sans, never mono. A long address breaks
+// anywhere rather than widening the header past a phone's width.
 const accountEmailStyle: CSSProperties = {
   color: "var(--text-muted)",
+  overflowWrap: "anywhere",
+  minWidth: 0,
 };
 
 // Callsigns are radio data — the one heritage mono nod (DESIGN.md).
@@ -120,6 +129,18 @@ const signOutFailedStyle: CSSProperties = {
   fontSize: tokens.typography.meta.fontSize,
 };
 
+// Documentation is served by the backend out of the SPA bundle dir at /docs
+// (see static.rs + the Containerfile `docs` stage). A plain href, deliberately:
+// React Router would treat it as a client route, miss it, and render the
+// not-found page. Auth-independent: an operator locked out mid-net still needs it.
+function DocsLink(): ReactElement {
+  return (
+    <a href="/docs/" style={profileLinkStyle}>
+      Docs
+    </a>
+  );
+}
+
 /**
  * NetRoll app shell: full-bleed header and footer bars whose interiors share
  * the page content measure, carrying the logomark + wordmark (linked back to
@@ -168,6 +189,7 @@ export default function App(): ReactElement {
                   Admin
                 </a>
               )}
+              <DocsLink />
               <button
                 type="button"
                 onClick={() => void signOut()}
@@ -177,6 +199,9 @@ export default function App(): ReactElement {
               </button>
             </>
           )}
+            {/* Shown while the session check is pending too, where it will
+                sit signed out, so it never flashes in or out. */}
+            {!account && <DocsLink />}
             {!account && !loading && (
               <a href="/sign-in" style={signInLinkStyle}>
                 Sign in
@@ -187,15 +212,13 @@ export default function App(): ReactElement {
         </div>
       </header>
       <main>
+        <CallsignBanner account={account} />
         <Outlet />
       </main>
       <footer style={footerStyle}>
         <div style={footerRowStyle}>
-          {/* Documentation, served by the backend out of the SPA bundle dir at
-              /docs (see static.rs + the Containerfile `docs` stage). A plain
-              href, deliberately: React Router would treat it as a client route,
-              miss it, and render the not-found page. Auth-independent — an
-              operator locked out mid-net still needs it. */}
+          {/* The footer keeps its own Docs link beside the header's; see
+              `DocsLink` for why both are plain hrefs. */}
           <a href="/docs/" style={footerLinkStyle}>
             Docs
           </a>

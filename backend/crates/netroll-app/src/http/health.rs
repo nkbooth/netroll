@@ -14,10 +14,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
 
-use super::AppState;
+use crate::state::{AppState, RuntimeState};
 
-/// A probe must hear back before its own timeout, and the pool's acquire
-/// default is 30 s: unbounded, a silent database reads as a hung app.
+/// A probe must hear back before its own timeout, and the pool's acquire wait
+/// can be set to minutes: unbounded, a silent database reads as a hung app.
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Serialize)]
@@ -32,9 +32,9 @@ pub fn health_routes() -> Router<AppState> {
     Router::new().route("/healthz", get(healthz))
 }
 
-async fn healthz(State(state): State<AppState>) -> Response {
+async fn healthz(State(runtime): State<RuntimeState>) -> Response {
     let reachable = matches!(
-        tokio::time::timeout(PING_TIMEOUT, state.health.ping()).await,
+        tokio::time::timeout(PING_TIMEOUT, runtime.health.ping()).await,
         Ok(Ok(()))
     );
     let (status, body) = if reachable {

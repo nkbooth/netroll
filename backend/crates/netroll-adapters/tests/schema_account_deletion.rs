@@ -5,48 +5,35 @@
 //! account cascades to all four child tables, and that `magic_link_tokens`
 //! (email-keyed, uncascaded) survives.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use chrono::{DateTime, Utc};
 use netroll_adapters::pg::accounts::AccountRepo;
 use netroll_adapters::pg::favorites::FavoritesRepo;
-use netroll_adapters::pg::net_definitions::{AddOwnerOutcome, NetDefinitionRepo};
-use netroll_adapters::pg::net_sessions::{NetSessionRepo, StartOutcome};
+use netroll_adapters::pg::net_definitions::NetDefinitionRepo;
+use netroll_adapters::pg::net_sessions::NetSessionRepo;
 use netroll_domain::net::connection::{NetConnection, NetConnectionKind, NetConnectionSet};
 use netroll_domain::net::enums::{Band, Mode};
 use netroll_domain::net::validation::{
     NetDefinitionFields, RawNetDefinition, parse_net_definition_fields,
 };
+use netroll_domain::ports::live::StartOutcome;
+use netroll_domain::ports::nets::AddOwnerOutcome;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_account(pool: &PgPool, email: &str) -> Uuid {
@@ -62,7 +49,7 @@ async fn insert_account(pool: &PgPool, email: &str) -> Uuid {
 
 #[tokio::test]
 async fn deleted_at_defaults_null_and_round_trips_a_timestamp() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "op@example.com").await;
 
     // A fresh account is live: deleted_at is NULL.
@@ -97,7 +84,7 @@ async fn deleted_at_defaults_null_and_round_trips_a_timestamp() {
 
 #[tokio::test]
 async fn deleting_an_account_cascades_to_every_child_table() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "op@example.com").await;
 
     // One child row in EACH of the four cascade tables.
@@ -211,7 +198,7 @@ async fn magic_link_tokens_are_not_cascaded_they_are_email_keyed() {
     // account is finalized its email frees; a leftover valid magic link is
     // harmless (consuming it mints a fresh empty account for that email, the
     // intended outcome). So the delete must leave magic_link_tokens untouched.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "op@example.com").await;
 
     sqlx::query(
@@ -284,7 +271,7 @@ fn cascade_fields(title: &str) -> NetDefinitionFields {
 /// This changes NO production code; a failure here is a real regression.
 #[tokio::test]
 async fn account_finalize_cascades_every_personal_table_and_survivors_remain() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let accounts = AccountRepo::new(pool.clone());
     let defs = NetDefinitionRepo::new(pool.clone());
     let sessions = NetSessionRepo::new(pool.clone());
@@ -400,7 +387,7 @@ async fn account_finalize_cascades_every_personal_table_and_survivors_remain() {
     // account as actor. This writes a session.started row with actor = account
     // that must survive the delete (non-FK actor column). ---
     let survivor_session = match sessions
-        .start(&stranger_net, Some(account), now)
+        .start(&stranger_net, Some(account), None, now)
         .await
         .expect("start survivor session")
     {

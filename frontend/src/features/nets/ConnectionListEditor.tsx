@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 /**
  * The repeating per-kind connection editor a net owner edits their list of
- * ways-to-reach-the-net in. Edit mode only — the sub-resource is
- * keyed on a definition id, which does not exist until create returns.
- *
- * Its own file rather than another thousand lines inside
- * `NetDefinitionFormPage`; the row model and its conversions live beside it in
+ * ways-to-reach-the-net in, on create as on edit. `useNetDefinitionForm` owns
+ * the rows; the row model and its conversions live beside this file in
  * `connectionRows.ts`.
  */
 
@@ -71,14 +68,12 @@ const fieldStyle: CSSProperties = {
 
 const labelStyle: CSSProperties = {
   fontSize: tokens.typography.meta.fontSize,
-  textTransform: "uppercase",
-  letterSpacing: "0.04em",
   color: "var(--text-muted)",
 };
 
 const controlStyle: CSSProperties = {
   padding: "var(--space-2)",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--control-border)",
   borderRadius: "var(--rounded-sm)",
   background: "var(--surface-2)",
   color: "var(--text)",

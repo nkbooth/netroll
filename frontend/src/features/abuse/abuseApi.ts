@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 /**
- * Fetch wrapper for the public abuse-report API. Unauthenticated —
- * the "Report abuse" affordance lives on public surfaces. Failures arrive as
- * RFC 9457 problem+json and surface as `ProblemError`. Reuses the shared
- * bot-mitigation fields (honeypot + form token), exactly like sign-in.
+ * The public abuse-report API. Unauthenticated: the "Report abuse" affordance lives on public
+ * surfaces. Carries the same bot-mitigation fields (honeypot and form token) as sign-in.
  */
 
-import { throwProblem } from "../auth/authApi";
+import { requestNothing } from "../../api/client";
 import type { BotMitigationFields } from "../botMitigation/botMitigation";
 
 /** The report a user submits. Only `body` is required. */
@@ -29,13 +27,5 @@ export async function submitAbuseReport(
   input: AbuseReportInput,
   bot?: BotMitigationFields,
 ): Promise<void> {
-  const response = await fetch("/api/abuse-reports", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...input, ...bot }),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing("/api/abuse-reports", { method: "POST", json: { ...input, ...bot } });
 }

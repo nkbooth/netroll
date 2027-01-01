@@ -44,8 +44,9 @@ pub struct CallsignRecord {
 
 /// A provider-level failure. The [`crate::ports::LookupProvider`] port returns
 /// this on any failure; the app-layer service maps every variant to "fall
-/// through to the next provider" and ultimately to `None` for the caller —
-/// best-effort, never blocks check-in.
+/// through to the next provider", and a lookup whose every attempted provider
+/// failed is reported as unavailable rather than as a miss — best-effort,
+/// never blocks check-in.
 ///
 /// Deliberately only two variants: the service does not act differently on
 /// finer categories, so `Malformed`/`Unavailable`/timeout all collapse to the

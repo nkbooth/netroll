@@ -31,3 +31,10 @@ export const TONE_MODES = ["ctcss", "dcs", "split"];
  */
 export const DMR_NETWORKS = ["Brandmeister", "TGIF", "FreeDMR"];
 export const VISIBILITIES = ["listed", "unlisted"];
+
+/** Capitalizes only the first character — "roll-call" → "Roll-call", "one-off"
+ * → "One-off" — for segmented-control/radio-card labels built off wire enum
+ * values (never title-cased per hyphen segment; that would read "Roll-Call"). */
+export function sentenceCase(value: string): string {
+  return value.length === 0 ? value : value[0].toUpperCase() + value.slice(1);
+}

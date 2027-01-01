@@ -9,10 +9,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use netroll_adapters::pg::email_changes::EmailChangeRepo;
-use netroll_adapters::pg::magic_links::MagicLinkRepo;
-use netroll_adapters::pg::sessions::SessionRepo;
 use netroll_domain::ports::Clock;
+use netroll_domain::ports::identity::{EmailChangeStore, MagicLinkStore, SignInSessionStore};
+use netroll_domain::ports::storage::StorageError;
+
+use crate::maintenance::{run_isolated, spawn_maintenance_loop};
 
 /// How often the retention sweep ticks. An hour, matching the occurrence
 /// materializer rather than the finalizer's 60s or the presence monitor's 30s:
@@ -50,12 +51,12 @@ pub struct PrunedCounts {
 /// cutoff removes nothing the second time — so a partially-completed tick is
 /// simply redone by the next one.
 pub async fn run_retention_prune_tick(
-    magic_links: &MagicLinkRepo,
-    sessions: &SessionRepo,
-    email_changes: &EmailChangeRepo,
+    magic_links: &(dyn MagicLinkStore + Send + Sync),
+    sessions: &(dyn SignInSessionStore + Send + Sync),
+    email_changes: &(dyn EmailChangeStore + Send + Sync),
     now_millis: u64,
     retention_millis: u64,
-) -> Result<PrunedCounts, sqlx::Error> {
+) -> Result<PrunedCounts, StorageError> {
     Ok(PrunedCounts {
         magic_link_tokens: magic_links
             .prune_expired(now_millis, retention_millis)
@@ -67,6 +68,9 @@ pub async fn run_retention_prune_tick(
     })
 }
 
+/// The `loop` field of this sweep's failure line.
+const LOOP: &str = "token-retention";
+
 /// Spawns the background retention loop, mirroring
 /// [`crate::finalizer::spawn_deletion_finalizer`]. Each tick runs one
 /// idempotent [`run_retention_prune_tick`] against the injected clock.
@@ -75,8 +79,10 @@ pub async fn run_retention_prune_tick(
 /// boundary where an error stops — the three repo methods and the tick function
 /// all propagate with `?` — and it is correct only here: killing the loop over a
 /// database blip would silently stop pruning forever, which is the exact failure
-/// this sweep exists to fix. The line is STATIC, never the `sqlx::Error`, whose
-/// text can embed row values; all three tables hold email addresses.
+/// this sweep exists to fix. The line names the loop and the fault's class; a
+/// `StorageError` holds no database text, which could embed a row value, and
+/// all three tables hold email addresses. A tick that panics is logged with its loop name and
+/// class `panicked`, and the loop goes on.
 ///
 /// Nothing here waits for the sweep to finish at shutdown and nothing retries
 /// within a tick. A tick lost to a restart or an error is simply picked up by
@@ -87,20 +93,24 @@ pub async fn run_retention_prune_tick(
 /// mid-sweep restart rolls back whole, re-incurred every boot until one sweep
 /// survives to completion.
 pub fn spawn_retention_pruner(
-    magic_links: MagicLinkRepo,
-    sessions: SessionRepo,
-    email_changes: EmailChangeRepo,
+    magic_links: Arc<dyn MagicLinkStore + Send + Sync>,
+    sessions: Arc<dyn SignInSessionStore + Send + Sync>,
+    email_changes: Arc<dyn EmailChangeStore + Send + Sync>,
     clock: Arc<dyn Clock + Send + Sync>,
     retention_millis: u64,
 ) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(RETENTION_TICK);
-        loop {
-            ticker.tick().await;
+    spawn_maintenance_loop(RETENTION_TICK, move || {
+        let (magic_links, sessions, email_changes, clock) = (
+            magic_links.clone(),
+            sessions.clone(),
+            email_changes.clone(),
+            clock.clone(),
+        );
+        run_isolated(LOOP, async move {
             match run_retention_prune_tick(
-                &magic_links,
-                &sessions,
-                &email_changes,
+                magic_links.as_ref(),
+                sessions.as_ref(),
+                email_changes.as_ref(),
                 clock.now_epoch_millis(),
                 retention_millis,
             )
@@ -117,10 +127,8 @@ pub fn spawn_retention_pruner(
                     );
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    tracing::error!("token retention sweep failed; retrying next tick");
-                }
+                Err(error) => crate::fault::log_loop_failure(LOOP, &error),
             }
-        }
+        })
     });
 }

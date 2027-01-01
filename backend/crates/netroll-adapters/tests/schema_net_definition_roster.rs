@@ -6,34 +6,20 @@
 //! used to live here are RETIRED: the historical set is folded into one initial
 //! schema, and a new database starts empty, so they can no longer run.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_definition(pool: &PgPool, token: &str) -> Uuid {
@@ -70,7 +56,7 @@ async fn insert_definition(pool: &PgPool, token: &str) -> Uuid {
 
 #[tokio::test]
 async fn the_table_exists_and_the_definition_fk_is_non_cascading() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool, "tok-shape").await;
 
     // Inserting a row naming every non-defaulted column proves the columns +

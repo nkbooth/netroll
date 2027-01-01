@@ -3,7 +3,7 @@ title: "Troubleshoot signing in"
 description: "Fix NetRoll magic-link problems: emails that never arrive, links that report as expired or used, rate limits, and email changes that don't take effect."
 docType: "troubleshooting"
 audience: ["participant", "operator"]
-lastVerified: "2026-09-14"
+lastVerified: "2027-01-01"
 ---
 
 # Troubleshoot signing in
@@ -13,18 +13,22 @@ sign-in problem is an email problem. Fixes are grouped by what you see.
 
 ## No email arrives
 
-**Symptoms:** You requested a link and nothing shows up, with no error on screen.
+**Symptoms:** You requested a link and nothing shows up, or the page said the server didn't answer
+in time.
 
-**Cause:** Requesting a link always reports success — the app doesn't reveal whether an address
-has an account. So a silent non-arrival is either delivery or configuration.
+**Cause:** "Check your email" means the request reached the server, not that an email was sent:
+the page says the same when the server sends nothing or the mail fails. If the page said the server
+didn't answer in time, NetRoll gave up waiting after 25 seconds, and the link may still have been
+sent.
 
 **Fix:**
 
-1. Check spam and any quarantine.
-2. Confirm you typed the address correctly, then request again.
-3. If you're on a self-hosted instance, check the instance's SMTP settings and sender domain.
+1. If the server didn't answer in time, check your inbox before you ask again.
+2. Check spam and any quarantine.
+3. Confirm you typed the address correctly, then request again.
+4. If you're on a self-hosted instance, check the instance's SMTP settings and sender domain.
    See [troubleshooting self-hosting](self-hosting.md).
-4. In local development, look in Mailpit at `http://localhost:8025` rather than a real inbox.
+5. In local development, look in Mailpit at `http://localhost:8025` rather than a real inbox.
 
 **Verify:** The email arrives and the link signs you in.
 
@@ -34,14 +38,14 @@ has an account. So a silent non-arrival is either delivery or configuration.
 
 **Symptoms:** Following the link gives a message that it's no longer valid.
 
-**Cause:** Magic links are single-use and short-lived. Opening one twice, or opening an old one
-after requesting a newer one, both hit this.
+**Cause:** Magic links work once and last 15 minutes. Opening one twice, or after that time, hits
+this.
 
 **Fix:**
 
 1. Request a fresh link.
-2. Open the newest email — earlier links stop being useful once you've requested another.
-3. Open it in the same browser you requested it from.
+2. Open the newest email.
+3. Open it in the browser you want to be signed in to.
 
 **Verify:** The new link signs you in and you stay signed in after a reload.
 
@@ -51,13 +55,13 @@ after requesting a newer one, both hit this.
 
 **Symptoms:** Requesting a link returns HTTP 429 or a "too many requests" message.
 
-**Cause:** Magic-link requests for one email address are rate-limited to blunt abuse.
+**Cause:** Magic-link requests are rate-limited, for one email address and for one network address,
+to blunt abuse.
 
 **Fix:**
 
-1. Stop requesting. Each attempt keeps the window busy.
-2. Wait for the window to reset.
-3. Check your inbox in the meantime — an earlier link may already be there and still valid.
+1. Wait about five minutes. A refused request doesn't lengthen the wait.
+2. Check your inbox in the meantime — an earlier link may already be there and still valid.
 
 **Verify:** A later request succeeds and the email arrives.
 
@@ -75,7 +79,8 @@ callsign reserved, or an account cap reached.
 
 1. Accept the terms if you're prompted. Gated actions stay blocked until consent is recorded.
 2. [Reserve a callsign](../account/reserve-a-callsign.md). Self-check-in and net ownership both
-   require one.
+   require one. While you have none, a **Warning** banner under the header says so on every app
+   page and links to your profile.
 3. If net creation specifically is refused, you may be at the instance's cap on active nets —
    the default is 7. Archive a net you no longer run.
 
@@ -96,8 +101,8 @@ link sent there, the old email remains in effect.
 2. Open the link there.
 3. Sign in again — completing the change invalidates existing sessions on purpose.
 
-If the change was rejected outright, the new address is already used by another account. Email
-identity is unique per instance.
+If the page says the address is already used, another account has it. Email identity is unique per
+instance.
 
 **Verify:** Your profile shows the new address, and a fresh magic link sent to it signs you in.
 

@@ -12,7 +12,9 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::check_in::CheckInSource;
-use crate::fold::{RosterEntry, SessionState};
+use crate::fold::{
+    RosterEntry, SessionState, StationOutcome, outcomes_by_round, worked_in_any_round,
+};
 use crate::net::wire::{NetConnectionWire, adif_fields_for_via_wire, resolve_via, via_label};
 
 /// The LOCKED CSV contract. This array IS the column list, and its own length is
@@ -22,7 +24,7 @@ use crate::net::wire::{NetConnectionWire, adif_fields_for_via_wire, resolve_via,
 /// Column ORDER is a wire contract downstream tools parse against, so it never
 /// changes silently: a new column has a fixed, named position, never appended
 /// blind or reordered.
-const CSV_COLUMNS: [&str; 16] = [
+const CSV_COLUMNS: [&str; 17] = [
     "callsign",
     "name",
     "location",
@@ -34,6 +36,11 @@ const CSV_COLUMNS: [&str; 16] = [
     "precedence",
     "traffic",
     "worked",
+    // Each round's outcome, oldest first (`1:worked 2:no-answer`). An empty cell
+    // means the station was never called in any round. `worked` stays beside it
+    // as the any-round answer, so a tool that reads only `worked` keeps the
+    // answer it had before this column existed.
+    "outcomes",
     // `notes` is the operator's private staff note; `public_note` is the prose
     // written for observers. The operator's own log holds BOTH, because this is
     // their record and not a public surface.
@@ -104,6 +111,19 @@ fn rfc3339_utc(epoch_millis: u64) -> String {
         .to_rfc3339()
 }
 
+/// The `outcomes` cell: `{round}:{token}` items joined by single spaces
+/// (`1:worked 2:no-answer`). The no-answer attempt count is not printed; the
+/// cell answers who answered in which round, and the webhook carries attempts.
+/// The grammar starts with a digit and holds no comma, quote or line break, so
+/// [`escape_csv_field`] emits it bare and a reader never has to unquote it.
+fn outcomes_cell(outcomes: &[(u32, StationOutcome)]) -> String {
+    outcomes
+        .iter()
+        .map(|(round, outcome)| format!("{round}:{}", outcome.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Serializes the folded roster to a CSV document: a fixed header row,
 /// then one row per `state.roster` entry in fold order, terminated by `\r\n`
 /// (RFC-4180). `entering_ops` maps a staff entry's `added_by` account id to that
@@ -145,11 +165,20 @@ pub fn to_csv(
             staying,
             precedence,
             traffic,
-            worked,
+            // Together they derive two cells, each through its one shared rule
+            // rather than a restatement here: `worked` (any round) and
+            // `outcomes` (every round). A reader who only needs "was this
+            // station worked" keeps a single cell, and one who needs who
+            // answered in which round gets the breakdown in its own.
+            outcome,
+            outcome_history,
             notes,
             public_note,
             via,
             relayed_by,
+            // Not a cell: `entering_operator` is resolved by the caller from
+            // `added_by`, as it was before the console showed the stored name.
+            added_by_callsign: _,
             added_at,
             // READ, not emitted: it picks the connection set the `via` cell
             // below resolves against. A log cursor is not a cell.
@@ -174,7 +203,7 @@ pub fn to_csv(
         } else {
             ""
         };
-        let cells: [String; 16] = [
+        let cells: [String; 17] = [
             callsign.as_str().to_owned(),
             name.as_ref().map(|n| n.as_str()).unwrap_or("").to_owned(),
             location
@@ -194,7 +223,17 @@ pub fn to_csv(
             staying.as_str().to_owned(),
             precedence.as_str().to_owned(),
             traffic.map(|t| t.get().to_string()).unwrap_or_default(),
-            if *worked { "true" } else { "false" }.to_owned(),
+            if worked_in_any_round(*outcome, outcome_history) {
+                "true"
+            } else {
+                "false"
+            }
+            .to_owned(),
+            outcomes_cell(&outcomes_by_round(
+                *outcome,
+                outcome_history,
+                state.current_round(),
+            )),
             notes.as_ref().map(|n| n.as_str()).unwrap_or("").to_owned(),
             public_note
                 .as_ref()
@@ -404,10 +443,15 @@ pub fn to_adif(
             public_note: _,
             source: _,
             added_by: _,
+            // An operator, not a fact about the QSO: no ADIF field carries it.
+            added_by_callsign: _,
             staying: _,
             precedence: _,
             traffic: _,
-            worked: _,
+            // Dropped, as `worked` always was: one QSO per check-in, and ADIF
+            // names no roll-call outcome or round to carry them in.
+            outcome: _,
+            outcome_history: _,
             check_in_id: _,
             version: _,
             corrections: _,
@@ -478,7 +522,7 @@ mod tests {
         Precedence, StayingStatus, parse_location, parse_name, parse_note, parse_signal_report,
         parse_traffic_count,
     };
-    use crate::fold::{FrequencyMove, RosterEntry};
+    use crate::fold::{FrequencyMove, RosterEntry, StationOutcome};
     use crate::net::connection::{NetConnection, NetConnectionKind, NetConnectionSet, Via};
     use crate::net::enums::{Band, Mode};
     use crate::net::wire::{UNRESOLVABLE_VIA_LABEL, wire_connections};
@@ -503,11 +547,13 @@ mod tests {
             traffic: None,
             notes: None,
             public_note: None,
-            worked: false,
+            outcome: None,
+            outcome_history: Vec::new(),
             version: 1,
             via: None,
             corrections: Vec::new(),
             relayed_by: None,
+            added_by_callsign: None,
         }
     }
 
@@ -594,7 +640,7 @@ mod tests {
         let first_line = csv.lines().next().expect("a header line");
         assert_eq!(
             first_line,
-            "callsign,name,location,grid,source,entering_operator,signal_report,staying,precedence,traffic,worked,notes,public_note,via,relayed_by,checked_in_at"
+            "callsign,name,location,grid,source,entering_operator,signal_report,staying,precedence,traffic,worked,outcomes,notes,public_note,via,relayed_by,checked_in_at"
         );
     }
 
@@ -618,11 +664,11 @@ mod tests {
         let mut lines = csv.lines().skip(1);
         assert_eq!(
             lines.next().expect("first data row"),
-            "W1AW,,Hartford CT,FN31pr,staff,,,in-and-out,routine,,false,,,,,1970-01-01T00:00:00+00:00"
+            "W1AW,,Hartford CT,FN31pr,staff,,,in-and-out,routine,,false,,,,,,1970-01-01T00:00:00+00:00"
         );
         assert_eq!(
             lines.next().expect("second data row"),
-            "N1CCK,,,,staff,,,in-and-out,routine,,false,,,,,1970-01-01T00:00:00+00:00"
+            "N1CCK,,,,staff,,,in-and-out,routine,,false,,,,,,1970-01-01T00:00:00+00:00"
         );
     }
 
@@ -668,7 +714,7 @@ mod tests {
         // operator, which is what makes the locked row below discriminate all
         // three from each other.
         entry.relayed_by = Some(parse_callsign("W3REL").expect("valid callsign"));
-        entry.worked = true;
+        entry.outcome = Some(StationOutcome::Worked);
 
         let mut ops = BTreeMap::new();
         ops.insert(operator_id, "K1OP".to_owned());
@@ -680,7 +726,7 @@ mod tests {
         // The entry carries no grid, so its cell (index 3) is EMPTY.
         assert_eq!(
             row,
-            "W1AW,Maria,\"Hartford, CT\",,staff,K1OP,599,staying-for-comments,emergency,3,true,handled traffic,relaying for W1BBB,,W3REL,1970-01-01T00:00:00+00:00"
+            "W1AW,Maria,\"Hartford, CT\",,staff,K1OP,599,staying-for-comments,emergency,3,true,1:worked,handled traffic,relaying for W1BBB,,W3REL,1970-01-01T00:00:00+00:00"
         );
     }
 
@@ -715,6 +761,129 @@ mod tests {
         assert!(
             row.contains(",'=cmd|calc,"),
             "expected a neutralized name cell in {row}"
+        );
+    }
+
+    // --- The per-round `outcomes` cell -----------------------------
+
+    // RFC-4180 split, so a quoted comma elsewhere in the row is data and the
+    // cells still line up with the header.
+    fn rfc_cells(record: &str) -> Vec<String> {
+        let mut fields = vec![String::new()];
+        let mut quoted = false;
+        let mut chars = record.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    fields.last_mut().expect("a field").push('"');
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => fields.push(String::new()),
+                other => fields.last_mut().expect("a field").push(other),
+            }
+        }
+        fields
+    }
+
+    fn cell(csv: &str, row: usize, column: &str) -> String {
+        rfc_cells(csv.lines().nth(row).expect("a data row"))
+            .into_iter()
+            .nth(column_index(column))
+            .unwrap_or_else(|| panic!("row {row} has a {column} cell"))
+    }
+
+    // The fold's state after `rounds_started` applied `round.started` events.
+    fn in_round(roster: Vec<RosterEntry>, rounds_started: u32) -> SessionState {
+        SessionState {
+            roster,
+            rounds_started,
+            ..Default::default()
+        }
+    }
+
+    fn with_outcomes(
+        outcome: Option<StationOutcome>,
+        history: Vec<(u32, StationOutcome)>,
+    ) -> RosterEntry {
+        let mut entry = base_entry(1, "W1AW", 0);
+        entry.outcome = outcome;
+        entry.outcome_history = history;
+        entry
+    }
+
+    #[test]
+    fn the_outcomes_cell_is_empty_for_a_station_never_called() {
+        let state = in_round(vec![with_outcomes(None, vec![])], 2);
+        let csv = to_csv(&state, &BTreeMap::new(), &hf_only());
+        assert_eq!(cell(&csv, 1, "outcomes"), "");
+    }
+
+    #[test]
+    fn the_outcomes_cell_lists_every_round_oldest_first() {
+        let history = vec![
+            (1, StationOutcome::Worked),
+            (2, StationOutcome::NoAnswer { attempts: 2 }),
+        ];
+        let state = in_round(
+            vec![with_outcomes(Some(StationOutcome::Worked), history)],
+            2,
+        );
+        let csv = to_csv(&state, &BTreeMap::new(), &hf_only());
+        assert_eq!(cell(&csv, 1, "outcomes"), "1:worked 2:no-answer 3:worked");
+    }
+
+    #[test]
+    fn the_outcomes_cell_includes_the_round_in_progress_at_close() {
+        let state = in_round(
+            vec![with_outcomes(
+                Some(StationOutcome::NoAnswer { attempts: 1 }),
+                vec![],
+            )],
+            0,
+        );
+        let csv = to_csv(&state, &BTreeMap::new(), &hf_only());
+        assert_eq!(cell(&csv, 1, "outcomes"), "1:no-answer");
+    }
+
+    #[test]
+    fn worked_stays_true_after_a_later_round_and_outcomes_shows_both_rounds() {
+        let worked_then_missed = with_outcomes(
+            Some(StationOutcome::NoAnswer { attempts: 1 }),
+            vec![(1, StationOutcome::Worked)],
+        );
+        let mut worked_then_uncalled = with_outcomes(None, vec![(1, StationOutcome::Worked)]);
+        worked_then_uncalled.check_in_id = Uuid::from_u128(2);
+        worked_then_uncalled.callsign = parse_callsign("N1CCK").expect("valid callsign");
+        let state = in_round(vec![worked_then_missed, worked_then_uncalled], 1);
+        let csv = to_csv(&state, &BTreeMap::new(), &hf_only());
+        assert_eq!(cell(&csv, 1, "worked"), "true");
+        assert_eq!(cell(&csv, 1, "outcomes"), "1:worked 2:no-answer");
+        assert_eq!(cell(&csv, 2, "worked"), "true");
+        assert_eq!(cell(&csv, 2, "outcomes"), "1:worked");
+    }
+
+    #[test]
+    fn the_outcomes_cell_is_never_quoted_and_survives_a_quoted_neighbour() {
+        let history = vec![
+            (1, StationOutcome::Worked),
+            (2, StationOutcome::NoAnswer { attempts: 2 }),
+        ];
+        let mut entry = with_outcomes(Some(StationOutcome::Worked), history);
+        entry.location = parse_location("Hartford, CT").unwrap();
+        let state = in_round(vec![entry], 2);
+        let csv = to_csv(&state, &BTreeMap::new(), &hf_only());
+        let outcomes = cell(&csv, 1, "outcomes");
+        assert_eq!(outcomes, "1:worked 2:no-answer 3:worked");
+        assert_eq!(
+            escape_csv_field(&outcomes),
+            outcomes,
+            "the cell is emitted bare, so a reader needs no unquoting to parse it"
+        );
+        let row = csv.lines().nth(1).expect("a data row");
+        assert!(
+            row.contains("\"Hartford, CT\""),
+            "the neighbour really was quoted, so the split above crossed a quoted comma: {row}"
         );
     }
 
@@ -991,10 +1160,9 @@ mod tests {
         );
 
         let csv = to_csv(&state, &BTreeMap::new(), &connections);
-        let row = csv.lines().nth(1).expect("a data row");
-        let cells = row.split(',').collect::<Vec<_>>();
         assert_eq!(
-            cells[13], "",
+            via_cell(&csv, 1),
+            "",
             "the CSV `via` cell stays EMPTY — the fallback is an export decision, never data"
         );
     }
@@ -1013,11 +1181,10 @@ mod tests {
         );
 
         let csv = to_csv(&state, &BTreeMap::new(), &connections);
-        let cell = csv.lines().nth(1).expect("a data row").split(',').nth(13);
-        assert_eq!(cell, Some(UNRESOLVABLE_VIA_LABEL));
+        let cell = via_cell(&csv, 1);
+        assert_eq!(cell, UNRESOLVABLE_VIA_LABEL);
         assert_ne!(
-            cell,
-            Some(""),
+            cell, "",
             "`unresolvable` and `not recorded` are different facts and never collapse"
         );
     }
@@ -1028,8 +1195,7 @@ mod tests {
         entry.via = Some(Via::Connection(Uuid::from_u128(0xF1)));
         let csv = to_csv(&state_with(vec![entry]), &BTreeMap::new(), &cross_mode());
         let row = csv.lines().nth(1).expect("a data row");
-        let cell = row.split(',').nth(13).expect("the via cell");
-        assert_eq!(cell, "HF — 14.230 MHz");
+        assert_eq!(via_cell(&csv, 1), "HF — 14.230 MHz");
         assert!(!row.contains(&Uuid::from_u128(0xF1).to_string()));
     }
 
@@ -1040,10 +1206,7 @@ mod tests {
         let state = state_with(vec![entry]);
         let connections = cross_mode();
         let csv = to_csv(&state, &BTreeMap::new(), &connections);
-        assert_eq!(
-            csv.lines().nth(1).expect("a data row").split(',').nth(13),
-            Some("phone patch")
-        );
+        assert_eq!(via_cell(&csv, 1), "phone patch");
         let adif = to_adif(&state, &connections, 0);
         assert!(!adif.contains("<BAND:") && !adif.contains("<PROP_MODE:"));
     }
@@ -1183,13 +1346,18 @@ mod tests {
             .collect()
     }
 
-    fn via_cell(csv: &str, row: usize) -> &str {
-        csv.lines()
-            .nth(row)
-            .expect("a data row")
-            .split(',')
-            .nth(13)
-            .expect("the via cell")
+    // Tests find a column by name because a hard-coded index past an inserted
+    // column silently reads its neighbour, and an empty-cell assertion then
+    // passes against the wrong one.
+    fn column_index(name: &str) -> usize {
+        CSV_COLUMNS
+            .iter()
+            .position(|c| *c == name)
+            .unwrap_or_else(|| panic!("{name} is a column"))
+    }
+
+    fn via_cell(csv: &str, row: usize) -> String {
+        cell(csv, row, "via")
     }
 
     #[test]

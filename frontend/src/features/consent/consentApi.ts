@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-/**
- * Fetch wrapper for the consent API. Cookie-authenticated like the auth
- * endpoints; failures arrive as problem+json.
- */
+/** The consent API. */
 
-import { throwProblem } from "../auth/authApi";
+import { requestNothing } from "../../api/client";
 
 /**
  * Records consent to `termsVersion` for the signed-in account. Resolves on
@@ -13,13 +10,5 @@ import { throwProblem } from "../auth/authApi";
  * `/errors/consent-version-mismatch`.
  */
 export async function recordConsent(termsVersion: string): Promise<void> {
-  const response = await fetch("/api/consents", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ termsVersion }),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing("/api/consents", { method: "POST", json: { termsVersion } });
 }

@@ -9,7 +9,7 @@
 
 services:
     postgres:
-        image: postgres:18
+        image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         container_name: netroll-postgres
         restart: unless-stopped
         environment:
@@ -28,7 +28,7 @@ services:
     # Dev-only mail catcher: the app sends real SMTP to :1025, delivered mail
     # is browsable at http://localhost:8025. Never deployed.
     mailpit:
-        image: axllent/mailpit
+        image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
         container_name: netroll-mailpit
         restart: unless-stopped
         ports:

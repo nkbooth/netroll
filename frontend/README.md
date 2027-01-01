@@ -12,7 +12,8 @@ development guide is [`CONTRIBUTING.md`](../CONTRIBUTING.md).
 | `npm run build` | `tsc -b` then `vite build`. A type error fails the build. |
 | `npm run lint` | Oxlint. |
 | `npm test` | Vitest, once. |
-| `npm run test:e2e` | Playwright. Needs `npx playwright install --with-deps chromium` first. |
+| `npm run test:e2e` | Playwright against a mocked server. Needs `npx --no-install playwright install --with-deps chromium` first. |
+| `npm run test:smoke` | Playwright against a running release image, nothing mocked. `scripts/smoke.sh`, from the repo root, starts one and runs this. |
 | `npm run preview` | Serve the built bundle. |
 
 Run these inside the devcontainer. The dev server expects the backend running and Postgres up
@@ -29,7 +30,8 @@ on the host — see [CONTRIBUTING.md](../CONTRIBUTING.md#development-environment
 | `src/ui/a11y/` | Keyboard, live-region, and status-display helpers. |
 | `src/errors/` | RFC 9457 problem+json to user-facing message mapping. |
 | `src/router.tsx` | Routes. React Router 8 in SPA mode, not Framework Mode. |
-| `e2e/` | Playwright specs, including the reconnect scenario. |
+| `e2e/` | Playwright specs with a mocked server, including the reconnect scenario. |
+| `e2e-smoke/` | The one Playwright spec that runs against the real server. |
 
 ## Conventions
 

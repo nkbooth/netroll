@@ -7,62 +7,26 @@
 //! type-level guarantee.
 
 use netroll_domain::admin::PageCursor;
-use serde_json::Value;
-use sqlx::PgPool;
+use netroll_domain::audit::AuditEntry;
+use netroll_domain::ports::moderation::{AuditLogStore, StoredAuditEntry};
+use netroll_domain::ports::storage::{Page, StorageFuture};
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::{Page, into_page, millis_from_utc, utc_from_millis};
+use super::fault::storage_error;
+use super::{into_page, millis_from_utc, utc_from_millis};
 
-/// One audit-log record to append. The value type is intentionally narrow so it
-/// CANNOT carry a secret or PII: no email/token/credential field exists on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditEntry {
-    /// The account that performed the action (an admin, for an admin action).
-    pub actor_account_id: Uuid,
-    /// Stable lowercase-kebab action verb (e.g. `disable-account`) — the
-    /// [`netroll_domain::admin::AdminCapability::as_str`] spelling.
-    pub action: String,
-    /// What kind of thing was targeted (e.g. `account`, `abuse-report`).
-    pub target_type: Option<String>,
-    /// The targeted entity's id, when it has one.
-    pub target_id: Option<Uuid>,
-    /// Optional bounded, non-secret structured context. Never PII/secrets.
-    pub metadata: Option<Value>,
-    /// The net session this action happened IN, when it happened in one.
-    ///
-    /// Distinct from [`AuditEntry::target_id`], which is WHAT was acted on: a
-    /// role grant targets the grantee ACCOUNT but occurs in a session. Without
-    /// this, "everything that touched this session" would silently miss every
-    /// role change.
-    pub context_session_id: Option<Uuid>,
-    /// The net definition this action concerns, when it concerns one.
-    ///
-    /// Set on session events too, so "everything that touched this net" reaches
-    /// its sessions without the caller first knowing all of their ids.
-    pub context_definition_id: Option<Uuid>,
-}
-
-/// An appended audit record as read back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredAuditEntry {
-    /// UUIDv7 primary key.
-    pub id: Uuid,
-    /// When the action occurred, epoch millis.
-    pub occurred_at_millis: u64,
-    /// The acting account.
-    pub actor_account_id: Uuid,
-    /// The action verb.
-    pub action: String,
-    /// The target kind, when set.
-    pub target_type: Option<String>,
-    /// The target id, when set.
-    pub target_id: Option<Uuid>,
-    /// The non-secret metadata blob, when set.
-    pub metadata: Option<Value>,
-    /// The session this action happened in, when it happened in one.
-    pub context_session_id: Option<Uuid>,
-    /// The net definition this action concerns, when it concerns one.
-    pub context_definition_id: Option<Uuid>,
+/// Appends `entry`, when there is one, on the caller's transaction: the one
+/// step every audited write takes before it commits.
+pub(crate) async fn append_some_in(
+    conn: &mut PgConnection,
+    entry: Option<AuditEntry>,
+    now_millis: u64,
+) -> Result<(), sqlx::Error> {
+    if let Some(entry) = entry {
+        AuditLogRepo::append_in(conn, &entry, now_millis).await?;
+    }
+    Ok(())
 }
 
 /// Postgres repository for `audit_log`. Append-only.
@@ -81,6 +45,17 @@ impl AuditLogRepo {
     /// caller's injected `now` (never the DB clock). There is no update or
     /// delete counterpart — the log is append-only.
     pub async fn append(&self, entry: &AuditEntry, now_millis: u64) -> Result<Uuid, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        Self::append_in(&mut conn, entry, now_millis).await
+    }
+
+    /// [`Self::append`] on the caller's connection, so an audited write can
+    /// append its row inside its own transaction and the two commit together.
+    pub async fn append_in(
+        conn: &mut PgConnection,
+        entry: &AuditEntry,
+        now_millis: u64,
+    ) -> Result<Uuid, sqlx::Error> {
         let id = Uuid::now_v7();
         sqlx::query!(
             "INSERT INTO audit_log
@@ -97,7 +72,7 @@ impl AuditLogRepo {
             entry.context_session_id,
             entry.context_definition_id,
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(id)
     }
@@ -307,5 +282,26 @@ impl AuditLogRepo {
             })
             .collect();
         Ok(into_page(rows, limit, |e| (e.occurred_at_millis, e.id)))
+    }
+}
+
+impl AuditLogStore for AuditLogRepo {
+    fn append<'a>(&'a self, entry: &'a AuditEntry, now_millis: u64) -> StorageFuture<'a, Uuid> {
+        Box::pin(async move { self.append(entry, now_millis).await.map_err(storage_error) })
+    }
+
+    fn list_page_filtered<'a>(
+        &'a self,
+        limit: usize,
+        cursor: Option<PageCursor>,
+        actor: Option<Uuid>,
+        action: Option<&'a str>,
+        object: Option<Uuid>,
+    ) -> StorageFuture<'a, Page<StoredAuditEntry>> {
+        Box::pin(async move {
+            self.list_page_filtered(limit, cursor, actor, action, object)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

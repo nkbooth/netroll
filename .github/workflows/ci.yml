@@ -4,14 +4,17 @@ name: ci
 
 # Quality and security gates, run on every push to any branch but
 # Dependabot's and on every pull request: fmt, clippy -D warnings (with the workspace lints), cargo test
-# (incl. the testcontainers-backed Postgres job on the runner's Docker daemon),
+# (incl. the Postgres integration tests, on the job's service database),
 # oxlint, tsc/vite build, vitest, commitlint, gitleaks and the public-tree
 # hygiene scripts, cargo-audit, cargo-deny, and npm audit (frontend/ and
 # tools/email/), plus the byte-exact MJML regeneration check that is the
 # condition of checking the generated email HTML in, `cargo sqlx prepare
 # --check` against a live Postgres when backend/ changed, the docs site's
 # `mkdocs build --strict` at the release build's pinned digest with an offline
-# link check of the result, and a smoke test that boots the release image.
+# link check of the result, and a smoke test that boots the release image and
+# runs one net through it in a real browser. The mocked browser lane (`e2e`)
+# and the coverage report (`coverage`, pull requests and main only) run beside
+# them and gate nothing.
 #
 # Pushes run them because every pushed branch is public the moment it lands:
 # a branch is checked before anyone opens a PR from it. On a PR, the ruleset
@@ -56,9 +59,10 @@ env:
 # renaming any of them silently un-gates merges, and a new job gates nothing
 # until it is added to the ruleset and to the want list in
 # scripts/github-settings.sh. Skipped-on-schedule is fine (no pull request
-# waits on a schedule run); renamed is not. The `e2e` job is deliberately NOT in
-# that required set — it is informational until the ruleset is amended to
-# require it (see the job's own note).
+# waits on a schedule run); renamed is not. The `e2e` and `coverage` jobs are
+# deliberately NOT in that required set: `e2e` is informational until the
+# ruleset is amended to require it, and `coverage` reports and judges nothing
+# (see each job's own note).
 #
 # A branch deletion also fires `push`, with nothing to check, so every job
 # skips it.
@@ -81,18 +85,23 @@ jobs:
             # unsets this (step-level env, so the job-level default is
             # untouched). Regenerate with `cargo sqlx prepare --workspace`.
             SQLX_OFFLINE: 'true'
-        # Only `cargo sqlx prepare --check` talks to this — `prepare` re-runs
-        # `cargo check` with SQLX_OFFLINE=false and needs the migrated schema
-        # to describe every query against. Same major as production
-        # (compose.yaml, deploy/compose.prod.yml). A job-level service cannot
-        # be conditional, so a PR that never touches backend/ still pays this
-        # container's pull and start; the expensive parts (sqlx-cli, the
-        # migrations, the second `cargo check`) sit behind the step gate below.
+        # `cargo test` runs every integration test on this server, each on a
+        # database of its own cloned from a migrated template; the tests
+        # connect to the `postgres` database to create and drop those, and make
+        # nothing in it. `cargo sqlx prepare --check` migrates that one:
+        # `prepare` re-runs `cargo check` with SQLX_OFFLINE=false and needs the
+        # schema to describe every query against. The image production runs
+        # (deploy/compose.prod.yml), to the digest. Trust auth for the reason
+        # scripts/dev-cargo.sh gives: a test dropping its database otherwise
+        # stalls on a half-authenticated pool connection. A job-level service
+        # cannot be conditional; the expensive parts (sqlx-cli, the migrations,
+        # the second `cargo check`) sit behind the step gate below.
         services:
             postgres:
-                image: postgres:18
+                image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
                 env:
                     POSTGRES_PASSWORD: postgres
+                    POSTGRES_HOST_AUTH_METHOD: trust
                 ports:
                     - 5432:5432
                 options: >-
@@ -105,12 +114,12 @@ jobs:
 
             # ubuntu-latest ships with ~14GB free on the root disk after its
             # preinstalled toolchains (.NET, Android SDK, GHC, CodeQL) — none
-            # of which this job uses. The Rust build alone (sqlx/tonic/rustls/
-            # testcontainers/bollard) fills enough of that to starve Docker's
-            # overlay storage mid-pull, so `cargo test`'s testcontainers-backed
-            # Postgres container fails with ENOSPC. Clearing this reclaims
-            # 20-30GB before the build starts. `|| true` per path: images vary
-            # in what's preinstalled, and a missing path isn't an error here.
+            # of which this job uses. Clearing this reclaims 20-30GB before the
+            # build starts. The step dates from when the tests pulled a Postgres
+            # image per test onto that disk and ran out of it; whether the build
+            # alone still needs the room has not been measured since. `|| true`
+            # per path: images vary in what's preinstalled, and a missing path
+            # isn't an error here.
             - name: free disk space
               run: |
                   sudo rm -rf /usr/share/dotnet || true
@@ -161,9 +170,13 @@ jobs:
               working-directory: frontend
               run: npm run build
 
-            # Runs the testcontainers-backed Postgres smoke test against the
-            # runner's preinstalled Docker daemon — never skipped.
+            # The integration tests refuse to run without both variables: the
+            # server they clone their databases on, and the checkout the tests
+            # that read outside backend/ resolve paths from.
             - name: cargo test
+              env:
+                  NETROLL_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+                  NETROLL_REPO_ROOT: ${{ github.workspace }}
               run: cargo test --manifest-path backend/Cargo.toml --workspace --locked
 
             # The four steps below run only when the change touched
@@ -234,7 +247,7 @@ jobs:
             # to bring the service database up to schema.
             - name: install sqlx-cli
               if: steps.backend_changed.outputs.changed == 'true'
-              run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features postgres,rustls
+              run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
 
             - name: sqlx migrate run (service database)
               if: steps.backend_changed.outputs.changed == 'true'
@@ -249,7 +262,7 @@ jobs:
             # opaque type error. Step-level env only; the job stays offline.
             # `-- --all-targets` is load-bearing: `prepare` runs a plain
             # `cargo check`, which never compiles test targets, and
-            # `pg_repos.rs` carries `sqlx::query!` macros of its own — without
+            # `pg_net_session_roles.rs` carries `sqlx::query!` macros. Without
             # it their cache entries are reported "potentially unused" and a
             # stale one passes this check only to break `cargo test`'s compile
             # (measured 2026-09-07: two such entries).
@@ -320,9 +333,9 @@ jobs:
             # reads), so a new top-level docs input can build green here and
             # break the release.
             #
-            # The digest is pinned in two places, here and the Containerfile's
-            # `FROM … AS docs`; bump both together or the PR check and the
-            # release build become two definitions of the docs build. Never a
+            # The digest is the one the Containerfile's `FROM … AS docs` pins;
+            # move every copy together or the PR check and the release build
+            # become two definitions of the docs build. Never a
             # floating `pip install mkdocs` for that reason, and never a
             # job-level `container:`, which would strand the Node steps above
             # inside an image that has no Node.
@@ -363,8 +376,9 @@ jobs:
     # amended to require it. Promote it to required only after adding `e2e` to
     # that ruleset. The spec drives the real browser
     # client (real chromium) against the built SPA served by `vite preview`,
-    # mocking the transport at the browser boundary; wiring the full Rust +
-    # Postgres + auth stack behind it is a documented follow-up.
+    # mocking the transport at the browser boundary. What no mock can show, that
+    # the client and the server still agree on the wire, is the `deploy-smoke`
+    # job's browser test, which is required.
     e2e:
         if: github.event_name != 'schedule' && !github.event.deleted
         runs-on: ubuntu-latest
@@ -391,6 +405,117 @@ jobs:
             - name: playwright test
               run: npm run test:e2e
 
+    # NON-REQUIRED, and it judges no number: there is no threshold. It is red
+    # when a test fails or a report is missing, so it is never green without a
+    # report. A job of its own because instrumented tests are slower and shift
+    # timing, and a fault in the tools must not block a merge; `backend` and
+    # `frontend` still run the plain suites. Not on a branch's push: its pull
+    # request reports the same thing. No Rust cache: the caches share one quota
+    # with the release image's layers.
+    coverage:
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        runs-on: ubuntu-latest
+        env:
+            SQLX_OFFLINE: 'true'
+            REPORTS: ${{ github.workspace }}/coverage-reports
+        # As `backend`'s, trust auth included.
+        services:
+            postgres:
+                image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+                env:
+                    POSTGRES_PASSWORD: postgres
+                    POSTGRES_HOST_AUTH_METHOD: trust
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd pg_isready
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            # As in `backend`; an instrumented build is larger still.
+            - name: free disk space
+              run: |
+                  sudo rm -rf /usr/share/dotnet || true
+                  sudo rm -rf /usr/local/lib/android || true
+                  sudo rm -rf /opt/ghc || true
+                  sudo rm -rf /usr/local/.ghcup || true
+                  sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+                  df -h /
+
+            - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+              with:
+                  toolchain: "1.97"
+                  components: llvm-tools
+
+            # The newest version this action's pinned manifest knows. For one it
+            # does not know it only warns, and falls back to another installer.
+            - uses: taiki-e/install-action@3f74d7c16a4242f1c95561e98edc25d36adb4375 # v2.87.12
+              with:
+                  tool: cargo-llvm-cov@0.9.1
+
+            - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+              with:
+                  node-version: 22
+                  cache: npm
+                  cache-dependency-path: frontend/package-lock.json
+
+            - name: npm ci
+              working-directory: frontend
+              run: npm ci
+
+            - name: vitest with coverage
+              working-directory: frontend
+              run: npm test -- --coverage --coverage.reportsDirectory="$REPORTS/frontend"
+
+            # For the CSP test, as in `backend`.
+            - name: npm run build
+              working-directory: frontend
+              run: npm run build
+
+            # One run, then a report per format from the same counters. Never
+            # `--ignore-run-fail`: it exits 0 when a test failed.
+            - name: cargo test with coverage
+              working-directory: backend
+              env:
+                  NETROLL_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+                  NETROLL_REPO_ROOT: ${{ github.workspace }}
+              run: |
+                  cargo llvm-cov --workspace --locked --no-report
+                  mkdir -p "$REPORTS/backend"
+                  cargo llvm-cov report --lcov --output-path "$REPORTS/backend/lcov.info"
+                  cargo llvm-cov report --html --output-dir "$REPORTS/backend"
+                  cargo llvm-cov report > "$REPORTS/backend/summary.txt"
+
+            # The upload below fails only when it finds nothing at all, so each
+            # report is looked for by name.
+            - name: every report is there, and the totals are in the summary
+              run: |
+                  set -euo pipefail
+                  for report in frontend/lcov.info frontend/index.html backend/lcov.info backend/html/index.html backend/summary.txt; do
+                      [[ -s "$REPORTS/$report" ]] || { echo "missing or empty: $report"; exit 1; }
+                  done
+                  {
+                      echo '### Coverage'
+                      for side in frontend backend; do
+                          awk -F: -v side="$side" '
+                              /^LF:/ { lines += $2 } /^LH:/ { hit += $2 }
+                              END { if (!lines) exit 1; printf "- %s: %.2f%% of lines (%d of %d)\n", side, 100 * hit / lines, hit, lines }
+                          ' "$REPORTS/$side/lcov.info"
+                      done
+                      printf '\n<details><summary>Backend, by file</summary>\n\n```\n'
+                      cat "$REPORTS/backend/summary.txt"
+                      printf '```\n\n</details>\n'
+                  } >> "$GITHUB_STEP_SUMMARY"
+
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: coverage
+                  path: coverage-reports/
+                  if-no-files-found: error
+
     commitlint:
         if: github.event_name != 'schedule' && !github.event.deleted
         runs-on: ubuntu-latest
@@ -409,8 +534,9 @@ jobs:
             # configFile is explicit: the action's default is a `.mjs` path it
             # only falls back from to find this repo's `.cjs`. A pull request
             # GitHub records as opened by Dependabot gets the config that lifts
-            # the body line limit its compare URLs exceed. The key is the PR's
-            # author, which no commit message, trailer or branch name can set.
+            # the body line limit its compare URLs exceed and the header limit
+            # a grouped title can. The key is the PR's author, which no commit
+            # message, trailer or branch name can set.
             - uses: wagoid/commitlint-github-action@b948419dd99f3fd78a6548d48f94e3df7f6bf3ed # v6.2.1
               with:
                   configFile: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && './commitlint.dependabot.cjs' || './commitlint.config.cjs' }}
@@ -438,9 +564,10 @@ jobs:
               if: github.event_name == 'pull_request'
               env:
                   PR_TITLE: ${{ github.event.pull_request.title }}
+                  COMMITLINT_CONFIG: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && './commitlint.dependabot.cjs' || './commitlint.config.cjs' }}
               run: |
                   printf '%s\n' "$PR_TITLE" | docker run --rm -i -v "$PWD":/repo:ro -w /repo \
-                    docker.io/commitlint/commitlint:19.9.1 --config commitlint.config.cjs --verbose
+                    docker.io/commitlint/commitlint:19.9.1@sha256:a25d43c36f988a4336039993f5c65d4c7c89280d77ae349d51790e9f4de7a00d --config "$COMMITLINT_CONFIG" --verbose
 
     gitleaks:
         if: github.event_name != 'schedule' && !github.event.deleted
@@ -510,21 +637,25 @@ jobs:
             - name: gate self-test
               if: ${{ !cancelled() }}
               run: |
+                  scripts/test-lint-gates.sh
                   scripts/test-gates.sh
                   scripts/test-github-settings.sh
                   scripts/test-license-notices.sh
+                  scripts/test-mutants.sh
+                  scripts/test-resume-check.sh
 
-    # Validates both compose files and boots the release image against
-    # Postgres with the variables a self-hoster sets. It runs the image with
-    # `docker run`, not through deploy/compose.prod.yml, whose wiring is only
-    # validated. Its own job because it needs a Postgres service and an image
-    # build that belong in no other.
+    # Validates both compose files, boots the release image against Postgres and
+    # Mailpit with the variables a self-hoster sets, and runs one net through it
+    # in a real browser. It runs the image with `docker run`, not through
+    # deploy/compose.prod.yml, whose wiring is only validated. Its own job
+    # because it needs services and an image build that belong in no other.
+    # scripts/smoke.sh is the local counterpart of the browser test.
     deploy-smoke:
         if: github.event_name != 'schedule' && !github.event.deleted
         runs-on: ubuntu-latest
         services:
             postgres:
-                image: postgres:18
+                image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
                 env:
                     POSTGRES_PASSWORD: postgres
                 ports:
@@ -534,6 +665,13 @@ jobs:
                     --health-interval 5s
                     --health-timeout 5s
                     --health-retries 10
+            # compose.yaml's image: the sign-in link has to arrive somewhere the
+            # browser test can read it.
+            mailpit:
+                image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+                ports:
+                    - 1025:1025
+                    - 8025:8025
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -592,6 +730,63 @@ jobs:
                   docker logs netroll-smoke
                   exit 1
 
+            - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+              with:
+                  node-version: 22
+                  cache: npm
+                  cache-dependency-path: frontend/package-lock.json
+
+            - name: npm ci
+              working-directory: frontend
+              run: npm ci
+
+            - name: install Playwright chromium
+              working-directory: frontend
+              run: npx --no-install playwright install --with-deps chromium
+
+            # Nothing is mocked: the client in the image talks to the server in
+            # the image. The other suites stand in for one side of that wire,
+            # and share only the session events' corpus, so a field renamed on
+            # one side alone anywhere else can pass them all. Steps in
+            # this required job, not a job of their own (see the note above
+            # `jobs:`). The base URL is the PUBLIC_BASE_URL above, or the mailed
+            # link and the socket's origin check would refuse the browser.
+            - name: run a net in a real browser
+              id: browser
+              working-directory: frontend
+              env:
+                  SMOKE_BASE_URL: http://localhost:3000
+                  SMOKE_MAILPIT_URL: http://localhost:8025
+              run: npm run test:smoke
+
+            - name: the app's log, after a red browser test
+              if: failure() && steps.browser.outcome == 'failure'
+              run: docker logs netroll-smoke
+
+            - name: the Playwright trace, after a red browser test
+              if: failure() && steps.browser.outcome == 'failure'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: smoke-trace
+                  path: frontend/test-results/
+
+            # A deploy stops the old container with SIGTERM and kills it ten
+            # seconds later. An idle server drains at once; one that needed
+            # the kill (exit code 137), exited non-zero, or ran its drain
+            # anywhere near the deadline is a red. Five seconds sits well
+            # inside both the 8 s drain and the 10 s stop timeout.
+            - name: the image stops promptly on SIGTERM
+              run: |
+                  start="$(date +%s%N)"
+                  docker stop -t 10 netroll-smoke > /dev/null
+                  elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+                  code="$(docker inspect -f '{{.State.ExitCode}}' netroll-smoke)"
+                  echo "stopped in ${elapsed_ms} ms with exit code ${code}"
+                  if [[ "$code" != 0 || "$elapsed_ms" -ge 5000 ]]; then
+                      docker logs netroll-smoke
+                      exit 1
+                  fi
+
     audit:
         if: ${{ !github.event.deleted }}
         runs-on: ubuntu-latest
@@ -600,7 +795,7 @@ jobs:
 
             - uses: taiki-e/install-action@3f74d7c16a4242f1c95561e98edc25d36adb4375 # v2.87.12
               with:
-                  tool: cargo-audit
+                  tool: cargo-audit@0.22.2
 
             - name: cargo audit
               working-directory: backend
@@ -623,12 +818,13 @@ jobs:
             # of lockfile validity (confirmed clean locally on npm 11).
             # `frontend`/`e2e` already pin Node 22 for this reason; `audit`
             # never needed setup-node until the old endpoint started failing.
+            # npm is pinned apart from Node, so moving it is a commit.
             - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
               with:
                   node-version: 22
 
-            - name: npm install -g npm@latest
-              run: npm install -g npm@latest
+            - name: npm install -g npm@12.2.3
+              run: npm install -g npm@12.2.3
 
             # Default threshold: fail on ANY advisory (audit is clean as of
             # 2026-07-15). Prefer --omit=dev over raising the level if a
@@ -654,7 +850,7 @@ jobs:
             - uses: taiki-e/install-action@3f74d7c16a4242f1c95561e98edc25d36adb4375 # v2.87.12
               if: github.event_name == 'schedule'
               with:
-                  tool: cargo-cyclonedx
+                  tool: cargo-cyclonedx@0.5.9
 
             # cargo-cyclonedx (0.5.9) has no --locked, so guard the claim
             # "producible from main's current lockfiles" directly: fail if

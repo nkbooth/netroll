@@ -8,20 +8,7 @@ import { RouterProvider, createMemoryRouter } from "react-router";
 import { messageForProblemType } from "../../errors/problemMessages";
 import { expectNoAxeViolations } from "../../test/axe";
 import { MyNetsPage } from "./MyNetsPage";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
-
-function noContent(): Response {
-  return new Response(null, { status: 204 });
-}
+import { jsonResponse, noContent } from "../../test/fetchStubs";
 
 const account = {
   id: "acct-1",
@@ -163,6 +150,8 @@ interface MockOptions {
   ownedResponder?: (url: string) => Promise<Response>;
   onDelete?: (url: string) => void;
   onStartSession?: (body: unknown) => void;
+  /** Answers `POST /api/net-sessions` instead of the default 201. */
+  startResponder?: () => Promise<Response>;
 }
 
 function renderPage(opts: MockOptions = {}): {
@@ -177,6 +166,7 @@ function renderPage(opts: MockOptions = {}): {
     ownedResponder,
     onDelete,
     onStartSession,
+    startResponder,
   } = opts;
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -204,7 +194,7 @@ function renderPage(opts: MockOptions = {}): {
     }
     if (url === "/api/net-sessions" && method === "POST") {
       onStartSession?.(JSON.parse(init?.body as string));
-      return jsonResponse(201, { id: "sess-new-1" });
+      return startResponder ? startResponder() : jsonResponse(201, { id: "sess-new-1" });
     }
     return jsonResponse(404, { type: "/errors/not-found", status: 404 });
   });
@@ -880,5 +870,31 @@ describe("MyNetsPage paging", () => {
       expect(favoriteRows()).toHaveLength(2);
       expect(screen.queryByText("Sunday Traffic Net")).not.toBeInTheDocument();
     });
+  });
+});
+
+// A refused or timed-out start must not leave the card's Start net pressed for good.
+describe("MyNetsPage Start net after a refusal", () => {
+  it("lets go of the start, so a second press sends again", async () => {
+    const started: unknown[] = [];
+    const answers = [
+      () => jsonResponse(409, { type: "/errors/forbidden", status: 409 }),
+      () => jsonResponse(201, { id: "sess-new-1" }),
+    ];
+    const { router } = renderPage({
+      ownedNets: [scheduledOwnedNet],
+      onStartSession: (body) => started.push(body),
+      startResponder: async () => (answers.shift() ?? answers[0])(),
+    });
+
+    const card = (await screen.findByText("Weekend QRP Roundtable")).closest(
+      "[data-testid='owned-net-card']",
+    ) as HTMLElement;
+    await userEvent.click(within(card).getByRole("button", { name: /start net/i }));
+    await within(card).findByRole("alert");
+    await userEvent.click(within(card).getByRole("button", { name: /start net/i }));
+
+    await waitFor(() => expect(router.state.location.pathname).toBe("/net-sessions/sess-new-1"));
+    expect(started).toHaveLength(2);
   });
 });

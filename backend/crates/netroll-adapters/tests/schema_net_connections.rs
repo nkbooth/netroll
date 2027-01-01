@@ -6,41 +6,26 @@
 //! columns a later migration drops, and a from-scratch replay still runs it
 //! before the drop, in order.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use netroll_adapters::pg::net_connections::load_for_definition;
 use netroll_domain::net::connection::NetConnectionKind;
 use sqlx::PgPool;
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 /// Inserts a bare net definition row — deliberately with NO connection rows,
@@ -86,7 +71,7 @@ async fn insert_connection(
 
 #[tokio::test]
 async fn two_connections_cannot_share_a_position_on_one_definition() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let definition_id = insert_definition(&pool).await;
 
     insert_connection(&pool, definition_id, 1, "echolink")
@@ -103,7 +88,7 @@ async fn two_connections_cannot_share_a_position_on_one_definition() {
 
 #[tokio::test]
 async fn only_one_connection_per_definition_can_hold_the_export_position() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let definition_id = insert_definition(&pool).await;
 
     insert_connection(&pool, definition_id, 0, "hf")
@@ -123,7 +108,7 @@ async fn only_one_connection_per_definition_can_hold_the_export_position() {
 
 #[tokio::test]
 async fn the_export_position_guarantee_is_named_in_its_own_index() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     let predicate: Option<String> = sqlx::query_scalar(
         "SELECT pg_get_expr(i.indpred, i.indrelid)
@@ -148,7 +133,7 @@ async fn the_export_position_guarantee_is_named_in_its_own_index() {
 
 #[tokio::test]
 async fn a_connection_does_not_outlive_its_definition() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let definition_id = insert_definition(&pool).await;
     // The definition is inserted AFTER the migrations have run, so the backfill
     // never saw it and it has no connection rows. Without this insert the count
@@ -187,7 +172,7 @@ async fn a_connection_does_not_outlive_its_definition() {
 
 #[tokio::test]
 async fn the_review_aggregate_counts_one_row_per_normalised_label() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let definition_id = insert_definition(&pool).await;
 
     for (position, label) in ["Wires-X", " wires  x ", "WIRES-X"].iter().enumerate() {
@@ -270,7 +255,7 @@ async fn only_connection(pool: &PgPool, definition_id: Uuid) -> NetConnectionKin
 
 #[tokio::test]
 async fn a_stored_dmr_row_carrying_a_network_decodes_with_it() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let definition_id = insert_definition(&pool).await;
     insert_dmr_connection(&pool, definition_id, 0, Some("3100"), Some("TGIF"))
         .await
@@ -288,7 +273,7 @@ async fn a_stored_dmr_row_carrying_a_network_decodes_with_it() {
 
 #[tokio::test]
 async fn a_stored_dmr_row_with_no_network_is_still_a_dmr_connection() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let definition_id = insert_definition(&pool).await;
     insert_dmr_connection(&pool, definition_id, 0, Some("3100"), None)
         .await
@@ -310,7 +295,7 @@ async fn a_stored_dmr_row_with_no_network_is_still_a_dmr_connection() {
 
 #[tokio::test]
 async fn a_dmr_row_the_domain_refuses_keeps_its_network_in_the_residue() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let definition_id = insert_definition(&pool).await;
     // A network with no talkgroup: the domain has no such DMR connection, so
     // this row degrades — and the degrade must not be where the network is lost.

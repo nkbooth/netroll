@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use netroll_adapters::pg::qrz_credentials::QrzCredentialRepo;
 use netroll_domain::lookup::{CallsignRecord, LookupError};
+use netroll_domain::ports::lookup::QrzCredentialStore;
 use netroll_domain::ports::{Clock, CredentialCipher, LookupProvider};
 use netroll_domain::qrz::QrzCredentials;
 use uuid::Uuid;
 
-use crate::http::rate_limit::LookupRateLimiter;
+use crate::rate_limit::LookupRateLimiter;
 
 /// Default positive-hit TTL: 24h. QRZ data changes slowly and hamcall is a
 /// weekly FCC extract, so a day-long cache is safe and spares the upstreams.
@@ -86,12 +86,38 @@ impl LookupCache {
     }
 }
 
+/// What one callbook lookup came to. `NotFound` means at least one provider
+/// answered and none knew the callsign (an empty key, which nobody is asked
+/// about, is a `NotFound` too); `Unavailable` means no provider could answer
+/// (rate-limited, or every attempted provider erred), so the caller can tell
+/// "no such station" from "could not ask".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupOutcome {
+    /// A provider (or the cache) returned this record.
+    Found(CallsignRecord),
+    /// At least one provider answered and none found the callsign.
+    NotFound,
+    /// The lookup was skipped or every attempted provider failed.
+    Unavailable,
+}
+
+impl LookupOutcome {
+    /// The record when found, else `None`, collapsing the two misses.
+    pub fn found(self) -> Option<CallsignRecord> {
+        match self {
+            Self::Found(record) => Some(record),
+            Self::NotFound | Self::Unavailable => None,
+        }
+    }
+}
+
 /// Orchestrates the provider-abstracted callbook lookup — the single seam the
 /// check-in autofill calls.
+#[derive(Clone)]
 pub struct LookupService {
     qrz: Arc<dyn LookupProvider + Send + Sync>,
     hamcall: Arc<dyn LookupProvider + Send + Sync>,
-    credentials: QrzCredentialRepo,
+    credentials: Arc<dyn QrzCredentialStore + Send + Sync>,
     cipher: Arc<dyn CredentialCipher + Send + Sync>,
     cache: Arc<LookupCache>,
     rate_limiter: Arc<LookupRateLimiter>,
@@ -103,7 +129,7 @@ impl LookupService {
     pub fn new(
         qrz: Arc<dyn LookupProvider + Send + Sync>,
         hamcall: Arc<dyn LookupProvider + Send + Sync>,
-        credentials: QrzCredentialRepo,
+        credentials: Arc<dyn QrzCredentialStore + Send + Sync>,
         cipher: Arc<dyn CredentialCipher + Send + Sync>,
         cache: Arc<LookupCache>,
         rate_limiter: Arc<LookupRateLimiter>,
@@ -120,35 +146,46 @@ impl LookupService {
 
     /// Best-effort lookup for the acting account. NEVER returns an error — a
     /// failure to look up degrades to `None` so the check-in proceeds on manual
-    /// entry. Order: normalize → cache read → rate-limit → resolve
-    /// credentials → QRZ (if credentials present) → hamcall → `None`.
+    /// entry. [`Self::lookup_outcome`] with its two misses collapsed.
     pub async fn lookup(&self, account_id: Uuid, callsign: &str) -> Option<CallsignRecord> {
+        self.lookup_outcome(account_id, callsign).await.found()
+    }
+
+    /// Best-effort lookup that says why it found nothing. Order: normalize →
+    /// cache read → rate-limit → resolve credentials → QRZ (if credentials
+    /// present) → hamcall. Never an error: a provider failure only decides
+    /// between [`LookupOutcome::NotFound`] and [`LookupOutcome::Unavailable`].
+    pub async fn lookup_outcome(&self, account_id: Uuid, callsign: &str) -> LookupOutcome {
         let key = callsign.trim().to_uppercase();
         if key.is_empty() {
-            return None;
+            return LookupOutcome::NotFound;
         }
 
         // Cache hit short-circuits BEFORE spending any rate-limit budget or
         // touching an upstream.
         if let Some(record) = self.cache.get(&key) {
-            return Some(record);
+            return LookupOutcome::Found(record);
         }
 
         // Over-threshold degrades to no lookup — never an error, never a 429.
         if self.rate_limiter.check(&account_id.to_string()).is_err() {
-            return None;
+            return LookupOutcome::Unavailable;
         }
 
         let credentials = self.resolve_credentials(account_id).await;
+        // A miss counts only when some provider actually answered; a failed
+        // provider is no evidence that the callsign does not exist.
+        let mut a_provider_answered = false;
 
         // QRZ needs a login, so it is tried ONLY when credentials are present.
         if let Some(credentials) = credentials.as_ref() {
             match self.qrz.lookup(&key, Some(credentials)).await {
                 Ok(Some(record)) => {
                     self.cache.insert(&key, record.clone());
-                    return Some(record);
+                    return LookupOutcome::Found(record);
                 }
-                Ok(None) | Err(LookupError::Unavailable) => {}
+                Ok(None) => a_provider_answered = true,
+                Err(LookupError::Unavailable) => {}
                 Err(LookupError::InvalidCredentials) => {
                     // No secrets — just an account-scoped signal a future
                     // "your QRZ credentials look wrong" nudge can read.
@@ -160,9 +197,11 @@ impl LookupService {
         match self.hamcall.lookup(&key, None).await {
             Ok(Some(record)) => {
                 self.cache.insert(&key, record.clone());
-                Some(record)
+                LookupOutcome::Found(record)
             }
-            Ok(None) | Err(_) => None,
+            Ok(None) => LookupOutcome::NotFound,
+            Err(_) if a_provider_answered => LookupOutcome::NotFound,
+            Err(_) => LookupOutcome::Unavailable,
         }
     }
 
@@ -180,10 +219,12 @@ impl LookupService {
                 // repo-level failure (pool exhaustion, connectivity fault) is
                 // NOT the same situation as "this account has no QRZ
                 // credentials", so it gets a log line unlike the `Ok(None)`
-                // case. No secrets here — account id + error only.
+                // case. Account id and the fault's class only: the error's
+                // text can carry row values.
                 tracing::warn!(
                     %account_id,
-                    error = %err,
+                    class = err.class().as_str(),
+                    sqlstate = err.sqlstate(),
                     "qrz credential lookup failed; falling back to hamcall-only"
                 );
                 return None;

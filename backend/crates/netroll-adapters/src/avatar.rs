@@ -95,14 +95,10 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
-                "netroll-avatar-store-{}-{tag}-{:?}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                "netroll-avatar-store-{tag}-{}",
+                uuid::Uuid::now_v7()
             ));
-            std::fs::create_dir_all(&path).expect("scratch dir");
+            std::fs::create_dir(&path).expect("a scratch dir of this test's own");
             Self(path)
         }
     }

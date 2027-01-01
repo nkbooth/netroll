@@ -25,26 +25,38 @@ there's no separate sign-up form to find.
 
 Go to **Sign in**, enter your email address, and request a link.
 
+![The Check your email card after requesting a link for ab0xx@example.com](../assets/screenshots/sign-in-step-1.png)
+
 ### Step 2: Open the link
 
 Open the email and follow the link. The link is single-use and short-lived.
 
-Consuming it marks your email verified and establishes a server-side session held in a Secure,
-HttpOnly, SameSite cookie. The link cannot be used a second time.
+![The Almost there page a sign-in link opens, with its Sign in button](../assets/screenshots/sign-in-step-2.png)
+
+It opens an **Almost there** page. Choosing **Sign in** there uses the link: it marks your email
+verified and establishes a server-side session held in a Secure, HttpOnly, SameSite cookie. The
+link cannot be used a second time.
 
 ### Step 3: Accept the terms
 
 On first sign-in, accept the terms. Consent is recorded with a timestamp, and gated actions stay
 blocked until it is. You won't be asked again on later sign-ins.
 
+![The Before you check in card with both agreement boxes ticked and the Agree & continue button](../assets/screenshots/sign-in-step-3.png)
+
 ### Step 4: Sign out
 
 Sign out to revoke the session server-side. Sessions are revocable — signing out invalidates the
-session rather than only clearing a cookie in your browser.
+session rather than only clearing a cookie in your browser. Signing out from your Profile takes
+you to the sign-in page, so the profile is never left open for nobody.
+
+![The header of a signed-in account: its email, callsign, My Nets, Profile, Docs and the Sign out button](../assets/screenshots/sign-in-step-4.png)
 
 ## Verify
 
-Reload the app. You stay signed in, and your profile shows your email as verified.
+Reload the app. You stay signed in, and your profile shows your email address under **Email**.
+
+![The Email section of Profile showing ab0xx@example.com](../assets/screenshots/sign-in-verify.png)
 
 ## Change your identifying email
 

@@ -12,7 +12,7 @@ import { tokens } from "../tokens/tokens";
 export interface StatTileProps {
   /** The large numeral (or mono duration/time string) to display. */
   readonly value: string;
-  /** The small uppercase label under the value. */
+  /** The small label under the value. */
   readonly label: string;
   /** Render the value in the radio-data mono face (elapsed/duration values). */
   readonly mono?: boolean;
@@ -46,21 +46,18 @@ const compactValueStyle: CSSProperties = {
 };
 
 const labelStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  textTransform: "uppercase",
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
   marginTop: "2px",
 };
 
 const compactLabelStyle: CSSProperties = {
   ...labelStyle,
-  fontSize: tokens.typography.microCaps.fontSize,
-  letterSpacing: tokens.typography.microCaps.letterSpacing,
+  fontSize: tokens.typography.label.fontSize,
 };
 
-/** Numeral + uppercase label stat card, e.g. post-net summary's stat row. */
+/** Numeral + label stat card, e.g. post-net summary's stat row. */
 export function StatTile({
   value,
   label,

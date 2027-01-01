@@ -2,10 +2,16 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Storage for accounts and their attached auth methods.
 
+use netroll_domain::audit::{AuditEntry, account_disabled, account_reenabled};
 use netroll_domain::model::account::{Account, ProfileFields};
+use netroll_domain::ports::identity::{
+    AccountStore, DisableOutcome, ReenableOutcome, SetCallsignOutcome, SoftDeleteOutcome,
+};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::{millis_from_utc, utc_from_millis};
 
 /// Postgres repository for `accounts` + `auth_methods`.
@@ -282,6 +288,17 @@ impl AccountRepo {
         account_id: Uuid,
         now_millis: u64,
     ) -> Result<SoftDeleteOutcome, sqlx::Error> {
+        self.soft_delete_audited(account_id, now_millis, None).await
+    }
+
+    /// [`Self::soft_delete`], appending `audit` in the same transaction when
+    /// the outcome is [`SoftDeleteOutcome::Deleted`]. A repeat writes no row.
+    pub async fn soft_delete_audited(
+        &self,
+        account_id: Uuid,
+        now_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> Result<SoftDeleteOutcome, sqlx::Error> {
         let now = utc_from_millis(now_millis);
         let mut tx = self.pool.begin().await?;
 
@@ -323,6 +340,9 @@ impl AccountRepo {
         .execute(&mut *tx)
         .await?;
 
+        if outcome == SoftDeleteOutcome::Deleted {
+            super::audit_log::append_some_in(&mut tx, audit, now_millis).await?;
+        }
         tx.commit().await?;
         Ok(outcome)
     }
@@ -354,8 +374,8 @@ impl AccountRepo {
         Ok(erased.len() as u64)
     }
 
-    /// The same sweep, reporting each erased account's `avatar_url` so the
-    /// caller can delete the uploaded file too.
+    /// The same sweep, reporting each erased account's id so the caller can
+    /// delete every avatar file named for that id.
     ///
     /// Blob storage has no foreign keys: without this, hard-deleting the row
     /// would leave the account's avatar image on the volume forever — a privacy
@@ -366,17 +386,17 @@ impl AccountRepo {
         &self,
         now_millis: u64,
         grace_millis: u64,
-    ) -> Result<Vec<Option<String>>, sqlx::Error> {
+    ) -> Result<Vec<Uuid>, sqlx::Error> {
         let cutoff = utc_from_millis(now_millis.saturating_sub(grace_millis));
         let rows = sqlx::query!(
             "DELETE FROM accounts
              WHERE deleted_at IS NOT NULL AND deleted_at <= $1 AND disabled_at IS NULL
-             RETURNING avatar_url",
+             RETURNING id",
             cutoff,
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|row| row.avatar_url).collect())
+        Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
     /// Hard-deletes one pending account by id, returning whether a row was
@@ -388,26 +408,15 @@ impl AccountRepo {
     /// admin disable either, even though the caller already refuses the
     /// sign-in itself once the account is found disabled.
     pub async fn finalize_account(&self, account_id: Uuid) -> Result<bool, sqlx::Error> {
-        Ok(self.finalize_account_erasing(account_id).await?.is_some())
-    }
-
-    /// The same finalize-on-access delete, reporting the erased account's
-    /// `avatar_url` (outer `None` = no row removed) so the caller can delete the
-    /// uploaded file. See [`Self::finalize_deletions_erasing`] for why the blob
-    /// must go with the row.
-    pub async fn finalize_account_erasing(
-        &self,
-        account_id: Uuid,
-    ) -> Result<Option<Option<String>>, sqlx::Error> {
         let row = sqlx::query!(
             "DELETE FROM accounts
              WHERE id = $1 AND deleted_at IS NOT NULL AND disabled_at IS NULL
-             RETURNING avatar_url",
+             RETURNING id",
             account_id,
         )
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|row| row.avatar_url))
+        Ok(row.is_some())
     }
 
     /// Disables `account_id` (admin enforcement) and revokes
@@ -426,6 +435,19 @@ impl AccountRepo {
         account_id: Uuid,
         now_millis: u64,
         reason: Option<&str>,
+    ) -> Result<DisableOutcome, sqlx::Error> {
+        self.disable_audited(account_id, now_millis, reason, |_| None)
+            .await
+    }
+
+    /// [`Self::disable`], appending the audit row `audit` builds from the
+    /// outcome inside the same transaction.
+    pub async fn disable_audited(
+        &self,
+        account_id: Uuid,
+        now_millis: u64,
+        reason: Option<&str>,
+        audit: impl FnOnce(DisableOutcome) -> Option<AuditEntry>,
     ) -> Result<DisableOutcome, sqlx::Error> {
         let now = utc_from_millis(now_millis);
         let mut tx = self.pool.begin().await?;
@@ -465,6 +487,7 @@ impl AccountRepo {
         .execute(&mut *tx)
         .await?;
 
+        super::audit_log::append_some_in(&mut tx, audit(outcome), now_millis).await?;
         tx.commit().await?;
         Ok(outcome)
     }
@@ -479,7 +502,20 @@ impl AccountRepo {
         account_id: Uuid,
         now_millis: u64,
     ) -> Result<ReenableOutcome, sqlx::Error> {
+        self.reenable_audited(account_id, now_millis, |_| None)
+            .await
+    }
+
+    /// [`Self::reenable`], appending the audit row `audit` builds from the
+    /// outcome inside the same transaction.
+    pub async fn reenable_audited(
+        &self,
+        account_id: Uuid,
+        now_millis: u64,
+        audit: impl FnOnce(ReenableOutcome) -> Option<AuditEntry>,
+    ) -> Result<ReenableOutcome, sqlx::Error> {
         let now = utc_from_millis(now_millis);
+        let mut tx = self.pool.begin().await?;
         let cleared = sqlx::query!(
             "UPDATE accounts SET disabled_at = NULL, disabled_reason = NULL, updated_at = $2
              WHERE id = $1 AND disabled_at IS NOT NULL
@@ -487,22 +523,25 @@ impl AccountRepo {
             account_id,
             now,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        match cleared {
-            Some(_) => Ok(ReenableOutcome::Reenabled),
+        let outcome = match cleared {
+            Some(_) => ReenableOutcome::Reenabled,
             None => {
                 let exists = sqlx::query!("SELECT id FROM accounts WHERE id = $1", account_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *tx)
                     .await?;
                 if exists.is_none() {
-                    Err(sqlx::Error::RowNotFound)
-                } else {
-                    Ok(ReenableOutcome::AlreadyEnabled)
+                    tx.rollback().await?;
+                    return Err(sqlx::Error::RowNotFound);
                 }
+                ReenableOutcome::AlreadyEnabled
             }
-        }
+        };
+        super::audit_log::append_some_in(&mut tx, audit(outcome), now_millis).await?;
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     /// Whether `account_id` is currently disabled — the cheap,
@@ -522,45 +561,132 @@ impl AccountRepo {
     }
 }
 
-/// Result of attempting to reserve/change a callsign.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetCallsignOutcome {
-    /// The callsign is now held by the requesting account.
-    Reserved,
-    /// Another account already holds this (normalized) callsign.
-    Taken,
-}
+impl AccountStore for AccountRepo {
+    fn find_by_email<'a>(&'a self, email: &'a str) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move { self.find_by_email(email).await.map_err(storage_error) })
+    }
 
-/// Outcome of an [`AccountRepo::soft_delete`] call. The handler treats both as a
-/// successful 204 (idempotent DELETE); the distinction exists so a future
-/// audit line can tell a real deletion from a repeat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SoftDeleteOutcome {
-    /// The account was newly marked pending-deletion by this call.
-    Deleted,
-    /// The account was already pending; this call left `deleted_at` unmoved.
-    AlreadyPending,
-}
+    fn find_by_callsign<'a>(&'a self, callsign: &'a str) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move { self.find_by_callsign(callsign).await.map_err(storage_error) })
+    }
 
-/// Outcome of an [`AccountRepo::disable`] call. The handler treats
-/// both as a successful disable (idempotent); the distinction lets the audit
-/// line tell a real disable from a repeat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisableOutcome {
-    /// The account was newly disabled by this call.
-    Disabled,
-    /// The account was already disabled; this call left `disabled_at` unmoved.
-    AlreadyDisabled,
-}
+    fn find_by_id(&self, id: Uuid) -> StorageFuture<'_, Option<Account>> {
+        Box::pin(async move { self.find_by_id(id).await.map_err(storage_error) })
+    }
 
-/// Outcome of an [`AccountRepo::reenable`] call. Both are a
-/// successful re-enable (idempotent).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReenableOutcome {
-    /// The account was disabled and is now live again.
-    Reenabled,
-    /// The account was already live; this call cleared nothing.
-    AlreadyEnabled,
+    fn create_verified_and_attach<'a>(
+        &'a self,
+        email: &'a str,
+        now_millis: u64,
+    ) -> StorageFuture<'a, Account> {
+        Box::pin(async move {
+            self.create_verified_and_attach(email, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn verify_and_attach(&self, account_id: Uuid, now_millis: u64) -> StorageFuture<'_, ()> {
+        Box::pin(async move {
+            self.verify_and_attach(account_id, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn set_callsign<'a>(
+        &'a self,
+        account_id: Uuid,
+        callsign: &'a str,
+        now_millis: u64,
+    ) -> StorageFuture<'a, SetCallsignOutcome> {
+        Box::pin(async move {
+            self.set_callsign(account_id, callsign, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn update_profile<'a>(
+        &'a self,
+        account_id: Uuid,
+        fields: &'a ProfileFields,
+        now_millis: u64,
+    ) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            self.update_profile(account_id, fields, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn soft_delete_audited(
+        &self,
+        account_id: Uuid,
+        now_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> StorageFuture<'_, SoftDeleteOutcome> {
+        Box::pin(async move {
+            self.soft_delete_audited(account_id, now_millis, audit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn finalize_deletions_erasing(
+        &self,
+        now_millis: u64,
+        grace_millis: u64,
+    ) -> StorageFuture<'_, Vec<Uuid>> {
+        Box::pin(async move {
+            self.finalize_deletions_erasing(now_millis, grace_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn finalize_account(&self, account_id: Uuid) -> StorageFuture<'_, bool> {
+        Box::pin(async move {
+            self.finalize_account(account_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn disable_audited<'a>(
+        &'a self,
+        account_id: Uuid,
+        now_millis: u64,
+        reason: Option<&'a str>,
+        admin: Uuid,
+    ) -> StorageFuture<'a, DisableOutcome> {
+        Box::pin(async move {
+            self.disable_audited(account_id, now_millis, reason, |outcome| {
+                Some(account_disabled(admin, account_id, outcome))
+            })
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn reenable_audited(
+        &self,
+        account_id: Uuid,
+        now_millis: u64,
+        admin: Uuid,
+    ) -> StorageFuture<'_, ReenableOutcome> {
+        Box::pin(async move {
+            self.reenable_audited(account_id, now_millis, |outcome| {
+                Some(account_reenabled(admin, account_id, outcome))
+            })
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn is_disabled(&self, account_id: Uuid) -> StorageFuture<'_, bool> {
+        Box::pin(async move { self.is_disabled(account_id).await.map_err(storage_error) })
+    }
 }
 
 async fn attach_magic_link(

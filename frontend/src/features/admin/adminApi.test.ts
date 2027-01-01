@@ -10,22 +10,7 @@ import {
   resolveAbuseReport,
   searchObjects,
 } from "./adminApi";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
-
-function stubFetch(response: Response): ReturnType<typeof vi.fn> {
-  const fetchMock = vi.fn().mockResolvedValue(response);
-  vi.stubGlobal("fetch", fetchMock);
-  return fetchMock;
-}
+import { jsonResponse, stubFetch } from "../../test/fetchStubs";
 
 /** The URL of the nth (default first) fetch call. */
 function calledUrl(fetchMock: ReturnType<typeof vi.fn>, nth = 0): string {

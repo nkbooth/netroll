@@ -1,0 +1,276 @@
+/* SPDX-License-Identifier: RPL-1.5 */
+/* Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE. */
+
+/* The console roster grid (DESIGN components.roster-entry grid-operator):
+   eight columns at 1024px and up, cards carrying the State word below. The
+   explicit ARIA roles keep the grid semantics when the cards restyle it. */
+
+.roster-grid-heading {
+  margin: var(--space-3) 0 var(--space-2);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.roster-grid {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.roster-grid th {
+  padding: var(--space-2);
+  text-align: left;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.roster-grid td {
+  padding: 8px var(--space-2);
+  border-bottom: 1px solid var(--border);
+  vertical-align: baseline;
+  /* Keyboard focus never lands a cell under the phone dock or the page edge. */
+  scroll-margin-block: var(--space-6);
+}
+
+.roster-grid td[role="gridcell"]:focus,
+.roster-grid td[role="gridcell"]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.roster-grid-position {
+  width: 26px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.roster-grid-station-line {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.roster-grid-callsign {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--text);
+}
+
+button.roster-grid-callsign {
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.roster-grid-who,
+.roster-grid-meta,
+.roster-grid-extra {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.roster-grid-who {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-1);
+}
+
+.roster-grid-extra {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.roster-grid-next {
+  padding: 0 var(--space-1);
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: var(--rounded-sm);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.roster-grid-report {
+  font-weight: 800;
+  color: var(--text-muted);
+}
+
+.roster-grid-traffic {
+  display: block;
+  font-weight: 800;
+  color: var(--text-muted);
+}
+
+.roster-grid-heard {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.roster-grid-disclosure button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-1) 0;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.roster-grid-disclosure b {
+  color: var(--text);
+}
+
+/* Arranging (DESIGN components.roster-entry drag-handle, lifted, drop-line,
+   heading-arranged). The section positions the drop line. */
+.roster-grid-section {
+  position: relative;
+}
+
+.roster-grid-position-line {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.roster-grid-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 2px;
+  background: transparent;
+  border: none;
+  border-radius: var(--rounded-sm);
+  color: var(--text-muted);
+  font: inherit;
+  letter-spacing: -0.2em;
+  cursor: grab;
+  /* The handle drags; the browser must not scroll or zoom the press away. */
+  touch-action: none;
+}
+
+.roster-grid-handle:hover,
+.roster-grid-handle:focus {
+  color: var(--text);
+}
+
+.roster-grid-handle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+@media (pointer: coarse) {
+  .roster-grid-handle {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+.roster-grid-row {
+  transition: box-shadow var(--motion-fast) var(--motion-ease);
+}
+
+.roster-grid-row[data-lifted] {
+  position: relative;
+  z-index: 1;
+  background: var(--surface-2);
+  box-shadow: var(--shadow);
+  outline: 2px solid var(--accent);
+  cursor: grabbing;
+}
+
+.roster-grid-drop-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  margin-top: -1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.roster-grid-arranged {
+  color: var(--text-muted);
+}
+
+.roster-grid-info {
+  margin-left: var(--space-1);
+  padding: 0 5px;
+  background: transparent;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: help;
+}
+
+.roster-grid-info:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .roster-grid-row {
+    transition: none;
+  }
+}
+
+/* Cards below the operator breakpoint: the same DOM, one card per row. */
+@media (max-width: 1023px) {
+  .roster-grid,
+  .roster-grid tbody,
+  .roster-grid tr,
+  .roster-grid td {
+    display: block;
+    width: auto;
+  }
+
+  .roster-grid-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .roster-grid .roster-grid-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+    padding: var(--space-2) 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .roster-grid .roster-grid-row td {
+    padding: 2px var(--space-1);
+    border-bottom: none;
+  }
+
+  .roster-grid-row .roster-grid-station {
+    flex: 1 1 100%;
+  }
+
+  .roster-grid-heard {
+    margin-left: auto;
+  }
+}

@@ -7,16 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SignInPage } from "./SignInPage";
 import { messageForProblemType } from "../../errors/problemMessages";
 import { expectNoAxeViolations } from "../../test/axe";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
+import { jsonResponse } from "../../test/fetchStubs";
 
 afterEach(() => {
   vi.unstubAllGlobals();

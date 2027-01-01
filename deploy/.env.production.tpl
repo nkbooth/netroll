@@ -15,9 +15,10 @@
 #
 # An optional value your instance doesn't use is DELETED from your copy, never
 # pointed at an empty field. Every var the app reads is either set here or
-# documented as deliberately left to its default (STATIC_DIR, AVATAR_DIR). NOTE: op
-# inject resolves secret references even in comments, so disabled refs must not
-# use the real syntax.
+# documented as deliberately left to its default (STATIC_DIR, AVATAR_DIR,
+# RUST_LOG, and the CSP and SMTP_ALLOW_PLAINTEXT notes below). NOTE: op inject
+# resolves secret references even in comments, so disabled refs must not use the
+# real syntax.
 
 # ---- Core ----
 PORT=3000
@@ -27,12 +28,26 @@ PORT=3000
 # the app consumes DATABASE_URL (whole URL in the vault, host `postgres`).
 DATABASE_URL=op://netroll-deploy/database/url
 POSTGRES_PASSWORD=op://netroll-deploy/database/password
+# Pool size and the seconds a request waits for a free connection. Plain
+# integers, NOT secrets. Unset ⇒ 10 connections and 5 seconds; 0, non-numeric,
+# more than 1000 connections or more than 300 seconds aborts boot. Keep the pool
+# well under Postgres's max_connections (default 100).
+DATABASE_MAX_CONNECTIONS=10
+DATABASE_ACQUIRE_TIMEOUT_SECS=5
 
 # ---- SMTP (magic-link email delivery) ----
+# Host and port are REQUIRED. So is the username, unless the relay is on
+# loopback (in a container, the container itself) or the opt-in below is set:
+# without one the app would send with no TLS and no login, and it refuses to
+# boot instead. A password with no username is refused too.
 SMTP_HOST=op://netroll-deploy/smtp/host
 SMTP_PORT=op://netroll-deploy/smtp/port
 SMTP_USERNAME=op://netroll-deploy/smtp/username
 SMTP_PASSWORD=op://netroll-deploy/smtp/password
+# For a relay that takes mail with no login and no TLS, on a network you trust:
+# delete the SMTP_USERNAME and SMTP_PASSWORD lines above and uncomment this one.
+# With a username set it changes nothing. true or false only; unset ⇒ false.
+# SMTP_ALLOW_PLAINTEXT=true
 # REQUIRED, non-secret: the From address on every outgoing email. The app
 # refuses to boot while this is unset (no fallback sender). Must be an address
 # the SMTP relay is authorised to send as, on a domain with SPF/DKIM for it.
@@ -49,8 +64,8 @@ PUBLIC_BASE_URL=op://netroll-deploy/instance/public-base-url
 # Instance key-encryption key for stored QRZ credentials — injected at runtime,
 # never written to Postgres or backups, so it must NOT be rotated casually:
 # every credential sealed under the old KEK becomes undecryptable. Base64 32
-# bytes (`openssl rand -base64 32`). Absent ⇒ the app still boots and QRZ
-# endpoints return 503; present-but-malformed is a hard boot error.
+# bytes (`openssl rand -base64 32`). Absent ⇒ the app still boots and saving
+# QRZ credentials returns 503; present-but-malformed is a hard boot error.
 KEK=op://netroll-deploy/kek/key
 
 # ---- Resource caps ----
@@ -78,29 +93,47 @@ MAX_OWNERS_PER_NET=5
 # would otherwise drive unbounded mail through this relay. A blocklisted sending
 # domain means no magic link reaches anyone, i.e. nobody can sign in at all.
 #
-# EVERY request draws on this budget. Capped requests get the ordinary 202 with
-# no mail, so the cap cannot be used to probe which addresses have accounts.
+# EVERY request within its client's share (10, then one per 6 minutes) draws on
+# this budget. Capped requests get the ordinary 202 with no mail, so the cap
+# cannot be used to probe which addresses have accounts.
 MAGIC_LINK_AGGREGATE_SENDS_PER_HOUR=60
 
-# Reserve budget drawn on ONLY once the cap above is spent, and ONLY by addresses
-# that signed in here within the last 30 days — so returning users still
-# authenticate during a campaign (that proven-address set is in-memory and
-# empties on restart). Unset ⇒ 120/hour; set-but-invalid aborts boot. Total
-# outbound magic-link mail is bounded by the two together.
+# Reserve budget drawn on ONLY once the cap above, or the client's share of it,
+# is spent, and ONLY by addresses that signed in here within the last 30 days —
+# so returning users still authenticate during a campaign (that proven-address
+# set is in-memory and empties on restart). Unset ⇒ 120/hour; set-but-invalid
+# aborts boot. Total outbound magic-link mail is bounded by the two together.
 #
-# NOT A GUARANTEE: it is a bounded budget, so it can be drained. ~10 addresses
+# NOT A GUARANTEE: it is a bounded budget, so it can be drained. ~20 addresses
 # that have each signed in here once, each requesting 3 links per 15 min (within
-# the per-address quota), consume 120/hour — the whole default reserve — after
-# which a genuine returning user is dropped too. Raising this raises the effort
-# to drain it and the total outbound ceiling by the same amount.
+# the per-address quota), ask for 240/hour, which empties the default reserve
+# within the hour; a genuine returning user is then dropped too. Raising this
+# raises the effort to drain it and the total outbound ceiling by the same
+# amount.
 #
 # SIZING: each number is a bucket that starts FULL and refills at that rate, so a
 # pool of N admits N at once plus up to another N over the next hour — up to 2N
 # in the first hour after boot, then N/hour sustained. Defaults therefore admit
 # UP TO 360 SENDS IN A FRESH-BOOT HOUR (120 general + 240 reserve) against a
-# sustained 180/hour, and a crash-looping process resets both buckets every boot.
-# Size your relay's reputation against 360, not 180.
+# sustained 180/hour, and a crash-looping process resets every bucket every boot.
+# Size your relay's reputation against 360, not 180, for sign-in mail; the
+# summary budget below adds up to 120 more.
 MAGIC_LINK_RESERVE_SENDS_PER_HOUR=120
+
+# ---- On-close summary mail budget ----
+# Instance-wide ceiling on on-close summary email, in sends per hour, one per
+# recipient per close; a retry draws nothing. A plain integer (NOT a secret).
+# Unset => 60/hour; a set-but-invalid value (0, negative, non-numeric) is a hard
+# boot error. A SEPARATE pool from the two magic-link budgets above, so
+# summaries never lock anyone out of sign-in. A recipient the budget refuses
+# misses that summary: it is recorded failed and never retried. Below 10 (the
+# most addresses one net can list) a net listing more addresses than the budget
+# has some recipients refused on every close. Same bucket shape: up to 2N in the
+# first hour after boot. With all three pools on their defaults, they admit up to
+# 480 sends in a fresh-boot hour (120 + 240 + 120) against a sustained 240/hour.
+# Retries of admitted summaries are not counted, so the hour after a relay outage
+# can carry more.
+SUMMARY_MAIL_SENDS_PER_HOUR=60
 
 # ---- Retention ----
 # Days that dead magic-link tokens, sessions and email-change tokens are kept
@@ -126,13 +159,13 @@ MAGIC_LINK_RESERVE_SENDS_PER_HOUR=120
 # off the sign-in path — so each tick is three sequential scans, hourly, forever.
 #
 # In steady state nothing observes a row between dying and being removed, so a
-# missed sweep costs only delay. The FIRST sweep on this instance is different,
-# because those limits compose: these tables have never been pruned, so it is the
-# largest single DELETE the system will ever issue, it starts at boot, and one
-# unbatched unawaited statement means a restart mid-sweep rolls back ALL of it.
-# That costs a full rollback plus dead-tuple churn, re-incurred on every boot
-# until one sweep completes. It will complete (no statement timeout is set) — let
-# the first boot after this lands run through rather than restarting into it.
+# missed sweep costs only delay. The FIRST sweep on a database that has never
+# run one is different, because those limits compose: nothing was pruned, so it
+# is the largest single DELETE the system will ever issue, it starts at boot,
+# and one unbatched unawaited statement means a restart mid-sweep rolls back ALL
+# of it. That costs a full rollback plus dead-tuple churn, re-incurred on every
+# boot until one sweep completes. It will complete (no statement timeout is set)
+# — let that first boot run through rather than restarting into it.
 TOKEN_RETENTION_DAYS=30
 
 # ---- Bot mitigation ----
@@ -150,12 +183,31 @@ BOT_MITIGATION_SECRET=op://netroll-deploy/bot-mitigation/secret
 # disable/re-enable accounts) is unreachable.
 ADMIN_ACCOUNT_EMAILS=op://netroll-deploy/instance/admin-emails
 
+# ---- Reverse proxy ----
+# The address compose.prod.yml publishes the app's port on. Compose reads it;
+# the app never does. Unset means 127.0.0.1, right for a proxy on this host. The
+# public instance's proxy is another tailnet host, so this is the deploy host's
+# tailnet address: it identifies the instance, so it lives in the vault. An IPv6
+# address must be in brackets ([fd00::10]), or compose misreads its colons.
+APP_BIND_ADDRESS=op://netroll-deploy/instance/bind-address
+# Peers whose X-Forwarded-For the rate limiters and the live-socket cap (64 per
+# client) believe. Rootless port publishing hands the app every connection from
+# its own container address, which changes whenever compose recreates the
+# container, inside a project network podman allocates from 10.0.0.0/8; so this
+# names that whole private range, and the bind address above is what keeps
+# direct clients out. A fixed network range was rejected: `up -d` keeps an
+# existing network's range. 10.0.0.0/8 fits podman only (docker allocates from
+# 172.16.0.0/12 first), and is safe only while no client inside it can reach the
+# port directly: such a client could forge a hop.
+TRUSTED_PROXIES=10.0.0.0/8
+
 # ---- Analytics (self-hosted Plausible; cookieless) ----
 # Unset ⇒ analytics entirely off: the tracker chunk is never downloaded and
 # nothing is requested from any external host. PLAUSIBLE_DOMAIN is the site this
-# instance reports as and MUST match a site registered in the Plausible instance;
-# PLAUSIBLE_SCRIPT_HOST is that instance's origin (events go to /api/event there)
-# and is ignored without a domain to report as.
+# instance reports as and MUST match a site registered in the Plausible
+# instance; PLAUSIBLE_SCRIPT_HOST is that instance's origin (events go to
+# /api/event there) and is not used without a domain to report as, but must be
+# an http(s) URL if set.
 PLAUSIBLE_DOMAIN=op://netroll-deploy/instance/plausible-domain
 PLAUSIBLE_SCRIPT_HOST=op://netroll-deploy/instance/plausible-script-host
 

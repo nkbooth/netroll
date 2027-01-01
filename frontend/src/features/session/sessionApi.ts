@@ -1,26 +1,20 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-/**
- * Plain-`fetch` HTTP client for the net-session REST surface. Same-origin
- * cookies carry the owner session; failures arrive as RFC 9457 problem+json and
- * surface as `ProblemError` via the shared `throwProblem` (no bespoke error
- * handling, no apiClient class — the house convention, one `*Api.ts` per
- * feature). The WS stream is handled separately in `sessionSocket.ts`.
- */
+/** The net-session REST surface. The WS stream is handled separately in `sessionSocket.ts`. */
 
-import { throwProblem } from "../auth/authApi";
+import { requestJson, requestJsonOrNull, requestNothing } from "../../api/client";
 import type { ViaWire } from "../nets/connectionPresentation";
 import type {
   Precedence,
   PublicSessionSummary,
   RosterOrderMode,
   SessionSummaryBody,
+  StationOutcomeToken,
   StayingStatus,
   ViewerRole,
   WireEvent,
+  EnrichmentSource,
 } from "./sessionWire";
-
-const JSON_HEADERS = { "content-type": "application/json" };
 
 /** The two synchronous export representations (`?format=`). */
 export type ExportFormat = "csv" | "adif";
@@ -54,16 +48,7 @@ export interface StartSessionRequest {
  * failure throws `ProblemError`.
  */
 export async function getSession(id: string): Promise<SessionSummaryBody | null> {
-  const response = await fetch(`/api/net-sessions/${id}`, {
-    credentials: "same-origin",
-  });
-  if (response.status === 401) {
-    return null;
-  }
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
+  return requestJsonOrNull(`/api/net-sessions/${id}`, 401);
 }
 
 /**
@@ -72,29 +57,14 @@ export async function getSession(id: string): Promise<SessionSummaryBody | null>
  * (empty when caught up); throws `ProblemError` on failure.
  */
 export async function getEventsSince(id: string, since: number): Promise<WireEvent[]> {
-  const response = await fetch(`/api/net-sessions/${id}/events?since=${since}`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as WireEvent[];
+  return requestJson(`/api/net-sessions/${id}/events?since=${since}`);
 }
 
 /** Starts a session (`POST /api/net-sessions`) and returns the folded summary. */
 export async function startSession(
   body: StartSessionRequest,
 ): Promise<SessionSummaryBody> {
-  const response = await fetch("/api/net-sessions", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
+  return requestJson("/api/net-sessions", { method: "POST", json: body });
 }
 
 /**
@@ -112,16 +82,10 @@ export async function changeFrequency(
   connectionId: string,
   operatingFrequency: string,
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/frequency`, {
+  return requestJson(`/api/net-sessions/${id}/frequency`, {
     method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ connectionId, operatingFrequency }),
+    json: { connectionId, operatingFrequency },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
 }
 
 /** The add-a-check-in request options (an options object so the
@@ -193,13 +157,11 @@ export async function addCheckIn(
     via,
     relayedBy,
   } = options;
-  const response = await fetch(`/api/net-sessions/${id}/check-ins`, {
+  return requestJson(`/api/net-sessions/${id}/check-ins`, {
     method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
     // `undefined` fields are dropped by JSON.stringify, so a callsign-only add
     // still POSTs `{ callsign }` byte-for-byte.
-    body: JSON.stringify({
+    json: {
       callsign,
       clientEventId,
       signalReport,
@@ -209,12 +171,8 @@ export async function addCheckIn(
       grid,
       via,
       relayedBy,
-    }),
+    },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
 }
 
 /**
@@ -229,64 +187,68 @@ export interface RosterMemory {
 
 /**
  * Looks up the per-net roster memory for a callsign
- * (`GET /api/net-sessions/{id}/roster-memory?callsign=`) — the LOCAL
- * prefill the quick-add fires on callsign blur. BEST-EFFORT and NON-BLOCKING:
- * any failure (a miss, a 4xx/5xx, or a network error) resolves to `null` rather
- * than throwing, so a lookup can never block the callsign field or the commit
- * This is the SAME seam QRZ autofill layers onto — the
- * caller seeds any empty Name/Location field from the result and never clobbers
- * operator-typed text. A `null` result (or null fields) is simply not applied.
+ * (`GET /api/net-sessions/{id}/roster-memory?callsign=`) — this net's own
+ * memory alone. The console reads {@link lookupCheckInAutofill}, which merges it
+ * with the profile and the callbook. BEST-EFFORT and NON-BLOCKING: any failure
+ * (a miss, a 4xx/5xx, a network error or the bound) resolves to `null` rather than
+ * throwing. A `null` result (or null fields) is simply not applied.
  */
 export async function lookupRosterMemory(
   id: string,
   callsign: string,
 ): Promise<RosterMemory | null> {
   try {
-    const response = await fetch(
+    return await requestJsonOrNull(
       `/api/net-sessions/${id}/roster-memory?callsign=${encodeURIComponent(callsign)}`,
-      { credentials: "same-origin" },
+      "refused",
     );
-    if (!response.ok) {
-      return null;
-    }
-    return (await response.json()) as RosterMemory;
   } catch {
-    // A network failure is a silent no-op — manual entry is never blocked.
+    // A network failure or the bound is a silent no-op — manual entry is never blocked.
     return null;
   }
 }
 
+/** What a check-in autofill came to: a match, a definitive miss, or no answer. */
+export type AutofillOutcome = "found" | "not-found" | "unavailable";
+
+/** Which prefill source supplied the autofill's name (or its location). */
+export type AutofillSource = EnrichmentSource;
+
+/** The merged check-in autofill: the identity fields plus what the lookup came to. */
+export interface CheckInAutofill extends RosterMemory {
+  readonly outcome: AutofillOutcome;
+  readonly source: AutofillSource | null;
+}
+
+const AUTOFILL_UNAVAILABLE: CheckInAutofill = {
+  name: null,
+  location: null,
+  outcome: "unavailable",
+  source: null,
+};
+
 /**
  * Looks up the MERGED best-effort check-in autofill for a callsign
- * (`GET /api/net-sessions/{id}/check-in-autofill?callsign=`) — the
- * server merges all three prefill sources (the callsign owner's NetRoll
- * profile, this net's roster-memory, and the external callbook) per-field and
- * returns the same editable `{ name, location }`
- * shape as {@link lookupRosterMemory}. This is the quick-add's default prefill
- * source (it SUPERSEDES the direct roster-memory call): merging server-side
- * keeps the acting operator's QRZ credentials off the client and owns the
- * precedence rule in one place. BEST-EFFORT and NON-BLOCKING, identical to
- * {@link lookupRosterMemory}: any failure (a miss, a 4xx/5xx, or a network
- * error) resolves to `null` rather than throwing, so a lookup can never block
- * the callsign field or the commit. The caller seeds only empty Name/Location
- * fields and never clobbers operator-typed text.
+ * (`GET /api/net-sessions/{id}/check-in-autofill?callsign=`) — the server
+ * merges the callsign owner's NetRoll profile, this net's roster-memory and
+ * the external callbook per field, and says whether the callbook found the
+ * station, found nothing, or could not be asked. Merging server-side keeps the
+ * acting operator's QRZ credentials off the client. Never throws: a non-OK
+ * response or a failed request reads as `unavailable`, so a lookup can never
+ * block the commit.
  */
 export async function lookupCheckInAutofill(
   id: string,
   callsign: string,
-): Promise<RosterMemory | null> {
+): Promise<CheckInAutofill> {
   try {
-    const response = await fetch(
+    const autofill = await requestJsonOrNull<CheckInAutofill>(
       `/api/net-sessions/${id}/check-in-autofill?callsign=${encodeURIComponent(callsign)}`,
-      { credentials: "same-origin" },
+      "refused",
     );
-    if (!response.ok) {
-      return null;
-    }
-    return (await response.json()) as RosterMemory;
+    return autofill ?? AUTOFILL_UNAVAILABLE;
   } catch {
-    // A network failure is a silent no-op — manual entry is never blocked.
-    return null;
+    return AUTOFILL_UNAVAILABLE;
   }
 }
 
@@ -301,16 +263,7 @@ export async function lookupCheckInAutofill(
 export async function getPublicSession(
   id: string,
 ): Promise<PublicSessionSummary | null> {
-  const response = await fetch(`/api/net-sessions/${id}/live`, {
-    credentials: "same-origin",
-  });
-  if (response.status === 404) {
-    return null;
-  }
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as PublicSessionSummary;
+  return requestJsonOrNull(`/api/net-sessions/${id}/live`, 404);
 }
 
 /**
@@ -323,13 +276,7 @@ export async function getPublicEventsSince(
   id: string,
   since: number,
 ): Promise<WireEvent[]> {
-  const response = await fetch(`/api/net-sessions/${id}/live/events?since=${since}`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as WireEvent[];
+  return requestJson(`/api/net-sessions/${id}/live/events?since=${since}`);
 }
 
 /** The edit-a-check-in request options — the post-edit editable
@@ -408,16 +355,14 @@ export async function updateCheckIn(
     relayedBy,
     expectedVersion,
   } = options;
-  const response = await fetch(`/api/net-sessions/${id}/check-ins/${checkInId}`, {
+  return requestJson(`/api/net-sessions/${id}/check-ins/${checkInId}`, {
     method: "PUT",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
     // `undefined` fields drop out of JSON.stringify, and the server reads an
     // ABSENT key as "keep the stored value". A cleared field must
     // therefore be SENT: name/location/grid/notes as "" and report/traffic as
     // an explicit null. Dropping a key the operator emptied would silently
     // preserve the old value instead of erasing it.
-    body: JSON.stringify({
+    json: {
       callsign,
       name,
       location,
@@ -431,19 +376,16 @@ export async function updateCheckIn(
       via,
       relayedBy,
       expectedVersion,
-    }),
+    },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
 }
 
 /**
  * Reorders the shared roster by precedence
  * (`POST /api/net-sessions/{id}/reorder`). NCS-only server-side
- * (`ReorderRoster`); the authoritative `roster.reordered` delta also streams
- * over the WS and folds for every console. Returns the folded summary; throws
+ * (`ReorderRoster`); the authoritative `roster.arranged` delta (with
+ * `arranged: false`, which clears an arrangement) also streams over the WS and
+ * folds for every console. Returns the folded summary; throws
  * `ProblemError` on failure (a 403 if the actor is not NCS, a 409 if the session
  * closed mid-reorder).
  */
@@ -451,24 +393,15 @@ export async function reorderRoster(
   id: string,
   by: "precedence" = "precedence",
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/reorder`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ by }),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
+  return requestJson(`/api/net-sessions/${id}/reorder`, { method: "POST", json: { by } });
 }
 
 /**
  * Sets the session's standing roster ordering mode
  * (`POST /api/net-sessions/{id}/roster-order-mode`). NCS-only
  * server-side (`SetRosterOrderMode`); the authoritative `roster.order-mode-set`
- * delta — and the `roster.reordered` that may follow it in the same transaction
- * — also stream over the WS and fold for every console. Returns the folded
+ * delta also streams over the WS and folds for every console (the mode is a
+ * view setting, so no reorder follows it). Returns the folded
  * summary; throws `ProblemError` on failure (403 for a non-NCS, 409 if the
  * session closed, 400 for a mode outside the vocabulary).
  */
@@ -476,41 +409,89 @@ export async function setRosterOrderMode(
   id: string,
   mode: RosterOrderMode,
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/roster-order-mode`, {
+  return requestJson(`/api/net-sessions/${id}/roster-order-mode`, {
     method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ mode }),
+    json: { mode },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
 }
 
 /**
- * Sets (or clears) the single working-station cursor
- * (`POST /api/net-sessions/{id}/worked-station`). Pass a `checkInId`
- * to designate the station being worked, or `null` to clear the cursor
- * (complete the current station). NCS-only server-side (`SetWorkedStation`); the
- * authoritative `station.worked-set` delta also streams over the WS and folds
- * for every console. Returns the folded summary; throws `ProblemError` on
- * failure (a 403 if not NCS, a 404 if the target is off-roster, a 409 if closed).
+ * Sets the working station (`POST /api/net-sessions/{id}/worked-station`): the
+ * station the cursor leaves is marked worked, the target becomes working.
+ * `expectedRollSeq` is the owner summary's `rollSeq` this console has folded; a
+ * move it has not seen answers `409 /errors/stale-cursor`. NCS-only server-side
+ * (`SetWorkedStation`). Returns the folded summary; throws `ProblemError` on
+ * failure (403 not NCS, 404 off-roster target, 409 closed or stale).
  */
 export async function setWorkedStation(
   id: string,
-  checkInId: string | null,
+  checkInId: string,
+  expectedRollSeq: number,
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/worked-station`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ checkInId }),
+  return postForSummary(`/api/net-sessions/${id}/worked-station`, {
+    checkInId,
+    expectedRollSeq,
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
+}
+
+/** How a station answered when net control called it. */
+export type AdvanceOutcome = "worked" | "no-answer";
+
+/** The `advance` body: mark `from` and make `to` working, in one step. */
+export interface AdvanceRequest {
+  readonly outcome: AdvanceOutcome;
+  /** The working station, or `null` when none is set ("Start with"). */
+  readonly from: string | null;
+  /** The next station, or `null` to end the round's calling. */
+  readonly to: string | null;
+  readonly expectedRollSeq: number;
+}
+
+/** The outcome a station had before an advance overwrote it, in the wire's pairs. */
+export interface RestorePair {
+  readonly outcome: StationOutcomeToken;
+  readonly attempts: number;
+}
+
+/** The `back` body: make `to` working again with the outcome it had before. */
+export interface BackRequest {
+  readonly to: string;
+  readonly restore: RestorePair;
+  readonly expectedRollSeq: number;
+}
+
+/**
+ * Marks the working station and moves the roll call on
+ * (`POST /api/net-sessions/{id}/advance`). NCS-only server-side. Returns the
+ * owner summary; throws `ProblemError` on failure (409 `stale-cursor`,
+ * `station-gone` or `session-paused`, 400, 403, 404).
+ */
+export async function advance(id: string, request: AdvanceRequest): Promise<SessionSummaryBody> {
+  return postForSummary(`/api/net-sessions/${id}/advance`, request);
+}
+
+/**
+ * Steps the roll call back one advance (`POST /api/net-sessions/{id}/back`).
+ * NCS-only server-side. Returns the owner summary; throws `ProblemError` on
+ * failure (409 `stale-cursor` or `station-gone`, 400, 403, 404).
+ */
+export async function back(id: string, request: BackRequest): Promise<SessionSummaryBody> {
+  return postForSummary(`/api/net-sessions/${id}/back`, request);
+}
+
+/**
+ * Starts the next round (`POST /api/net-sessions/{id}/start-round`). NCS-only
+ * server-side. Returns the owner summary; throws `ProblemError` on failure (409
+ * `cursor-set` while a station is being worked, `stale-cursor`, 403, 404).
+ */
+export async function startRound(id: string, expectedRollSeq: number): Promise<SessionSummaryBody> {
+  return postForSummary(`/api/net-sessions/${id}/start-round`, { expectedRollSeq });
+}
+
+// The four roll-call commands share one shape: a JSON POST answered by the
+// owner summary or a problem.
+async function postForSummary(url: string, body: object): Promise<SessionSummaryBody> {
+  return requestJson(url, { method: "POST", json: body });
 }
 
 /**
@@ -524,16 +505,7 @@ export async function setNetNote(
   id: string,
   note: string | null,
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/net-note`, {
-    method: "PUT",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ note }),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
+  return requestJson(`/api/net-sessions/${id}/net-note`, { method: "PUT", json: { note } });
 }
 
 /**
@@ -545,16 +517,10 @@ export async function removeCheckIn(
   checkInId: string,
   expectedVersion: number,
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/check-ins/${checkInId}`, {
+  return requestJson(`/api/net-sessions/${id}/check-ins/${checkInId}`, {
     method: "DELETE",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ expectedVersion }),
+    json: { expectedVersion },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
 }
 
 /**
@@ -573,22 +539,13 @@ export async function moderateCheckIn(
   checkInId: string,
   options: { readonly block: boolean; readonly expectedVersion: number },
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(
-    `/api/net-sessions/${id}/check-ins/${checkInId}/moderate`,
-    {
-      method: "POST",
-      credentials: "same-origin",
-      headers: JSON_HEADERS,
-      body: JSON.stringify({
-        block: options.block,
-        expectedVersion: options.expectedVersion,
-      }),
+  return requestJson(`/api/net-sessions/${id}/check-ins/${checkInId}/moderate`, {
+    method: "POST",
+    json: {
+      block: options.block,
+      expectedVersion: options.expectedVersion,
     },
-  );
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
+  });
 }
 
 /** The soft-lock lease the acquire endpoint returns. */
@@ -607,14 +564,7 @@ export async function acquireLock(
   id: string,
   checkInId: string,
 ): Promise<LockLease> {
-  const response = await fetch(`/api/net-sessions/${id}/check-ins/${checkInId}/lock`, {
-    method: "POST",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as LockLease;
+  return requestJson(`/api/net-sessions/${id}/check-ins/${checkInId}/lock`, { method: "POST" });
 }
 
 /**
@@ -628,14 +578,11 @@ export async function acquireLock(
  * wait every time.
  */
 export async function releaseLock(id: string, checkInId: string): Promise<void> {
-  const response = await fetch(`/api/net-sessions/${id}/check-ins/${checkInId}/lock`, {
-    method: "DELETE",
-    credentials: "same-origin",
-    keepalive: true,
-  });
-  if (!response.ok && response.status !== 401 && response.status !== 404) {
-    await throwProblem(response);
-  }
+  return requestNothing(
+    `/api/net-sessions/${id}/check-ins/${checkInId}/lock`,
+    { method: "DELETE", keepalive: true },
+    [401, 404],
+  );
 }
 
 /**
@@ -652,12 +599,12 @@ export interface RoleGrant {
 }
 
 /**
- * The roles an operator may GRANT through the console: only the
- * staff tiers strictly below NCS. `owner`/`net-control` are never offered — the
- * server's `can_manage_role` ceiling is the real authority and refuses them
- * regardless; owner-set changes go through the net-definition owner endpoints.
+ * The roles an operator may GRANT through the console: the staff tiers, Net
+ * control to an Owner only (the console offers it to no one else). `owner` is
+ * never granted here — owner-set changes go through the net-definition owner
+ * endpoints. The server's `can_manage_role` ceiling is the real authority.
  */
-export type GrantableRole = "relay" | "logger";
+export type GrantableRole = "relay" | "logger" | "net-control";
 
 /** The grant response (`{ accountId, role }`) from `POST …/roles`. */
 export interface GrantedRole {
@@ -673,13 +620,7 @@ export interface GrantedRole {
  * session).
  */
 export async function listRoles(id: string): Promise<RoleGrant[]> {
-  const response = await fetch(`/api/net-sessions/${id}/roles`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as RoleGrant[];
+  return requestJson(`/api/net-sessions/${id}/roles`);
 }
 
 /**
@@ -694,16 +635,7 @@ export async function grantRole(
   id: string,
   body: { readonly callsign: string; readonly role: GrantableRole },
 ): Promise<GrantedRole> {
-  const response = await fetch(`/api/net-sessions/${id}/roles`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as GrantedRole;
+  return requestJson(`/api/net-sessions/${id}/roles`, { method: "POST", json: body });
 }
 
 /**
@@ -713,25 +645,12 @@ export async function grantRole(
  * (the actor may not revoke that role).
  */
 export async function revokeRole(id: string, accountId: string): Promise<void> {
-  const response = await fetch(`/api/net-sessions/${id}/roles/${accountId}`, {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(`/api/net-sessions/${id}/roles/${accountId}`, { method: "DELETE" });
 }
 
 /** Closes a session (`POST /api/net-sessions/{id}/close`) and returns the summary. */
 export async function closeSession(id: string): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/close`, {
-    method: "POST",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
+  return requestJson(`/api/net-sessions/${id}/close`, { method: "POST" });
 }
 
 /**
@@ -745,32 +664,39 @@ export async function handOffControl(
   id: string,
   targetAccountId: string,
 ): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/handoff`, {
+  return requestJson(`/api/net-sessions/${id}/handoff`, {
     method: "POST",
-    credentials: "same-origin",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ targetAccountId }),
+    json: { targetAccountId },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
 }
 
 /**
  * INVOLUNTARY claim of a STALLED session. The claimer
  * becomes the active NCS and the net returns to active. No body — the claimer IS
  * the target. Throws `ProblemError` on failure: a 403 if the caller lacks the
- * `ClaimControl` capability (Relay/Participant), a 409 `control-not-stalled` if
+ * `claim-control` capability (Relay/Participant), a 409 `control-not-stalled` if
  * the session is not stalled.
  */
 export async function claimControl(id: string): Promise<SessionSummaryBody> {
-  const response = await fetch(`/api/net-sessions/${id}/claim-control`, {
-    method: "POST",
-    credentials: "same-origin",
+  return requestJson(`/api/net-sessions/${id}/claim-control`, { method: "POST" });
+}
+
+/** The base order net control sets, and the order token it was read at. */
+export interface ArrangeRosterRequest {
+  readonly order: readonly string[];
+  readonly expectedOrderSeq: number;
+}
+
+/**
+ * Net control sets the roster's base order (`PUT /api/net-sessions/{id}/roster-order`):
+ * a permutation of every check-in id, the working station included. A token the
+ * server has moved past answers `409 /errors/stale-order`; a lost response's
+ * re-send answers the same, since the commit moved the token. Returns the owner
+ * summary; throws `ProblemError` on failure.
+ */
+export async function arrangeRoster(id: string, request: ArrangeRosterRequest): Promise<SessionSummaryBody> {
+  return requestJson(`/api/net-sessions/${id}/roster-order`, {
+    method: "PUT",
+    json: { order: request.order, expectedOrderSeq: request.expectedOrderSeq },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as SessionSummaryBody;
 }

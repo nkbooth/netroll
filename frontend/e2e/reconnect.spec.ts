@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 import { expect, test } from "@playwright/test";
-import type { Route } from "@playwright/test";
+import type { Route, WebSocketRoute } from "@playwright/test";
+
+import { axeViolations } from "./support/axe";
 
 /**
  * Browser reconnect/real-time E2E. Drives the REAL client in a real chromium:
@@ -11,9 +13,9 @@ import type { Route } from "@playwright/test";
  * transitioning live → catching-up → live and NO manual refresh.
  *
  * The transport is mocked at the browser boundary (Playwright WebSocket + HTTP
- * route interception) so the choreography is deterministic. The full
- * Rust-backend + Postgres + auth stack behind the same spec is the documented
- * follow-up.
+ * route interception) so the choreography is deterministic. The real server is
+ * behind a browser in `e2e-smoke/`, which drops no socket: a reconnect against
+ * it is proved only by the backend's own tests.
  */
 
 const SESSION_ID = "00000000-0000-0000-0000-0000000000e2";
@@ -120,9 +122,160 @@ test("recovers roster and connection state across a dropped socket, no refresh",
   // when unreported, all in the same mono face — so assert on the callsign
   // cell by name rather than on `.mono` or the row's full text
   // (LiveSessionPage.test.tsx does the same).
-  const callsigns = page.getByRole("listitem").locator("[data-callsign]");
+  const callsigns = page.getByRole("grid").locator("[data-callsign]");
   await expect(callsigns).toHaveText(["W1AW", "N1CCK"]);
 
   // Never a manual-refresh prompt in any connection state.
   await expect(page.getByText(/refresh/i)).toHaveCount(0);
+});
+
+const hf = {
+  id: "00000000-0000-0000-0000-000000001604",
+  position: 0,
+  kind: "hf",
+  plannedFrequencyHz: 14_230_000,
+  band: "20m",
+  mode: "ssb",
+  repeaterOffsetHz: null,
+  toneMode: null,
+  toneValue: null,
+  node: null,
+  reflector: null,
+  network: null,
+  talkgroup: null,
+  label: null,
+  detail: null,
+};
+
+function consoleRow(checkInId: string, callsign: string) {
+  return {
+    checkInId,
+    callsign,
+    addedAt: "2026-07-16T00:00:00Z",
+    addedBy: "00000000-0000-0000-0000-0000000000c8",
+    source: "staff",
+    staying: "in-and-out",
+    precedence: "routine",
+    worked: false,
+    outcome: "none",
+    attempts: 0,
+    outcomeHistory: [],
+    version: 1,
+    corrections: [],
+  };
+}
+
+function consoleSummary() {
+  return {
+    id: SESSION_ID,
+    definitionId: "00000000-0000-0000-0000-000000000007",
+    definitionVersion: 3,
+    lifecycle: "live",
+    connections: [hf],
+    startedAt: "2026-07-16T00:00:00Z",
+    closedAt: null,
+    durationSeconds: null,
+    latestSeq: 1,
+    participantCount: 0,
+    workingCheckInId: null,
+    netNote: null,
+    controlState: "active",
+    rosterOrderMode: "manual",
+    viewerRole: "net-control",
+    round: 1,
+    rollSeq: 1,
+    orderSeq: 1,
+    arranged: false,
+    next: W1AW,
+    roundComplete: false,
+    roster: [consoleRow(W1AW, "W1AW"), consoleRow(N1CCK, "N1CCK")],
+    definition: { title: "Sunday Traffic Net", connections: [hf], netCategory: "traffic", netType: "open" },
+  };
+}
+
+// The alert channel's timing, as the client's queue exports it: a window, a
+// hold, and the gap between emptying a region and writing it.
+const ALERT_WINDOW_MS = 1_000;
+const ALERT_HOLD_MS = 4_000;
+const CLEAR_THEN_WRITE_MS = 100;
+
+test("another operator's Emergency is alerted inside the open detail modal, then on the page once it closes", async ({
+  page,
+}) => {
+  // A real browser routes the alert to the dialog's copy and then the page's,
+  // and chromium's axe passes with each written. Whether a screen reader
+  // reaches a copy is not provable here: that is the manual matrix.
+  await page.clock.install();
+  await page.route(/\/api\/net-sessions\/[^/]+$/, (route: Route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(consoleSummary()) }),
+  );
+  await page.route(/\/api\/net-sessions\/[^/]+\/roles$/, (route: Route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
+  );
+  await page.route(/\/api\/net-sessions\/[^/]+\/check-ins\/[^/]+\/lock$/, (route: Route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ holderCallsign: "N1CCK", expiresAt: "2099-01-01T00:00:00Z" }),
+    }),
+  );
+  await page.route(/\/api\/accounts\/me$/, (route: Route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "00000000-0000-0000-0000-0000000000c8",
+        email: "nc@example.com",
+        emailVerifiedAt: "2026-07-16T00:00:00Z",
+        consentRequired: false,
+        requiredTermsVersion: "1",
+        callsign: "N1CCK",
+      }),
+    }),
+  );
+  let socket: WebSocketRoute | null = null;
+  await page.routeWebSocket(/\/api\/net-sessions\/[^/]+\/ws/, (ws) => {
+    socket = ws;
+    ws.send(JSON.stringify({ type: "snapshot", session: consoleSummary() }));
+  });
+  let seq = 1;
+  const emergency = (checkInId: string, callsign: string): void => {
+    seq += 1;
+    socket?.send(
+      JSON.stringify({
+        type: "event",
+        seq,
+        actorId: "00000000-0000-0000-0000-0000000000ff",
+        at: "2026-07-16T00:05:00Z",
+        kind: "checkin.updated",
+        payload: { checkInId, callsign, staying: "in-and-out", precedence: "emergency" },
+      }),
+    );
+  };
+
+  await page.goto(`/net-sessions/${SESSION_ID}`);
+  await expect(page.getByTestId("connection-status")).toHaveAttribute("data-state", "live");
+  const pageAlert = page.locator('[data-channel="4"]:not([role="dialog"] *)');
+  await expect(pageAlert).toHaveCount(1);
+  await expect(pageAlert).toHaveText("");
+
+  await page.getByRole("grid").locator(`[data-grid-row="${N1CCK}"][data-grid-column="4"]`).focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  const dialogAlert = dialog.locator('[data-channel="4"]');
+  await expect(dialogAlert).toHaveText("");
+
+  emergency(W1AW, "W1AW");
+  await page.clock.runFor(ALERT_WINDOW_MS + CLEAR_THEN_WRITE_MS + 50);
+  await expect(dialogAlert).toContainText("W1AW");
+  await expect(pageAlert).toHaveText("");
+  expect(await axeViolations(page, "body")).toEqual([]);
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  emergency(N1CCK, "N1CCK");
+  await page.clock.runFor(ALERT_HOLD_MS + ALERT_WINDOW_MS + CLEAR_THEN_WRITE_MS + 50);
+  await expect(pageAlert).toContainText("N1CCK");
+  expect(await axeViolations(page, "main")).toEqual([]);
 });

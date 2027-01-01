@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -9,12 +12,13 @@ import {
   displayedConnection,
   selectDuplicateCheckIn,
   selectRoster,
-  selectYourTurnCheckInId,
 } from "./sessionStore";
 import { UNRESOLVABLE_VIA_LABEL } from "../nets/connectionPresentation";
+import { workedInAnyRound } from "./sessionReducer";
 import type { DisplayRosterEntry } from "./sessionStore";
-import type { RosterEntry } from "./sessionReducer";
-import type { CheckinAddedEvent, SessionSummaryBody } from "./sessionWire";
+import type { CheckinAddedEvent, SessionSummaryBody,
+  PublicSessionSummary,
+} from "./sessionWire";
 
 // A session carries its ways IN, not one frequency. The fixtures
 // below reach the net on one HF connection unless a test says otherwise.
@@ -112,7 +116,7 @@ describe("sessionStore", () => {
       summary({
         latestSeq: 5,
         roster: [
-          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuid(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, version: 1, corrections: [] },
+          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuid(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, outcome: "none", attempts: 0, outcomeHistory: [], version: 1, corrections: [] },
         ],
       }),
     );
@@ -123,6 +127,46 @@ describe("sessionStore", () => {
     expect(s.session.roster).toHaveLength(1);
     expect(s.meta?.definition.title).toBe("Sunday Traffic Net");
     expect(s.meta?.id).toBe(uuid(1));
+  });
+
+  it("seeds each entry's version from the public snapshot, and 1 only when the snapshot has none", () => {
+    // The participant's staying toggle sends this back as expectedVersion, so
+    // it must be the server's count, not a browser-made one.
+    const publicEntry = {
+      checkInId: uuid(42),
+      callsign: "W1AW",
+      addedAt: "t",
+      source: "staff",
+      staying: "in-and-out",
+      precedence: "routine",
+      version: 3,
+    };
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot({
+      ...summary(),
+      roster: [publicEntry],
+    } as unknown as PublicSessionSummary);
+    expect(store.getState().session.roster[0].version).toBe(3);
+
+    const { version: _absent, ...older } = publicEntry;
+    const fallback = createSessionStore();
+    fallback.getState().seedFromSnapshot({
+      ...summary(),
+      roster: [older],
+    } as unknown as PublicSessionSummary);
+    expect(fallback.getState().session.roster[0].version).toBe(1);
+  });
+
+  it("seeds net control's stored callsign into the folded session, so a later hand-off can move it", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ activeNcsCallsign: "W1AW" }));
+    expect(store.getState().session.activeNcsCallsign).toBe("W1AW");
+
+    // A public snapshot carries no key: nobody is named.
+    const { activeNcsCallsign: _absent, ...redacted } = summary({ activeNcsCallsign: "W1AW" });
+    const publicStore = createSessionStore();
+    publicStore.getState().seedFromSnapshot(redacted as unknown as PublicSessionSummary);
+    expect(publicStore.getState().session.activeNcsCallsign).toBeNull();
   });
 
   it("surfaces the viewer's own role from the staff snapshot onto meta", () => {
@@ -229,7 +273,7 @@ describe("sessionStore", () => {
     // A hard reset (initial load re-run, or a post-1008 re-snapshot) is
     // authoritative — it is not an incremental fold the pending entry could
     // still reconcile against.
-    store.getState().seedFromSnapshot(summary({ latestSeq: 5 }));
+    store.getState().resetFromSnapshot(summary({ latestSeq: 5 }));
 
     const s = store.getState();
     expect(s.pending.size).toBe(0);
@@ -242,7 +286,7 @@ describe("sessionStore", () => {
       summary({
         latestSeq: 1,
         roster: [
-          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuid(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, version: 1, corrections: [] },
+          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuid(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, outcome: "none", attempts: 0, outcomeHistory: [], version: 1, corrections: [] },
         ],
       }),
     );
@@ -295,10 +339,10 @@ describe("sessionStore", () => {
   });
 
   it("remembers which checkInId an echoed clientEventId became", () => {
-    // The quick-add's live duplicate warning needs to keep excluding the row
-    // its own commit produced AFTER the echo replaces the pending entry with an
-    // authoritative one — and the fold drops `clientEventId`, so only the
-    // store's reconcile step ever sees both ids together.
+    // The magic bar confirms the row its own commit produced AFTER the echo
+    // replaces the pending entry with an authoritative one — and the fold drops
+    // `clientEventId`, so only the store's reconcile step ever sees both ids
+    // together.
     const store = createSessionStore();
     store.getState().seedFromSnapshot(summary({ latestSeq: 1 }));
     store.getState().addPending(uuid(9), "K2ABC");
@@ -349,6 +393,9 @@ describe("sessionStore", () => {
             staying: "in-and-out",
             precedence: "routine",
             worked: false,
+            outcome: "none",
+            attempts: 0,
+            outcomeHistory: [],
             version: 1,
             corrections: [],
           },
@@ -376,6 +423,9 @@ describe("sessionStore", () => {
             staying: "in-and-out",
             precedence: "routine",
             worked: false,
+            outcome: "none",
+            attempts: 0,
+            outcomeHistory: [],
             version: 1,
             corrections: [],
           },
@@ -411,6 +461,9 @@ describe("sessionStore", () => {
             staying: "in-and-out",
             precedence: "routine",
             worked: false,
+            outcome: "none",
+            attempts: 0,
+            outcomeHistory: [],
             version: 1,
             corrections: [],
           },
@@ -443,6 +496,9 @@ describe("sessionStore", () => {
             staying: "in-and-out",
             precedence: "routine",
             worked: false,
+            outcome: "none",
+            attempts: 0,
+            outcomeHistory: [],
             version: 1,
             corrections: [],
           },
@@ -456,6 +512,9 @@ describe("sessionStore", () => {
             precedence: "routine",
             notes: "handled 2 pieces",
             worked: true,
+            outcome: "worked",
+            attempts: 0,
+            outcomeHistory: [],
             version: 2,
             corrections: [],
           },
@@ -466,9 +525,125 @@ describe("sessionStore", () => {
     expect(store.getState().session.workingCheckInId).toBe(uuid(42));
     expect(store.getState().session.netNote).toBe("Weekly traffic net");
     const rows = selectRoster(store.getState());
-    expect(rows[0]).toMatchObject({ working: true, worked: false, notes: null });
+    expect(rows[0]).toMatchObject({ working: true, outcome: null, notes: null });
     // 43 has been worked (cursor left it) and carries a note.
-    expect(rows[1]).toMatchObject({ working: false, worked: true, notes: "handled 2 pieces" });
+    expect(rows[1]).toMatchObject({
+      working: false,
+      outcome: { kind: "worked" },
+      notes: "handled 2 pieces",
+    });
+  });
+
+  it("seeds this round's outcome from the owner roster and none from a public one", () => {
+    const owner = {
+      checkInId: uuid(42),
+      callsign: "W1AW",
+      addedAt: "t",
+      addedBy: uuid(200),
+      source: "staff" as const,
+      staying: "in-and-out" as const,
+      precedence: "routine" as const,
+      worked: false,
+      outcome: "no-answer" as const,
+      attempts: 2,
+      outcomeHistory: [],
+      version: 1,
+      corrections: [],
+    };
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ roster: [owner] }));
+    expect(store.getState().session.roster[0]?.outcome).toEqual({
+      kind: "no-answer",
+      attempts: 2,
+    });
+    expect(selectRoster(store.getState())[0]?.outcome).toEqual({ kind: "no-answer", attempts: 2 });
+
+    const {
+      worked: _w,
+      outcome: _o,
+      attempts: _a,
+      outcomeHistory: _h,
+      ...publicEntry
+    } = owner;
+    store
+      .getState()
+      .seedFromSnapshot(summary({ roster: [publicEntry] } as unknown as Partial<SessionSummaryBody>));
+    expect(store.getState().session.roster[0]?.outcome).toBeNull();
+  });
+
+  it("seeds the current round and each entry's outcome history from the owner snapshot", () => {
+    const owner = {
+      checkInId: uuid(42),
+      callsign: "W1AW",
+      addedAt: "t",
+      addedBy: uuid(200),
+      source: "staff" as const,
+      staying: "in-and-out" as const,
+      precedence: "routine" as const,
+      worked: true,
+      outcome: "none" as const,
+      attempts: 0,
+      outcomeHistory: [
+        { round: 1, outcome: "worked" as const, attempts: 0 },
+        // A token this client does not know: history holds only rounds that
+        // had an outcome, so an item that parses to none is dropped.
+        { round: 2, outcome: "skipped" as unknown as "worked", attempts: 0 },
+        { round: 3, outcome: "no-answer" as const, attempts: 2 },
+      ],
+      version: 1,
+      corrections: [],
+    };
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ round: 4, roster: [owner] }));
+    expect(store.getState().session.round).toBe(4);
+    expect(store.getState().session.roster[0]?.outcomeHistory).toEqual([
+      { round: 1, outcome: { kind: "worked" } },
+      { round: 3, outcome: { kind: "no-answer", attempts: 2 } },
+    ]);
+    // Worked in round 1, uncalled this round: worked in ANY round by the server's
+    // rule, which the history carries, while the row shows this round's none.
+    expect(workedInAnyRound(store.getState().session.roster[0]!)).toBe(true);
+    expect(selectRoster(store.getState())[0]?.outcome).toBeNull();
+  });
+
+  it("seeds the roll seq from the owner snapshot, and zero from one without it", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ rollSeq: 17 }));
+    expect(store.getState().session.rollSeq).toBe(17);
+    store.getState().seedFromSnapshot(
+      summary({ rollSeq: undefined } as unknown as Partial<SessionSummaryBody>),
+    );
+    expect(store.getState().session.rollSeq).toBe(0);
+  });
+
+  it("seeds the order seq and the arrangement from the owner snapshot, and defaults without them", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ orderSeq: 23, arranged: true }));
+    expect(store.getState().session.orderSeq).toBe(23);
+    expect(store.getState().session.arranged).toBe(true);
+    store.getState().seedFromSnapshot(
+      summary({ orderSeq: undefined, arranged: undefined } as unknown as Partial<SessionSummaryBody>),
+    );
+    expect(store.getState().session.orderSeq).toBe(0);
+    expect(store.getState().session.arranged).toBe(false);
+  });
+
+  it("a snapshot without a round or history (an older or public one) seeds round one and none", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(
+      summary({
+        roster: [
+          {
+            checkInId: uuid(42),
+            callsign: "W1AW",
+            addedAt: "t",
+            addedBy: uuid(200),
+          },
+        ],
+      } as unknown as Partial<SessionSummaryBody>),
+    );
+    expect(store.getState().session.round).toBe(1);
+    expect(store.getState().session.roster[0]?.outcomeHistory).toEqual([]);
   });
 
   it("a snapshot with no connections key seeds an empty set rather than throwing the roster render", () => {
@@ -567,7 +742,7 @@ describe("sessionStore — ephemeral soft-lock slice", () => {
       summary({
         latestSeq: 1,
         roster: [
-          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuidLocal(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, version: 1, corrections: [] },
+          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuidLocal(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, outcome: "none", attempts: 0, outcomeHistory: [], version: 1, corrections: [] },
         ],
       }),
     );
@@ -604,7 +779,7 @@ describe("sessionStore — ephemeral soft-lock slice", () => {
     const store = createSessionStore();
     store.getState().applyLock({ checkInId: uuid(42), holderCallsign: "W2BCD", expiresAt: "t" });
     expect(store.getState().locks.size).toBe(1);
-    store.getState().seedFromSnapshot(summary({ latestSeq: 2 }));
+    store.getState().resetFromSnapshot(summary({ latestSeq: 2 }));
     expect(store.getState().locks.size).toBe(0);
   });
 
@@ -623,6 +798,9 @@ describe("sessionStore — ephemeral soft-lock slice", () => {
             staying: "in-and-out",
             precedence: "routine",
             worked: false,
+            outcome: "none",
+            attempts: 0,
+            outcomeHistory: [],
             version: 3,
             corrections: [{ field: "callsign", from: "W1AV", to: "W1AW", at: "t" }],
           },
@@ -646,7 +824,7 @@ describe("sessionStore — ephemeral soft-lock slice", () => {
       summary({
         latestSeq: 1,
         roster: [
-          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuidLocal(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, version: 1, corrections: [] },
+          { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: uuidLocal(200), source: "staff", staying: "in-and-out", precedence: "routine", worked: false, outcome: "none", attempts: 0, outcomeHistory: [], version: 1, corrections: [] },
         ],
       }),
     );
@@ -670,7 +848,7 @@ describe("sessionStore — ephemeral soft-lock slice", () => {
 
   it("buildRoster treats an unparseable expiresAt as not-expired (defensive, matches existing lock fixtures)", () => {
     const roster = [
-      { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: null, signalReport: null, source: "staff" as const, staying: "in-and-out" as const, name: null, location: null, grid: null, precedence: "routine" as const, traffic: null, notes: null, publicNote: null, via: null, relayedBy: null, worked: false, version: 1, corrections: [] },
+      { checkInId: uuid(42), callsign: "W1AW", addedAt: "t", addedBy: null, signalReport: null, source: "staff" as const, staying: "in-and-out" as const, name: null, location: null, grid: null, precedence: "routine" as const, traffic: null, notes: null, publicNote: null, via: null, relayedBy: null, outcome: null, outcomeHistory: [], version: 1, corrections: [] },
     ];
     const locks = new Map([[uuid(42), { holderCallsign: "W2BCD", expiresAt: "not-a-date" }]]);
     const rows = buildRoster(
@@ -704,7 +882,8 @@ describe("the roster ordering mode", () => {
     publicNote: null,
     via: null,
     relayedBy: null,
-    worked,
+    outcome: worked ? { kind: "worked" as const } : null,
+    outcomeHistory: [],
     version: 1,
     corrections: [],
   });
@@ -761,168 +940,93 @@ describe("the roster ordering mode", () => {
   });
 });
 
-describe("selectYourTurnCheckInId (the YourTurnIndicator selector)", () => {
-  const entry = (id: number, callsign: string, worked = false): RosterEntry => ({
-    checkInId: uuid(id),
-    callsign,
-    addedAt: "t",
-    addedBy: null,
-    source: "self",
-    signalReport: null,
-    staying: "in-and-out",
-    name: null,
-    location: null,
-    grid: null,
-    precedence: "routine",
-    traffic: null,
-    notes: null,
-    publicNote: null,
-    via: null,
-    relayedBy: null,
-    worked,
-    version: 1,
-    corrections: [],
+describe("the next station slice", () => {
+  const ids = (n: readonly number[]): string[] => n.map(uuid);
+  const rosterIds = (store: ReturnType<typeof createSessionStore>): string[] =>
+    store.getState().session.roster.map((e) => e.checkInId);
+
+  it("seeds from the snapshot at the snapshot's own seq", () => {
+    const store = createSessionStore();
+    store
+      .getState()
+      .seedFromSnapshot(summary({ latestSeq: 7, next: uuid(42), roundComplete: false }));
+    expect(store.getState().next).toEqual({ seq: 7, checkInId: uuid(42), roundComplete: false });
   });
 
-  const roster: RosterEntry[] = [
-    entry(1, "W1AW"),
-    entry(2, "N1CCK"),
-    entry(3, "K1XYZ"),
-  ];
-
-  it("returns null when no station is being worked (cursor unset)", () => {
-    expect(selectYourTurnCheckInId(roster, null, "N1CCK", "manual")).toBeNull();
+  it("seeds an absent next and roundComplete as none", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ latestSeq: 4 }));
+    expect(store.getState().next).toEqual({ seq: 4, checkInId: null, roundComplete: false });
   });
 
-  it("returns null when the viewer has no callsign", () => {
-    expect(selectYourTurnCheckInId(roster, uuid(1), null, "manual")).toBeNull();
+  it("drops a frame older than the one it holds and takes an equal or newer one", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ latestSeq: 5, next: uuid(1) }));
+
+    store.getState().applyNext({ type: "next", seq: 4, next: uuid(2), roundComplete: false });
+    expect(store.getState().next.checkInId).toBe(uuid(1));
+
+    store.getState().applyNext({ type: "next", seq: 5, next: uuid(3), roundComplete: false });
+    expect(store.getState().next).toEqual({ seq: 5, checkInId: uuid(3), roundComplete: false });
+
+    store.getState().applyNext({ type: "next", seq: 9, next: null, roundComplete: true });
+    expect(store.getState().next).toEqual({ seq: 9, checkInId: null, roundComplete: true });
   });
 
-  it("lights the viewer's own row when it is the first non-worked entry after the cursor", () => {
-    // Working W1AW (index 0); the next non-worked entry is N1CCK — the viewer.
-    expect(selectYourTurnCheckInId(roster, uuid(1), "N1CCK", "manual")).toBe(uuid(2));
-    // Case-insensitive callsign match (account callsign may be stored lowercase).
-    expect(selectYourTurnCheckInId(roster, uuid(1), "n1cck", "manual")).toBe(uuid(2));
+  it("never folds a frame: the session and its cursor are untouched by an owner frame", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ latestSeq: 5 }));
+    const session = store.getState().session;
+    store.getState().applyNext({ type: "next", seq: 6, next: uuid(2), roundComplete: false });
+    expect(store.getState().session).toBe(session);
   });
 
-  it("returns null when the viewer's own row is NOT the next up (another precedes it)", () => {
-    // Working W1AW; next up is N1CCK, so K1XYZ's viewer is not next.
-    expect(selectYourTurnCheckInId(roster, uuid(1), "K1XYZ", "manual")).toBeNull();
+  it("reorders the roster totally by a public frame's view order", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().applyCatchUp([
+      checkinEvent(2, 1, "W1AAA"),
+      checkinEvent(3, 2, "W1BBB"),
+      checkinEvent(4, 3, "W1CCC"),
+    ]);
+
+    // An unknown id is ignored; the unnamed row keeps its place after the rest.
+    // The frame's seq sits above the fold's cursor, which it must not move.
+    store
+      .getState()
+      .applyNext({ type: "next", seq: 9, next: uuid(3), viewOrder: ids([3, 99, 1]) });
+    expect(rosterIds(store)).toEqual(ids([3, 1, 2]));
+    expect(store.getState().session.lastSeq).toBe(4);
+    expect(store.getState().next.seq).toBe(9);
   });
 
-  it("returns null when the viewer's own row is the one currently being worked (not 'next')", () => {
-    // The cursor entry is the viewer's own — being worked NOW, not next up.
-    expect(selectYourTurnCheckInId(roster, uuid(2), "N1CCK", "manual")).toBeNull();
+  it("keeps the session reference when a public frame's view order is unchanged", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().applyCatchUp([checkinEvent(2, 1, "W1AAA"), checkinEvent(3, 2, "W1BBB")]);
+    const session = store.getState().session;
+
+    store.getState().applyNext({ type: "next", seq: 3, next: uuid(1), viewOrder: ids([1, 2]) });
+
+    expect(store.getState().next.checkInId).toBe(uuid(1));
+    expect(store.getState().session).toBe(session);
   });
 
-  it("skips worked entries when computing next up", () => {
-    // W1AW worked-and-left is the cursor; N1CCK is already worked; K1XYZ is next.
-    const withWorked: RosterEntry[] = [
-      entry(1, "W1AW"),
-      entry(2, "N1CCK", true),
-      entry(3, "K1XYZ"),
-    ];
-    expect(selectYourTurnCheckInId(withWorked, uuid(1), "K1XYZ", "manual")).toBe(uuid(3));
-    expect(selectYourTurnCheckInId(withWorked, uuid(1), "N1CCK", "manual")).toBeNull();
+  it("leaves the roster alone when the public frame is stale", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().applyCatchUp([checkinEvent(2, 1, "W1AAA"), checkinEvent(3, 2, "W1BBB")]);
+    store.getState().applyNext({ type: "next", seq: 3, next: null, viewOrder: ids([1, 2]) });
+    store.getState().applyNext({ type: "next", seq: 2, next: null, viewOrder: ids([2, 1]) });
+    expect(rosterIds(store)).toEqual(ids([1, 2]));
   });
 
-  it("names the top of the UNWORKED group under a sunk roster", () => {
-    // Under worked-sink the server has already partitioned the shared order:
-    // the working station heads the roster, the rest of the unworked group
-    // follows, and the worked block sits last. "Next up" must therefore be the
-    // entry immediately after the cursor, and never a station in the worked
-    // block below it.
-    //
-    // This fixture answers the same under BOTH modes — the cursor
-    // is at the head — so it is asserted under its own premise, worked-sink.
-    const sunk: RosterEntry[] = [
-      entry(1, "W1AW"),
-      entry(2, "N1CCK"),
-      entry(3, "K1XYZ"),
-      entry(4, "W2ABC", true),
-      entry(5, "K5DEF", true),
-    ];
-    expect(selectYourTurnCheckInId(sunk, uuid(1), "N1CCK", "worked-sink")).toBe(uuid(2));
-    expect(selectYourTurnCheckInId(sunk, uuid(1), "K1XYZ", "worked-sink")).toBeNull();
-    expect(selectYourTurnCheckInId(sunk, uuid(1), "W2ABC", "worked-sink")).toBeNull();
-  });
-
-  // The two tests that follow were RE-AUTHORED from
-  // "scans from a cursor at a NON-ZERO index under a sunk roster"
-  // and "declines rather than guessing when only worked rows follow the cursor".
-  // Both asserted the strictly-forward scan as correct under a SUNK roster; that
-  // was the shipped narrowing, and it is what is now reversed for the
-  // worked-sink mode only. Under manual ordering every original assertion still
-  // stands, so each is split by mode rather than deleted.
-  //
-  // The round-2 fixture. From round 2 on, the entry holding the cursor is itself
-  // `worked` — the server exempts it from the sink but does not PROMOTE it, so
-  // a station still awaiting its turn can sit ABOVE the cursor.
-  const round2: RosterEntry[] = [
-    entry(1, "W1AW"), // C: still awaiting its turn, ABOVE the cursor
-    entry(2, "N1CCK", true), // A: worked in round 1, holds the cursor in round 2
-    entry(3, "K1XYZ"), // F: checked in after the cursor moved — awaiting its turn
-    entry(4, "W2ABC", true), // B: sunk
-  ];
-
-  it("under worked-sink, 'next up' is the top of the UNWORKED group — even ABOVE the cursor", () => {
-    // The epic's own worked example, [C, A(cursor), F, B]: the NCS will call C
-    // next, because the sink has put C at the top of the unworked group. Naming
-    // F here would tell F "You're next up" while C is called — a wrong positive
-    // delivered to a named participant, not a narrowing.
-    expect(selectYourTurnCheckInId(round2, uuid(2), "W1AW", "worked-sink")).toBe(uuid(1));
-    expect(selectYourTurnCheckInId(round2, uuid(2), "K1XYZ", "worked-sink")).toBeNull();
-    expect(selectYourTurnCheckInId(round2, uuid(2), "W2ABC", "worked-sink")).toBeNull();
-  });
-
-  it("under manual ordering, the same fixture keeps the strictly-forward scan byte-for-byte", () => {
-    // Under manual ordering position IS the running order, and a station above
-    // the cursor was deliberately passed. Promoting it would start telling
-    // skipped stations they are next. F is named; C is not.
-    expect(selectYourTurnCheckInId(round2, uuid(2), "K1XYZ", "manual")).toBe(uuid(3));
-    expect(selectYourTurnCheckInId(round2, uuid(2), "W1AW", "manual")).toBeNull();
-    expect(selectYourTurnCheckInId(round2, uuid(2), "W2ABC", "manual")).toBeNull();
-  });
-
-  // The bare round-2 permutation: C awaits its turn ABOVE the re-worked station
-  // holding the cursor, and everything below the cursor is worked.
-  const onlyWorkedBelow: RosterEntry[] = [
-    entry(1, "W1AW"),
-    entry(2, "N1CCK", true),
-    entry(3, "K1XYZ", true),
-  ];
-
-  it("under worked-sink, names the station above the cursor when only worked rows follow it", () => {
-    // This is the null-shaped half of the same defect: the forward scan found
-    // only worked rows and declined, while the NCS was about to call W1AW.
-    expect(selectYourTurnCheckInId(onlyWorkedBelow, uuid(2), "W1AW", "worked-sink")).toBe(
-      uuid(1),
-    );
-    expect(selectYourTurnCheckInId(onlyWorkedBelow, uuid(2), "K1XYZ", "worked-sink")).toBeNull();
-  });
-
-  it("under manual ordering, declines rather than guessing when only worked rows follow the cursor", () => {
-    // No participant is named — under manual ordering no indicator beats a
-    // wrong one, and the station above the cursor was passed on purpose.
-    expect(selectYourTurnCheckInId(onlyWorkedBelow, uuid(2), "W1AW", "manual")).toBeNull();
-    expect(selectYourTurnCheckInId(onlyWorkedBelow, uuid(2), "K1XYZ", "manual")).toBeNull();
-  });
-
-  it("under worked-sink in round 1, the UNWORKED cursor entry at the head is never 'next up'", () => {
-    // In round 1 the cursor entry has not been worked yet, and under the sink it
-    // heads the roster. `!worked` alone would name the station being worked
-    // RIGHT NOW as next up; the cursor exemption is the other half of the rule.
-    const round1: RosterEntry[] = [
-      entry(1, "W1AW"), // the cursor, unworked, at the head
-      entry(2, "N1CCK"),
-      entry(3, "K1XYZ", true),
-    ];
-    expect(selectYourTurnCheckInId(round1, uuid(1), "W1AW", "worked-sink")).toBeNull();
-    expect(selectYourTurnCheckInId(round1, uuid(1), "N1CCK", "worked-sink")).toBe(uuid(2));
-  });
-
-  it("returns null when the cursor points at an entry not on the roster", () => {
-    expect(selectYourTurnCheckInId(roster, uuid(99), "N1CCK", "manual")).toBeNull();
+  it("a reseed replaces the slice, even with an older seq", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ latestSeq: 5 }));
+    store.getState().applyNext({ type: "next", seq: 8, next: uuid(1), roundComplete: true });
+    store.getState().resetFromSnapshot(summary({ latestSeq: 3, next: uuid(2) }));
+    expect(store.getState().next).toEqual({ seq: 3, checkInId: uuid(2), roundComplete: false });
   });
 });
 
@@ -996,6 +1100,9 @@ describe("selectDuplicateCheckIn (the duplicate check-in derivation)", () => {
           staying: "in-and-out" as const,
           precedence: "routine" as const,
           worked: entry.worked,
+          outcome: entry.worked ? ("worked" as const) : ("none" as const),
+          attempts: 0,
+          outcomeHistory: [],
           version: 1,
           corrections: [],
         })),
@@ -1029,6 +1136,34 @@ describe("selectDuplicateCheckIn (the duplicate check-in derivation)", () => {
     // The cursor sitting ON a station means it has not been completed.
     const roster = rosterOf([{ callsign: "W1AW", worked: false, working: true }]);
     expect(selectDuplicateCheckIn(roster, "W1AW")).toBe("unworked");
+  });
+
+  it("reports unworked for a station worked only in an earlier round", () => {
+    // Go to says "waiting" for it: this round has not called it yet.
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(
+      summary({
+        round: 2,
+        roster: [
+          {
+            checkInId: uuid(500),
+            callsign: "W1AW",
+            addedAt: "t",
+            addedBy: uuid(200),
+            source: "staff" as const,
+            staying: "in-and-out" as const,
+            precedence: "routine" as const,
+            worked: true,
+            outcome: "none" as const,
+            attempts: 0,
+            outcomeHistory: [{ round: 1, outcome: "worked" as const, attempts: 0 }],
+            version: 1,
+            corrections: [],
+          },
+        ],
+      }),
+    );
+    expect(selectDuplicateCheckIn(selectRoster(store.getState()), "W1AW")).toBe("unworked");
   });
 
   it("reports none for a callsign absent from the roster", () => {
@@ -1276,6 +1411,56 @@ describe("the optimistic row's way in", () => {
   });
 });
 
+describe("the logging operator reaches the roster row", () => {
+  const ownerRow = (extra: Record<string, unknown>) => ({
+    checkInId: uuid(42),
+    callsign: "W1AW",
+    addedAt: "2026-09-02T00:00:00Z",
+    addedBy: uuid(200),
+    source: "staff" as const,
+    signalReport: null,
+    staying: "in-and-out" as const,
+    name: null,
+    location: null,
+    grid: null,
+    precedence: "routine" as const,
+    traffic: null,
+    notes: null,
+    publicNote: null,
+    via: null,
+    relayedBy: null,
+    worked: false,
+    version: 1,
+    corrections: [],
+    ...extra,
+  });
+
+  it("carries addedByCallsign from the owner snapshot row onto the display row", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot({ ...summary(), roster: [ownerRow({ addedByCallsign: "K0LOG" })] } as never);
+    expect(selectRoster(store.getState())[0].addedByCallsign).toBe("K0LOG");
+  });
+
+  it("folds a snapshot row with no addedByCallsign key to null", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot({ ...summary(), roster: [ownerRow({})] } as never);
+    expect(selectRoster(store.getState())[0].addedByCallsign).toBeNull();
+  });
+
+  it("carries a live add's addedByCallsign onto the display row", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot({ ...summary(), roster: [] } as never);
+    store.getState().applyEvent({
+      seq: 99,
+      kind: "checkin.added",
+      actorId: uuid(200),
+      at: "2026-09-02T00:00:00Z",
+      payload: { checkInId: uuid(43), callsign: "N1CCK", source: "staff", addedByCallsign: "K0LOG" },
+    } as never);
+    expect(selectRoster(store.getState()).find((row) => row.key === uuid(43))?.addedByCallsign).toBe("K0LOG");
+  });
+});
+
 describe("the relaying station reaches the roster row", () => {
   it("carries relayedBy from the folded entry onto the display row", () => {
     const store = createSessionStore();
@@ -1351,5 +1536,390 @@ describe("the relaying station reaches the roster row", () => {
       .addPending("ce-1", "K9XYZ", null, "in-and-out", "staff", null, "W3REL");
     const [pending] = selectRoster(store.getState()).filter((entry) => entry.optimistic);
     expect(pending?.relayedBy).toBe("W3REL");
+  });
+});
+
+describe("the live-event tap", () => {
+  function seeded() {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary());
+    return store;
+  }
+
+  it("hears each live delta after the fold, with the roster as it was before it", () => {
+    const store = seeded();
+    const heard: { kind: string; beforeLength: number; afterLength: number }[] = [];
+    store.getState().subscribeLiveEvents((event, before) => {
+      heard.push({
+        kind: event.kind,
+        beforeLength: before.session.roster.length,
+        afterLength: store.getState().session.roster.length,
+      });
+    });
+    store.getState().applyEvent(checkinEvent(2, 10, "W1AW"));
+
+    expect(heard).toEqual([{ kind: "checkin.added", beforeLength: 0, afterLength: 1 }]);
+  });
+
+  it("never hears a catch-up batch or a snapshot reseed", () => {
+    const store = seeded();
+    const heard: string[] = [];
+    store.getState().subscribeLiveEvents((event) => heard.push(event.kind));
+    store.getState().applyCatchUp([checkinEvent(2, 10, "W1AW"), checkinEvent(3, 11, "K2ABC")]);
+    store.getState().seedFromSnapshot(summary({ latestSeq: 9 }));
+
+    expect(heard).toEqual([]);
+  });
+
+  it("stops hearing once unsubscribed", () => {
+    const store = seeded();
+    const heard: string[] = [];
+    const stop = store.getState().subscribeLiveEvents((event) => heard.push(event.kind));
+    store.getState().applyEvent(checkinEvent(2, 10, "W1AW"));
+    stop();
+    store.getState().applyEvent(checkinEvent(3, 11, "K2ABC"));
+
+    expect(heard).toEqual(["checkin.added"]);
+  });
+});
+
+// A control's response and the transport's snapshot are not the same kind of
+// seed: the socket keeps folding while a control's request is in flight, so its
+// response can be older than the fold, while a transport snapshot is the
+// server's word after a gap and wins whatever it says.
+describe("control seeds and the transport reset", () => {
+  const ownerEntry = (n: number, callsign: string): SessionSummaryBody["roster"][number] => ({
+    checkInId: uuid(n),
+    callsign,
+    addedAt: "2026-07-16T00:00:01Z",
+    addedBy: uuid(200),
+    source: "staff",
+    staying: "in-and-out",
+    precedence: "routine",
+    worked: false,
+    outcome: "none",
+    attempts: 0,
+    outcomeHistory: [],
+    version: 1,
+    corrections: [],
+  });
+  const rosterIds = (store: ReturnType<typeof createSessionStore>): string[] =>
+    store.getState().session.roster.map((entry) => entry.checkInId);
+  const FUTURE = "2999-01-01T00:00:00Z";
+
+  it("an older control response changes nothing, so a check-in folded after it survives", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 10, viewerRole: "owner" }));
+    store.getState().applyEvent(checkinEvent(11, 42, "W1AW", 8));
+    store.getState().addPending(uuid(9), "K2ABC");
+    store.getState().applyLock({ checkInId: uuid(42), holderCallsign: "W2BCD", expiresAt: FUTURE });
+    store.getState().setViaStamp({ kind: "connection", connectionId: hfWay().id });
+    const before = store.getState();
+
+    // The older response no longer lists the stamped connection: an inert seed
+    // must not judge the stamp against it.
+    store
+      .getState()
+      .seedFromSnapshot(summary({ latestSeq: 10, viewerRole: "logger", connections: [] }));
+
+    const after = store.getState();
+    // The same state object, not an equal copy: a copy would wake every subscriber.
+    expect(after).toBe(before);
+    expect(rosterIds(store)).toEqual([uuid(42)]);
+    expect(after.session.lastSeq).toBe(11);
+    expect(after.session).toBe(before.session);
+    expect(after.meta).toBe(before.meta);
+    expect(after.next).toBe(before.next);
+    expect(after.pending).toBe(before.pending);
+    expect(after.locks).toBe(before.locks);
+    expect(after.viaStamp).toEqual({ kind: "connection", connectionId: hfWay().id });
+    expect(after.echoed.get(uuid(8))).toBe(uuid(42));
+  });
+
+  it("a control response at the fold's own seq applies, which is how a role change reaches meta", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 5, viewerRole: "owner" }));
+
+    store
+      .getState()
+      .seedFromSnapshot(summary({ latestSeq: 5, viewerRole: "logger", roster: [ownerEntry(7, "N0CALL")] }));
+
+    expect(store.getState().meta?.viewerRole).toBe("logger");
+    expect(rosterIds(store)).toEqual([uuid(7)]);
+  });
+
+  it("a newer control response replaces the fold", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 5 }));
+
+    store.getState().seedFromSnapshot(summary({ latestSeq: 7, roster: [ownerEntry(7, "N0CALL")] }));
+
+    expect(store.getState().session.lastSeq).toBe(7);
+    expect(rosterIds(store)).toEqual([uuid(7)]);
+  });
+
+  it("a delta a newer control response already covers folds nothing", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 5 }));
+    store.getState().seedFromSnapshot(summary({ latestSeq: 7, roster: [ownerEntry(7, "N0CALL")] }));
+    const seeded = store.getState().session;
+
+    store.getState().applyEvent(checkinEvent(6, 42, "W1AW"));
+    expect(store.getState().session).toBe(seeded);
+  });
+
+  it("a control seed keeps this console's pending check-in until its echo reconciles it", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().addPending(uuid(9), "K2ABC");
+
+    // The response already contains the station the echo will name.
+    store.getState().seedFromSnapshot(summary({ latestSeq: 3, roster: [ownerEntry(42, "K2ABC")] }));
+    expect(selectRoster(store.getState()).map((row) => [row.key, row.optimistic])).toEqual([
+      [uuid(42), false],
+      [uuid(9), true],
+    ]);
+
+    // The echo sits below the seeded cursor, so the fold ignores it; it still
+    // reconciles the pending row.
+    store.getState().applyEvent(checkinEvent(2, 42, "K2ABC", 9));
+    const after = store.getState();
+    expect(after.pending.size).toBe(0);
+    expect(after.session.lastSeq).toBe(3);
+    expect(selectRoster(after).map((row) => [row.key, row.optimistic])).toEqual([
+      [uuid(42), false],
+    ]);
+    // The bar confirms its own check-in from this record, so an echo the fold
+    // ignores must still be recorded.
+    expect(after.echoed.get(uuid(9))).toBe(uuid(42));
+  });
+
+  it("a catch-up echo below a control seed's cursor still reconciles this console's check-in", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().addPending(uuid(9), "K2ABC");
+    // A control's response lands while the reconnect's gap fetch is in flight,
+    // so the gap it returns sits at or below the seeded cursor.
+    store.getState().seedFromSnapshot(summary({ latestSeq: 3, roster: [ownerEntry(42, "K2ABC")] }));
+
+    store.getState().applyCatchUp([checkinEvent(2, 42, "K2ABC", 9)]);
+
+    const after = store.getState();
+    expect(after.session.lastSeq).toBe(3);
+    expect(after.pending.size).toBe(0);
+    expect(selectRoster(after).map((row) => [row.key, row.optimistic])).toEqual([
+      [uuid(42), false],
+    ]);
+    expect(after.echoed.get(uuid(9))).toBe(uuid(42));
+  });
+
+  it("a control seed keeps another operator's edit lock", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 1, roster: [ownerEntry(42, "W1AW")] }));
+    store.getState().applyLock({ checkInId: uuid(42), holderCallsign: "W2BCD", expiresAt: FUTURE });
+
+    store.getState().seedFromSnapshot(summary({ latestSeq: 4, roster: [ownerEntry(42, "W1AW")] }));
+
+    expect(store.getState().locks.get(uuid(42))?.holderCallsign).toBe("W2BCD");
+    expect(selectRoster(store.getState())[0]?.lockedBy).toBe("W2BCD");
+  });
+
+  it("a control seed keeps the record of this console's echoed check-ins", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().applyEvent(checkinEvent(2, 42, "K2ABC", 9));
+
+    store.getState().seedFromSnapshot(summary({ latestSeq: 4, roster: [ownerEntry(42, "K2ABC")] }));
+
+    expect(store.getState().echoed.get(uuid(9))).toBe(uuid(42));
+  });
+
+  it("the transport reset applies a snapshot below the fold (the stale-cursor recovery)", () => {
+    const store = createSessionStore();
+    store
+      .getState()
+      .resetFromSnapshot(summary({ latestSeq: 20, viewerRole: "owner", roster: [ownerEntry(42, "W1AW")] }));
+
+    store
+      .getState()
+      .resetFromSnapshot(summary({ latestSeq: 5, viewerRole: "logger", roster: [ownerEntry(7, "N0CALL")] }));
+
+    expect(store.getState().session.lastSeq).toBe(5);
+    expect(rosterIds(store)).toEqual([uuid(7)]);
+    expect(store.getState().meta?.viewerRole).toBe("logger");
+  });
+
+  it("the transport reset clears pending check-ins and edit locks", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 1, roster: [ownerEntry(42, "W1AW")] }));
+    store.getState().addPending(uuid(9), "K2ABC");
+    store.getState().applyLock({ checkInId: uuid(42), holderCallsign: "W2BCD", expiresAt: FUTURE });
+
+    store.getState().resetFromSnapshot(summary({ latestSeq: 5, roster: [ownerEntry(42, "W1AW")] }));
+
+    const after = store.getState();
+    expect(after.pending.size).toBe(0);
+    expect(after.locks.size).toBe(0);
+    expect(selectRoster(after).map((row) => [row.optimistic, row.lockedBy])).toEqual([
+      [false, null],
+    ]);
+  });
+
+  it("the transport reset keeps the echo record and a still-listed way-in stamp", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().applyEvent(checkinEvent(2, 42, "K2ABC", 9));
+    store.getState().setViaStamp({ kind: "connection", connectionId: hfWay().id });
+
+    store.getState().resetFromSnapshot(summary({ latestSeq: 5, roster: [ownerEntry(42, "K2ABC")] }));
+
+    expect(store.getState().echoed.get(uuid(9))).toBe(uuid(42));
+    expect(store.getState().viaStamp).toEqual({ kind: "connection", connectionId: hfWay().id });
+  });
+
+  it("the transport reset drops a way-in stamp whose connection the snapshot no longer lists", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 1 }));
+    store.getState().setViaStamp({ kind: "connection", connectionId: hfWay().id });
+
+    store
+      .getState()
+      .resetFromSnapshot(summary({ latestSeq: 5, connections: [{ ...hfWay(), id: uuid(0x99) }] }));
+
+    expect(store.getState().viaStamp).toBeNull();
+  });
+
+  it("a control seed never moves the next station backwards", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 10 }));
+    store.getState().applyNext({ type: "next", seq: 12, next: uuid(1), roundComplete: false });
+
+    // Newer than the fold, older than the held frame: the fold moves, `next` does not.
+    store.getState().seedFromSnapshot(summary({ latestSeq: 11, next: uuid(2) }));
+
+    expect(store.getState().session.lastSeq).toBe(11);
+    expect(store.getState().next).toEqual({ seq: 12, checkInId: uuid(1), roundComplete: false });
+  });
+
+  it("a control seed takes a next station at the held frame's seq", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 10 }));
+    store.getState().applyNext({ type: "next", seq: 12, next: uuid(1), roundComplete: false });
+
+    store.getState().seedFromSnapshot(summary({ latestSeq: 12, next: uuid(3), roundComplete: true }));
+    expect(store.getState().next).toEqual({ seq: 12, checkInId: uuid(3), roundComplete: true });
+  });
+
+  it("the transport reset replaces the next station even when it is older", () => {
+    const store = createSessionStore();
+    store.getState().resetFromSnapshot(summary({ latestSeq: 10 }));
+    store.getState().applyNext({ type: "next", seq: 12, next: uuid(1), roundComplete: true });
+
+    store.getState().resetFromSnapshot(summary({ latestSeq: 11, next: uuid(2) }));
+
+    expect(store.getState().next).toEqual({ seq: 11, checkInId: uuid(2), roundComplete: false });
+  });
+});
+
+// Which path a seed takes is decided at the call site, so the call sites are
+// fenced: a control that reached for the reset would bring the rollback back.
+describe("who may reset the store", () => {
+  const sourceRoot = (): string => {
+    const testPath = expect.getState().testPath;
+    if (!testPath) {
+      throw new Error("vitest testPath unavailable — cannot locate src/");
+    }
+    return resolve(dirname(testPath), "..", "..");
+  };
+  const walk = (dir: string): readonly string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const path = join(dir, entry.name);
+      return entry.isDirectory() ? walk(path) : [path];
+    });
+  const sources = walk(sourceRoot())
+    .filter((path) => /\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path))
+    .map((path) => ({ name: relative(sourceRoot(), path), text: readFileSync(path, "utf8") }));
+  const naming = (pattern: RegExp): string[] =>
+    sources.filter((file) => pattern.test(file.text)).map((file) => file.name).sort();
+
+  it("scans a non-trivial slice of the app", () => {
+    expect(sources.length).toBeGreaterThan(50);
+  });
+
+  // Any mention, not only a call: an alias (`const hard = …resetFromSnapshot`)
+  // reaches the reset without the call syntax.
+  it("only the two transport paths name the reset", () => {
+    expect(naming(/\bresetFromSnapshot\b/)).toEqual([
+      "features/session/sessionSocket.ts",
+      "features/session/sessionStore.ts",
+      "features/session/useSessionStream.ts",
+    ]);
+  });
+
+  it("the old guarded reseed helper is gone", () => {
+    expect(naming(/\breseedUnlessBehind\b/)).toEqual([]);
+  });
+});
+
+describe("the closer a seed carries", () => {
+  it("names the operator from a closed summary's closedBy", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ lifecycle: "closed", closedAt: "t", closedBy: "W2XYZ" }));
+    expect(store.getState().meta?.closer).toEqual({ kind: "operator", callsign: "W2XYZ" });
+  });
+
+  it("reads a closed summary's null closedBy as the automatic close when the summary says no operator closed it", () => {
+    const store = createSessionStore();
+    store
+      .getState()
+      .resetFromSnapshot(summary({ lifecycle: "closed", closedAt: "t", closedBy: null, closedAutomatically: true }));
+    expect(store.getState().meta?.closer).toEqual({ kind: "automatic" });
+  });
+
+  it("knows no closer when an operator closed the net but the summary cannot name them", () => {
+    // The closing account is gone, or holds no callsign: not the automatic close.
+    const store = createSessionStore();
+    store
+      .getState()
+      .seedFromSnapshot(summary({ lifecycle: "closed", closedAt: "t", closedBy: null, closedAutomatically: false }));
+    expect(store.getState().meta?.closer).toEqual({ kind: "unknown" });
+  });
+
+  it("knows no closer from a closed summary whose closedBy is null and which carries no automatic flag", () => {
+    // Only the server's own `true` makes the claim; an older server sends no flag.
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ lifecycle: "closed", closedAt: "t", closedBy: null }));
+    expect(store.getState().meta?.closer).toEqual({ kind: "unknown" });
+  });
+
+  it("names the operator whatever the automatic flag says", () => {
+    const store = createSessionStore();
+    store
+      .getState()
+      .seedFromSnapshot(summary({ lifecycle: "closed", closedAt: "t", closedBy: "W2XYZ", closedAutomatically: false }));
+    expect(store.getState().meta?.closer).toEqual({ kind: "operator", callsign: "W2XYZ" });
+  });
+
+  it("knows no closer from a live summary, whose closedBy is null", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ lifecycle: "closed", closedAt: "t", closedBy: "W2XYZ" }));
+    store.getState().resetFromSnapshot(summary({ lifecycle: "live", closedBy: null }));
+    expect(store.getState().meta?.closer).toEqual({ kind: "unknown" });
+  });
+
+  it("knows no closer from a closed summary that does not carry the key", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ lifecycle: "closed", closedAt: "t" }));
+    expect(store.getState().meta?.closer).toEqual({ kind: "unknown" });
+  });
+
+  it("does not fold the closer from the session.closed event", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot(summary({ lifecycle: "live", latestSeq: 3 }));
+    store.getState().applyEvent({ seq: 4, kind: "session.closed", actorId: "x", at: "t", payload: {} } as Parameters<
+      ReturnType<typeof store.getState>["applyEvent"]
+    >[0]);
+    expect(store.getState().session.lifecycle).toBe("closed");
+    expect(store.getState().meta?.closer).toEqual({ kind: "unknown" });
   });
 });

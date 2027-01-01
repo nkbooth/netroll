@@ -6,7 +6,7 @@ import { tokens } from "../../ui/tokens/tokens";
 import { ROSTER_CELL_BASIS } from "./RosterEntry";
 
 /**
- * The uppercase column-head strip above a roster (the mock's `.rhead`). Which
+ * The column-head strip above a roster (the mock's `.rhead`). Which
  * heads render is driven by the same flags the surface passes to its
  * `RosterEntry` rows, so the strip never labels a column the rows omit — and,
  * equally, never omits a label for a column the rows show. Widening the
@@ -51,10 +51,8 @@ const stripStyle: CSSProperties = {
   gap: "var(--space-3)",
   padding: "var(--space-2) 0",
   borderBottom: "1px solid var(--border)",
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
   flexWrap: "wrap",
 };

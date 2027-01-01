@@ -242,7 +242,7 @@ export function connectionLabel(connection: NetConnection): string {
 }
 
 /** The one fact that tells this connection apart from another of its kind. */
-function identifyingFact(connection: NetConnection): string | null {
+export function identifyingFact(connection: NetConnection): string | null {
   if (RF_KINDS.has(connection.kind)) {
     return connection.plannedFrequencyHz === null
       ? null

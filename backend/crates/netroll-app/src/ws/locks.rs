@@ -7,7 +7,7 @@
 //! version CAS — the lock is advisory. Expiry is by the injected clock.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use uuid::Uuid;
 
@@ -45,7 +45,7 @@ pub enum AcquireOutcome {
 
 /// In-memory registry of per-session, per-check-in soft-lock leases.
 ///
-/// Held in `AppState` as an `Arc<SessionLocks>`. The `std::sync::Mutex` is only
+/// Held in `LiveState` as an `Arc<SessionLocks>`. The `std::sync::Mutex` is only
 /// ever held for the momentary get-or-create / expiry-check — never across an
 /// `.await` — so a synchronous std mutex (not a tokio mutex) is correct, exactly
 /// as in [`super::hub::SessionHub`].
@@ -64,7 +64,8 @@ impl SessionLocks {
     /// Acquires — or, if the caller already holds it, RENEWS (slides the TTL) —
     /// the lease on `(session_id, check_in_id)`. Refuses with [`AcquireOutcome::Held`]
     /// only when a DIFFERENT account holds a still-VALID (unexpired) lease. An
-    /// expired lease is silently reclaimable by anyone (lazy expiry).
+    /// expired lease is silently reclaimable by anyone. Every call, refused
+    /// ones included, first drops the expired leases of every session.
     pub fn acquire(
         &self,
         session_id: Uuid,
@@ -73,10 +74,16 @@ impl SessionLocks {
         holder_callsign: &str,
         now_millis: u64,
     ) -> AcquireOutcome {
-        let mut leases = self
-            .leases
-            .lock()
-            .expect("session locks mutex is not poisoned");
+        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        // A lease nobody releases (its holder had no socket to drop) would
+        // otherwise keep its session's map for the life of the process, and an
+        // abandoned session never sees another acquire of its own. Each
+        // session holds a handful of leases, so sweeping every session is
+        // cheap under this lock.
+        leases.retain(|_, per_session| {
+            per_session.retain(|_, lease| lease.expires_at_millis > now_millis);
+            !per_session.is_empty()
+        });
         let per_session = leases.entry(session_id).or_default();
         if let Some(existing) = per_session.get(&check_in_id)
             && existing.expires_at_millis > now_millis
@@ -111,16 +118,16 @@ impl SessionLocks {
         account_id: Uuid,
         now_millis: u64,
     ) -> bool {
-        let mut leases = self
-            .leases
-            .lock()
-            .expect("session locks mutex is not poisoned");
+        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(per_session) = leases.get_mut(&session_id)
             && let Some(existing) = per_session.get(&check_in_id)
             && (existing.holder_account_id == account_id
                 || existing.expires_at_millis <= now_millis)
         {
             per_session.remove(&check_in_id);
+            if per_session.is_empty() {
+                leases.remove(&session_id);
+            }
             return true;
         }
         false
@@ -136,10 +143,7 @@ impl SessionLocks {
     /// holder-null `lock` frame per returned id. Foreign-held leases are
     /// untouched; a holder with no leases returns an empty vec (idempotent).
     pub fn release_all_for_holder(&self, session_id: Uuid, account_id: Uuid) -> Vec<Uuid> {
-        let mut leases = self
-            .leases
-            .lock()
-            .expect("session locks mutex is not poisoned");
+        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(per_session) = leases.get_mut(&session_id) else {
             return Vec::new();
         };
@@ -150,6 +154,9 @@ impl SessionLocks {
             .collect();
         for check_in_id in &freed {
             per_session.remove(check_in_id);
+        }
+        if per_session.is_empty() {
+            leases.remove(&session_id);
         }
         freed
     }
@@ -162,10 +169,7 @@ impl SessionLocks {
         check_in_id: Uuid,
         now_millis: u64,
     ) -> Option<(Uuid, String)> {
-        let leases = self
-            .leases
-            .lock()
-            .expect("session locks mutex is not poisoned");
+        let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         leases
             .get(&session_id)
             .and_then(|per_session| per_session.get(&check_in_id))
@@ -301,6 +305,236 @@ mod tests {
         assert_eq!(locks.holder(s, c1, 2_000), None);
         assert_eq!(locks.holder(s, c2, 2_000), None);
         assert_eq!(locks.holder(s, c3, 2_000), Some((b, "W2BCD".to_owned())));
+    }
+
+    fn holds_session(locks: &SessionLocks, session: Uuid) -> bool {
+        locks
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&session)
+    }
+
+    #[test]
+    fn releasing_a_sessions_last_lease_removes_its_map() {
+        let (s, c, a, _b) = ids();
+        let locks = SessionLocks::new();
+        locks.acquire(s, c, a, "W1AW", 1_000);
+        assert!(holds_session(&locks, s), "arranged: the acquire made one");
+
+        assert!(locks.release(s, c, a, 2_000));
+
+        assert!(
+            !holds_session(&locks, s),
+            "an emptied session leaves no entry behind"
+        );
+    }
+
+    #[test]
+    fn releasing_one_of_two_leases_keeps_the_session_and_the_other_lease() {
+        let (s, c, a, b) = ids();
+        let other = Uuid::from_u128(3);
+        let locks = SessionLocks::new();
+        locks.acquire(s, c, a, "W1AW", 1_000);
+        locks.acquire(s, other, b, "W2BCD", 1_000);
+
+        assert!(locks.release(s, c, a, 2_000));
+
+        assert!(
+            holds_session(&locks, s),
+            "a lease remains, so the entry stays"
+        );
+        assert_eq!(locks.holder(s, other, 2_000), Some((b, "W2BCD".to_owned())));
+    }
+
+    #[test]
+    fn releasing_a_holders_every_lease_removes_an_emptied_sessions_map() {
+        let (s, c, a, _b) = ids();
+        let locks = SessionLocks::new();
+        locks.acquire(s, c, a, "W1AW", 1_000);
+        locks.acquire(s, Uuid::from_u128(3), a, "W1AW", 1_000);
+
+        assert_eq!(locks.release_all_for_holder(s, a).len(), 2);
+
+        assert!(
+            !holds_session(&locks, s),
+            "a disconnect that empties the session leaves no entry behind"
+        );
+    }
+
+    #[test]
+    fn releasing_a_holders_leases_keeps_a_session_another_operator_still_holds() {
+        let (s, c, a, b) = ids();
+        let locks = SessionLocks::new();
+        locks.acquire(s, c, a, "W1AW", 1_000);
+        locks.acquire(s, Uuid::from_u128(3), b, "W2BCD", 1_000);
+
+        assert_eq!(locks.release_all_for_holder(s, a), vec![c]);
+
+        assert!(holds_session(&locks, s), "B's lease keeps the entry");
+    }
+
+    fn leases_held(locks: &SessionLocks, session: Uuid) -> usize {
+        locks
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session)
+            .map_or(0, HashMap::len)
+    }
+
+    #[test]
+    fn an_acquire_drops_another_sessions_map_once_its_only_lease_expired() {
+        let (abandoned, c, a, b) = ids();
+        let busy = Uuid::from_u128(20);
+        let locks = SessionLocks::new();
+        locks.acquire(abandoned, c, a, "W1AW", 1_000);
+
+        locks.acquire(busy, c, b, "W2BCD", 1_000 + LOCK_TTL_MILLIS);
+
+        assert!(
+            !holds_session(&locks, abandoned),
+            "a lease nobody released does not keep its session's map past its expiry"
+        );
+        assert!(holds_session(&locks, busy), "the acquiring session is kept");
+    }
+
+    #[test]
+    fn an_acquire_drops_its_own_sessions_expired_leases_and_keeps_the_valid_ones() {
+        let (s, stale, a, b) = ids();
+        let valid = Uuid::from_u128(3);
+        let fresh = Uuid::from_u128(4);
+        let locks = SessionLocks::new();
+        locks.acquire(s, stale, a, "W1AW", 1_000);
+        locks.acquire(s, valid, b, "W2BCD", 10_000);
+        let now = 1_000 + LOCK_TTL_MILLIS;
+
+        locks.acquire(s, fresh, a, "W1AW", now);
+
+        assert_eq!(
+            leases_held(&locks, s),
+            2,
+            "the expired lease is gone; the valid one and the new one remain"
+        );
+        assert_eq!(
+            locks.holder(s, valid, now),
+            Some((b, "W2BCD".to_owned())),
+            "another holder's valid lease survives the prune"
+        );
+        assert_eq!(locks.holder(s, fresh, now), Some((a, "W1AW".to_owned())));
+    }
+
+    #[test]
+    fn an_acquire_keeps_another_sessions_map_while_any_lease_in_it_is_valid() {
+        let (quiet, stale, a, b) = ids();
+        let valid = Uuid::from_u128(3);
+        let busy = Uuid::from_u128(20);
+        let locks = SessionLocks::new();
+        locks.acquire(quiet, stale, a, "W1AW", 1_000);
+        locks.acquire(quiet, valid, b, "W2BCD", 10_000);
+        let now = 1_000 + LOCK_TTL_MILLIS;
+
+        locks.acquire(busy, stale, a, "W1AW", now);
+
+        assert_eq!(
+            leases_held(&locks, quiet),
+            1,
+            "only the expired lease leaves the other session"
+        );
+        assert_eq!(
+            locks.holder(quiet, valid, now),
+            Some((b, "W2BCD".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_lease_is_pruned_at_its_expiry_instant_and_not_a_millisecond_before() {
+        let (watched, c, a, b) = ids();
+        let busy = Uuid::from_u128(20);
+        let locks = SessionLocks::new();
+        locks.acquire(watched, c, a, "W1AW", 1_000);
+        let expiry = 1_000 + LOCK_TTL_MILLIS;
+
+        locks.acquire(busy, c, b, "W2BCD", expiry - 1);
+        assert!(
+            holds_session(&locks, watched),
+            "a lease with a millisecond left is still held"
+        );
+
+        locks.acquire(busy, c, b, "W2BCD", expiry);
+        assert!(
+            !holds_session(&locks, watched),
+            "at its expiry instant the lease is no holder's, so it is pruned"
+        );
+    }
+
+    #[test]
+    fn a_refused_acquire_still_prunes_and_leaves_the_valid_holder_in_place() {
+        let (s, c, a, b) = ids();
+        let abandoned = Uuid::from_u128(20);
+        let locks = SessionLocks::new();
+        locks.acquire(abandoned, c, a, "W1AW", 1_000);
+        let expiry = 1_000 + LOCK_TTL_MILLIS;
+        locks.acquire(s, c, a, "W1AW", expiry - 1);
+        assert!(
+            holds_session(&locks, abandoned),
+            "arranged: the abandoned lease has a millisecond left"
+        );
+
+        let outcome = locks.acquire(s, c, b, "W2BCD", expiry);
+
+        assert_eq!(outcome, AcquireOutcome::Held("W1AW".to_owned()));
+        assert!(
+            !holds_session(&locks, abandoned),
+            "a refused acquire prunes as an admitted one does"
+        );
+        assert_eq!(leases_held(&locks, s), 1, "the held lease is untouched");
+    }
+
+    #[test]
+    fn a_poisoned_lock_registry_still_acquires_reads_and_releases() {
+        let (s, c, a, b) = ids();
+        let locks = SessionLocks::new();
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _held = locks.leases.lock();
+                    panic!("poisoning the mutex on purpose");
+                })
+                .join()
+        });
+        assert!(
+            locks.leases.is_poisoned(),
+            "arranged: the mutex is poisoned"
+        );
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let acquired = matches!(
+                locks.acquire(s, c, a, "W1AW", 1_000),
+                AcquireOutcome::Acquired(_)
+            );
+            let held_by_a = locks.holder(s, c, 2_000).map(|(holder, _)| holder);
+            let refused_b = locks.acquire(s, c, b, "W2BCD", 2_000);
+            let released = locks.release(s, c, a, 3_000);
+            locks.acquire(s, c, a, "W1AW", 4_000);
+            let freed = locks.release_all_for_holder(s, a);
+            (acquired, held_by_a, refused_b, released, freed)
+        }));
+
+        assert!(
+            outcome.is_ok(),
+            "one panic under the registry's lock must not stop every later lock call"
+        );
+        assert_eq!(
+            outcome.ok(),
+            Some((
+                true,
+                Some(a),
+                AcquireOutcome::Held("W1AW".to_owned()),
+                true,
+                vec![c]
+            ))
+        );
     }
 
     #[test]

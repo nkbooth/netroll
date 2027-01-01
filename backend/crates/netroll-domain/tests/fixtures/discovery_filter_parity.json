@@ -1,0 +1,1435 @@
+[
+  {
+    "case": "no filter lists every net",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000010000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {},
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "title substring, case-folded",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000020000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "fixture"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "title substring that is not in the title",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000030000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "Sunday"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "surrounding spaces in q are trimmed before matching",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000040000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "  Fixture Net  "
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "dotted capital I folds to a plain i, as Postgres lower() does",
+    "net": {
+      "title": "İstanbul Evening Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000050000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "istanbul"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "dotted capital I does not fold to i plus a combining dot",
+    "net": {
+      "title": "İstanbul Evening Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000060000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "i̇stanbul"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "word-final capital sigma folds to a medial sigma",
+    "net": {
+      "title": "ΟΔΟΣ Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000070000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "οδοσ"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "word-final capital sigma does not fold to a final sigma",
+    "net": {
+      "title": "ΟΔΟΣ Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000080000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "οδος"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "accented letters fold",
+    "net": {
+      "title": "Café Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000090000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "CAFÉ"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "no full case folding: sharp s is not ss",
+    "net": {
+      "title": "Straße Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000100000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "STRASSE"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "a percent sign matches only a literal percent",
+    "net": {
+      "title": "100% Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000110000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "100%"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "a percent sign is not a wildcard",
+    "net": {
+      "title": "1000 Watt Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000120000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "10%"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "an underscore matches only a literal underscore",
+    "net": {
+      "title": "A_B Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000130000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "a_b"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "an underscore is not a single-character wildcard",
+    "net": {
+      "title": "AXB Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000140000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "a_b"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "a backslash matches only a literal backslash",
+    "net": {
+      "title": "C\\D Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000150000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "c\\d"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "a backslash is not an escape",
+    "net": {
+      "title": "CD Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000160000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "c\\d"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "band on the only connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000170000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "band": "20m"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000170000"
+  },
+  {
+    "case": "band no connection carries",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000180000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "band": "40m"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "band on a non-first connection names that connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000190000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000190001",
+          "position": 1,
+          "kind": "repeater",
+          "plannedFrequencyHz": 146940000,
+          "band": "2m",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        }
+      ]
+    },
+    "filter": {
+      "band": "2m"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000190001"
+  },
+  {
+    "case": "band filter on a net with no RF connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000200000",
+          "position": 0,
+          "kind": "echolink",
+          "node": "12345"
+        }
+      ]
+    },
+    "filter": {
+      "band": "20m"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "mode on the only connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000210000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "mode": "ssb"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000210000"
+  },
+  {
+    "case": "mode no connection carries",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000220000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "mode": "cw"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "two connections match, the lower position is named",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000230000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000230001",
+          "position": 1,
+          "kind": "repeater",
+          "plannedFrequencyHz": 146940000,
+          "band": "2m",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000230002",
+          "position": 2,
+          "kind": "repeater",
+          "plannedFrequencyHz": 446000000,
+          "band": "70cm",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        }
+      ]
+    },
+    "filter": {
+      "mode": "fm"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000230001"
+  },
+  {
+    "case": "band and mode on one connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000240000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000240001",
+          "position": 1,
+          "kind": "repeater",
+          "plannedFrequencyHz": 146940000,
+          "band": "2m",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        }
+      ]
+    },
+    "filter": {
+      "band": "2m",
+      "mode": "fm"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000240001"
+  },
+  {
+    "case": "band and mode split across two connections",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000250000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000250001",
+          "position": 1,
+          "kind": "repeater",
+          "plannedFrequencyHz": 146940000,
+          "band": "2m",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        }
+      ]
+    },
+    "filter": {
+      "band": "2m",
+      "mode": "ssb"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "kind on a non-first connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000260000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000260001",
+          "position": 1,
+          "kind": "echolink",
+          "node": "12345"
+        }
+      ]
+    },
+    "filter": {
+      "kind": "echolink"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000260001"
+  },
+  {
+    "case": "kind no connection is",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000270000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000270001",
+          "position": 1,
+          "kind": "echolink",
+          "node": "12345"
+        }
+      ]
+    },
+    "filter": {
+      "kind": "dmr"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "kind and band on one connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000280000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000280001",
+          "position": 1,
+          "kind": "repeater",
+          "plannedFrequencyHz": 146940000,
+          "band": "2m",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        }
+      ]
+    },
+    "filter": {
+      "kind": "repeater",
+      "band": "2m"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000280001"
+  },
+  {
+    "case": "kind and band split across two connections",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000290000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000290001",
+          "position": 1,
+          "kind": "echolink",
+          "node": "12345"
+        }
+      ]
+    },
+    "filter": {
+      "kind": "echolink",
+      "band": "20m"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "kind on a DMR talkgroup",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000300000",
+          "position": 0,
+          "kind": "dmr",
+          "talkgroup": "3109",
+          "network": "BrandMeister"
+        }
+      ]
+    },
+    "filter": {
+      "kind": "dmr"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000300000"
+  },
+  {
+    "case": "a connection filter beside a title filter still names the connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000310000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "q": "fixture",
+      "band": "20m"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000310000"
+  },
+  {
+    "case": "a non-connection filter names no connection",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000320000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "country": "USA",
+      "category": "traffic"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "country equality, case-folded",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000330000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "country": "usa"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "country is equality, not substring",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000340000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "country": "US"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "country on a net that has none",
+    "net": {
+      "title": "Fixture Net",
+      "country": null,
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000350000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "country": "USA"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "country: dotted capital I folds to a plain i",
+    "net": {
+      "title": "Fixture Net",
+      "country": "TÜRKİYE",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000360000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "country": "türkiye"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "country: dotted capital I does not fold to i plus a combining dot",
+    "net": {
+      "title": "Fixture Net",
+      "country": "TÜRKİYE",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000370000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "country": "türki̇ye"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "state equality, case-folded",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000380000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "state": "ct"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "state that differs",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000390000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "state": "MA"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "state on a net that has none",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": null,
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000400000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "state": "CT"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "state: word-final capital sigma folds to a medial sigma",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "ΚΟΡΙΝΘΟΣ",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000410000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "state": "κορινθοσ"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "state: word-final capital sigma does not fold to a final sigma",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "ΚΟΡΙΝΘΟΣ",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000420000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "state": "κορινθος"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "grid equality, case-folded",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000430000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "grid": "fn31PR"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "grid is equality, not prefix",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000440000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "grid": "FN31"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "grid on a net that has none",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": null,
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000450000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "grid": "FN31pr"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "category equality",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000460000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "category": "traffic"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "category that differs",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000470000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "category": "ares-races"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "type equality",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "roll-call",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000480000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "type": "roll-call"
+    },
+    "matches": true,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "type that differs",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000490000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        }
+      ]
+    },
+    "filter": {
+      "type": "roll-call"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  },
+  {
+    "case": "every filter applied and satisfied",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000500000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000500001",
+          "position": 1,
+          "kind": "repeater",
+          "plannedFrequencyHz": 146940000,
+          "band": "2m",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        }
+      ]
+    },
+    "filter": {
+      "q": "fixture",
+      "band": "2m",
+      "mode": "fm",
+      "kind": "repeater",
+      "country": "usa",
+      "state": "ct",
+      "grid": "fn31pr",
+      "category": "traffic",
+      "type": "open"
+    },
+    "matches": true,
+    "matchedConnectionId": "00000000-0000-7000-8000-000000500001"
+  },
+  {
+    "case": "every filter applied, one fails",
+    "net": {
+      "title": "Fixture Net",
+      "country": "USA",
+      "state": "CT",
+      "grid": "FN31pr",
+      "category": "traffic",
+      "type": "open",
+      "connections": [
+        {
+          "id": "00000000-0000-7000-8000-000000510000",
+          "position": 0,
+          "kind": "hf",
+          "plannedFrequencyHz": 14230000,
+          "band": "20m",
+          "mode": "ssb"
+        },
+        {
+          "id": "00000000-0000-7000-8000-000000510001",
+          "position": 1,
+          "kind": "repeater",
+          "plannedFrequencyHz": 146940000,
+          "band": "2m",
+          "mode": "fm",
+          "repeaterOffsetHz": -600000
+        }
+      ]
+    },
+    "filter": {
+      "q": "fixture",
+      "band": "2m",
+      "mode": "fm",
+      "kind": "repeater",
+      "country": "usa",
+      "state": "ma",
+      "grid": "fn31pr",
+      "category": "traffic",
+      "type": "open"
+    },
+    "matches": false,
+    "matchedConnectionId": null
+  }
+]

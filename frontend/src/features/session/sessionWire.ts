@@ -19,7 +19,7 @@
  * UTC strings on the wire, even though the domain stores epoch millis. The kind
  * (4) and lifecycle (3) tokens are additive-only server contracts.
  *
- * [protocol.rs:29-85; net_sessions.rs:76-105; session_events.rs:39-63;
+ * [protocol.rs:29-85; http/net_sessions/views.rs; session_events.rs:39-63;
  * pg/net_sessions.rs DefinitionSnapshot]
  */
 
@@ -34,6 +34,7 @@ export type SessionEventKind =
   | "checkin.updated"
   | "checkin.removed"
   | "roster.reordered"
+  | "roster.arranged"
   | "station.worked-set"
   | "session.note-set"
   | "roster.order-mode-set"
@@ -41,7 +42,11 @@ export type SessionEventKind =
   | "ncs.stalled"
   | "ncs.resumed"
   | "control.handed-off"
-  | "station.blocked";
+  | "station.blocked"
+  | "station.outcome-set"
+  | "cursor.moved"
+  | "round.started"
+  | "checkin.enriched";
 
 /** The three projected lifecycle tokens (`net_sessions.lifecycle`). */
 export type SessionLifecycle = "scheduled" | "live" | "closed";
@@ -110,6 +115,8 @@ export type CheckInSource = "staff" | "self";
 export interface SessionStartedPayload {
   readonly definitionId: string;
   readonly definitionVersion: number;
+  /** The starter's callsign, stored at start; owner wire only, omitted when none. */
+  readonly ncsCallsign?: string;
 }
 
 /**
@@ -133,6 +140,8 @@ export interface CheckinAddedPayload {
   readonly checkInId: string;
   readonly callsign: string;
   readonly clientEventId?: string;
+  /** The logging operator's callsign on a staff add; owner payload only, omitted when unknown. */
+  readonly addedByCallsign?: string;
   /**
    * The mode-shaped signal report. OMITTED when absent (the
    * `skip_serializing_if` wire rule, like `clientEventId`) → `?: string`.
@@ -239,6 +248,30 @@ export interface CheckinRemovedPayload {
 }
 
 /**
+ * Where an autofill answer came from — the TS mirror of the Rust
+ * `EnrichmentSource` kebab tokens, shared by the autofill preview's `source`
+ * and the `checkin.enriched` payload. Additive-only server contract.
+ */
+export type EnrichmentSource = "profile" | "roster-memory" | "qrz" | "hamcall";
+
+/**
+ * `checkin.enriched` payload — a callbook answer that arrived after the
+ * check-in committed. The server carries only the values that fill a field the
+ * entry did not hold at the write; the fold fills each only while the entry's
+ * own is still empty. Every fill is OMITTED when absent, and the PUBLIC wire
+ * redacts them all to `{checkInId}` (they are operator-identifying, as on the
+ * add and update deltas), so each is optional here; `source` is optional for
+ * the same reason.
+ */
+export interface CheckinEnrichedPayload {
+  readonly checkInId: string;
+  readonly name?: string;
+  readonly location?: string;
+  readonly grid?: string;
+  readonly source?: EnrichmentSource;
+}
+
+/**
  * `station.worked-set` payload — the single working-cursor
  * target, or `null` to clear it. `checkInId` is PRESENT valued `null` on a clear
  * (NOT omitted). This is public radio data: the SAME shape crosses the
@@ -246,6 +279,50 @@ export interface CheckinRemovedPayload {
  */
 export interface StationWorkedSetPayload {
   readonly checkInId: string | null;
+}
+
+/**
+ * A station's outcome this round on the wire: the `station.outcome-set` payload's
+ * tokens, which the owner roster body reuses so the browser parses one
+ * vocabulary. `none` means not called this round.
+ */
+export type StationOutcomeToken = "worked" | "no-answer" | "none";
+
+/** One earlier round's outcome on the owner roster body. */
+export interface OutcomeHistoryItemWire {
+  readonly round: number;
+  readonly outcome: StationOutcomeToken;
+  readonly attempts: number;
+}
+
+/**
+ * `station.outcome-set` payload — one entry's outcome this round, set
+ * absolutely; `attempts` is always present on the owner wire and is 0 unless the
+ * outcome is `no-answer`. The PUBLIC wire redacts the whole payload to `{}`
+ * (outcomes are staff-console data), so every field is OPTIONAL here.
+ */
+export interface StationOutcomeSetPayload {
+  readonly checkInId?: string;
+  readonly outcome?: StationOutcomeToken;
+  readonly attempts?: number;
+}
+
+/**
+ * `cursor.moved` payload — the working-cursor target, or `null` to clear it,
+ * PRESENT valued `null` on a clear. Unlike `station.worked-set` it marks no
+ * station. Public radio data: the same shape crosses the public wire.
+ */
+export interface CursorMovedPayload {
+  readonly checkInId: string | null;
+}
+
+/**
+ * `round.started` payload — the round that starts, 1-indexed (the first
+ * explicit one is 2). The PUBLIC wire redacts it to `{}` (outcomes and their
+ * history are staff-console data), so the field is OPTIONAL here.
+ */
+export interface RoundStartedPayload {
+  readonly round?: number;
 }
 
 /**
@@ -265,6 +342,18 @@ export interface SessionNoteSetPayload {
  */
 export interface RosterReorderedPayload {
   readonly order: readonly string[];
+}
+
+/**
+ * `roster.arranged` payload — the explicit base order, as `roster.reordered`
+ * carries it, and who chose it: `true` when net control arranged the roster,
+ * `false` for the precedence order, which clears an arrangement. The public wire
+ * omits `arranged` (an NCS fact the public page has no reader for), so it is
+ * optional here and an absent value leaves the state's flag alone.
+ */
+export interface RosterArrangedPayload {
+  readonly order: readonly string[];
+  readonly arranged?: boolean;
 }
 
 /**
@@ -317,16 +406,46 @@ export interface CheckinRemovedEvent extends WireEventEnvelope {
   readonly payload: CheckinRemovedPayload;
 }
 
+/** A `checkin.enriched` delta: server-minted, so it never carries `actorId`. */
+export interface CheckinEnrichedEvent extends WireEventEnvelope {
+  readonly kind: "checkin.enriched";
+  readonly payload: CheckinEnrichedPayload;
+}
+
 /** A `roster.reordered` delta. */
 export interface RosterReorderedEvent extends WireEventEnvelope {
   readonly kind: "roster.reordered";
   readonly payload: RosterReorderedPayload;
 }
 
+/** A `roster.arranged` delta. */
+export interface RosterArrangedEvent extends WireEventEnvelope {
+  readonly kind: "roster.arranged";
+  readonly payload: RosterArrangedPayload;
+}
+
 /** A `station.worked-set` delta. */
 export interface StationWorkedSetEvent extends WireEventEnvelope {
   readonly kind: "station.worked-set";
   readonly payload: StationWorkedSetPayload;
+}
+
+/** A `station.outcome-set` delta. */
+export interface StationOutcomeSetEvent extends WireEventEnvelope {
+  readonly kind: "station.outcome-set";
+  readonly payload: StationOutcomeSetPayload;
+}
+
+/** A `cursor.moved` delta. */
+export interface CursorMovedEvent extends WireEventEnvelope {
+  readonly kind: "cursor.moved";
+  readonly payload: CursorMovedPayload;
+}
+
+/** A `round.started` delta. */
+export interface RoundStartedEvent extends WireEventEnvelope {
+  readonly kind: "round.started";
+  readonly payload: RoundStartedPayload;
 }
 
 /** A `session.note-set` delta. */
@@ -356,6 +475,8 @@ export interface SessionClosedEvent extends WireEventEnvelope {
  */
 export interface ControlHandedOffPayload {
   readonly newNcsAccountId?: string;
+  /** The new net control's callsign, stored at hand-off or claim; owner wire only. */
+  readonly newNcsCallsign?: string;
 }
 
 /** `ncs.stalled` event — a payload-free control transition (the fact IS the
@@ -409,6 +530,7 @@ export type WireEvent =
   | CheckinUpdatedEvent
   | CheckinRemovedEvent
   | RosterReorderedEvent
+  | RosterArrangedEvent
   | StationWorkedSetEvent
   | SessionNoteSetEvent
   | RosterOrderModeSetEvent
@@ -416,7 +538,11 @@ export type WireEvent =
   | NcsStalledEvent
   | NcsResumedEvent
   | ControlHandedOffEvent
-  | StationBlockedEvent;
+  | StationBlockedEvent
+  | StationOutcomeSetEvent
+  | CursorMovedEvent
+  | RoundStartedEvent
+  | CheckinEnrichedEvent;
 
 /**
  * The wire form of a derived field correction — the amber
@@ -448,6 +574,8 @@ export interface RosterEntryBody {
   readonly callsign: string;
   readonly addedAt: string;
   readonly addedBy: string | null;
+  /** The logging operator's callsign on a staff-entered row; owner roster only, omitted when unknown. */
+  readonly addedByCallsign?: string;
   /** Who created this entry — `staff`/`self`. Always projected
    * by the fold (defaults `staff`), so a required wire field on the owner body. */
   readonly source: CheckInSource;
@@ -480,9 +608,16 @@ export interface RosterEntryBody {
    * counterpart, and adding one there would publish a third-party callsign on an
    * unauthenticated page. */
   readonly relayedBy?: string;
-  /** Whether the working cursor has left this entry — always
-   * projected by the fold (defaults `false`), so a required wire field. */
+  /** Whether the station was worked in any round — DERIVED by the server,
+   * always projected, so a required wire field. Owner-console only. */
   readonly worked: boolean;
+  /** This round's outcome token; `none` until the station is called. */
+  readonly outcome: StationOutcomeToken;
+  /** No-answers this round; 0 unless `outcome` is `no-answer`. */
+  readonly attempts: number;
+  /** Earlier rounds' outcomes, oldest first, in `outcome`'s vocabulary (never
+   * `none`). Owner-console only. */
+  readonly outcomeHistory: readonly OutcomeHistoryItemWire[];
   /** The fold-derived CAS version the modal sends back as `expectedVersion`. */
   readonly version: number;
   /** The derived per-field corrections for the amber annotations. */
@@ -550,9 +685,9 @@ export interface SessionSummaryBody {
   readonly netNote: string | null;
   /**
    * The standing roster ordering mode. On BOTH the owner summary
-   * and the public view — the public page's your-turn selector
-   * needs it, though the public page still renders neither the toggle nor the
-   * collapse and follows the shared ORDER automatically. Modeled optional
+   * and the public view, where it names an order the viewer already sees; the
+   * public page renders neither the toggle nor the collapse and follows the
+   * order the snapshot and each `next` frame give it. Modeled optional
    * because a TS type catches nothing at runtime; the backend asserts the key is
    * present on both bodies. An absent value seeds the legacy `manual`.
    */
@@ -566,6 +701,18 @@ export interface SessionSummaryBody {
    */
   readonly viewerRole?: ViewerRole;
   /**
+   * The closing operator's callsign on a closed owner summary; `null` for the
+   * automatic close and for a session that is not closed. Absent from the
+   * public view.
+   */
+  readonly closedBy?: string | null;
+  /**
+   * Whether the presence monitor closed the session, with no operator acting.
+   * `false` while the session is not closed and when an operator closed it,
+   * the one `closedBy` cannot name included. Absent from the public view.
+   */
+  readonly closedAutomatically?: boolean;
+  /**
    * The projected control status: `active`/`stalled`. Public
    * radio data — a paused net is visibly frozen — so it rides BOTH this owner
    * summary and the public view. The client derives the `net-paused` connection
@@ -578,6 +725,42 @@ export interface SessionSummaryBody {
    * optional so the shared seed accepts both shapes (public → `null`).
    */
   readonly activeNcsAccountId?: string | null;
+  /**
+   * Net control's callsign as stored when that account took control (the start
+   * or the last hand-off or claim); `null` when none was stored. Owner summary only.
+   */
+  readonly activeNcsCallsign?: string | null;
+  /**
+   * The roll call's current round, 1 before any `round.started`. OWNER summary
+   * only; modeled optional so the shared seed accepts both shapes (absent → 1).
+   */
+  readonly round?: number;
+  /**
+   * The roll seq the roll-call commands' `expectedRollSeq` is checked against.
+   * OWNER summary only; optional for the same shared seed (absent → 0).
+   */
+  readonly rollSeq?: number;
+  /**
+   * The order seq an arrangement's `expectedOrderSeq` is checked against. OWNER
+   * summary only; optional for the same shared seed (absent → 0).
+   */
+  readonly orderSeq?: number;
+  /**
+   * Whether net control chose the base order. OWNER summary only; optional for
+   * the same shared seed (absent → false).
+   */
+  readonly arranged?: boolean;
+  /**
+   * The check-in net control calls next, computed by the server and never by
+   * this client; `null` when there is none. Optional because a snapshot from
+   * before the field existed lacks it (absent → `null`).
+   */
+  readonly next?: string | null;
+  /**
+   * Everyone has been called this round and nobody is being worked. OWNER
+   * summary only; optional for the same shared seed (absent → false).
+   */
+  readonly roundComplete?: boolean;
   readonly roster: readonly RosterEntryBody[];
   readonly definition: DefinitionSnapshot;
 }
@@ -627,6 +810,11 @@ export interface PublicRosterEntry {
    * roster's `via` is the visible payoff of the epic on the public page.
    * OMITTED when absent. */
   readonly via?: ViaWire;
+  /** The entry's applied-edit count, as the owner body carries it. Crossed on
+   * 2026-11-22 so the participant's own staying toggle sends the server's
+   * version back as `expectedVersion`; before that the page counted public
+   * deltas from 1 and a reload after any edit left the toggle refused. */
+  readonly version: number;
 }
 
 /**
@@ -658,6 +846,10 @@ export interface PublicSessionSummary {
    * unlike `activeNcsAccountId` (the operator id, redacted). All viewers derive
    * `net-paused` from this. */
   readonly controlState: ControlState;
+  /** The check-in net control calls next, as the owner summary carries it; the
+   * participant page lights "You're next up" from it. `roundComplete` is not
+   * here: only the console reads it. */
+  readonly next?: string | null;
   readonly roster: readonly PublicRosterEntry[];
   readonly definition: DefinitionSnapshot;
 }
@@ -685,5 +877,34 @@ export interface LockMessage {
   readonly expiresAt: string | null;
 }
 
+/**
+ * The owner socket's `next` frame: who net control calls next after one commit.
+ * `seq` is that commit's last seq. It is NOT an event seq: it never moves the
+ * resume cursor and the frame is never folded. The store keeps the frame with
+ * the highest `seq`, so a stale one from an interleaved commit is dropped.
+ */
+export interface OwnerNextMessage {
+  readonly type: "next";
+  readonly seq: number;
+  readonly next: string | null;
+  readonly roundComplete: boolean;
+}
+
+/**
+ * The public socket's `next` frame: as the owner's, with the roster's view
+ * order instead of `roundComplete`. The public stream carries no outcomes, so
+ * this order is how the public page re-sinks a worked station between
+ * snapshots.
+ */
+export interface PublicNextMessage {
+  readonly type: "next";
+  readonly seq: number;
+  readonly next: string | null;
+  readonly viewOrder: readonly string[];
+}
+
+/** Either socket's `next` frame. */
+export type NextMessage = OwnerNextMessage | PublicNextMessage;
+
 /** A server-to-client WebSocket frame, discriminated by `type`. */
-export type ServerMessage = SnapshotMessage | EventMessage | LockMessage;
+export type ServerMessage = SnapshotMessage | EventMessage | LockMessage | NextMessage;

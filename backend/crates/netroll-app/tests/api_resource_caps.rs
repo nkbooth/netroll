@@ -2,103 +2,25 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for resource caps, the net-creation rate
 //! limiter, and bot mitigation on net creation: real router, real Postgres
-//! (testcontainers), capturing fake mailer. Asserts status codes, problem+json
+//! (a database of its own), capturing fake mailer. Asserts status codes, problem+json
 //! `type` slugs, and DB side-effects (row counts) — never message prose
 //! (house TDD rule).
 
-use std::sync::{Arc, Mutex};
+mod support;
 
-use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use netroll_app::bot_mitigation::BotMitigation;
 use netroll_app::config::resolve_bot_mitigation_secret;
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::bot_mitigation::issue_form_token;
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use netroll_app::http::rate_limit::SESSION_START_BURST;
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::{open_session, record_consent, reserve_callsign, sign_in_token};
+use support::app::{TestApp, test_app_configured};
+use support::bot_mitigation::{BOT_SECRET_RAW, human_form_token};
+use support::http::send_json;
 use tower::ServiceExt;
 
-const BOT_SECRET_RAW: &str = "test-bot-mitigation-secret";
-const BOT_SECRET_BYTES: &[u8] = b"test-bot-mitigation-secret";
-
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
 impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-
     /// Number of `net_definitions` rows (any archival state) — the witness that
     /// a rejected/dropped create wrote NO row.
     async fn net_rows(&self) -> i64 {
@@ -121,128 +43,16 @@ impl TestApp {
     }
 }
 
-async fn test_app_configured(customize: impl FnOnce(AppState) -> AppState) -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = customize(AppState::new(
-        pool.clone(),
-        mailer.clone(),
-        "http://localhost:5173".into(),
-    ));
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
 /// Signs in, consents, and reserves a callsign — the full gate net creation
 /// requires. Returns the session cookie.
 async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
     // Carry a valid human form token so the sign-in succeeds even when the
     // instance has bot mitigation enabled (ignored when disabled).
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email, "formToken": human_form_token(), "hpField": "" })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let request = json!({ "email": email, "formToken": human_form_token(), "hpField": "" });
+    let token = sign_in_token(app, request).await;
+    let (cookie, _) = open_session(app, &token).await;
+    record_consent(app, &cookie).await;
+    reserve_callsign(app, &cookie, callsign).await;
     cookie
 }
 
@@ -255,18 +65,6 @@ fn definition_json(title: &str) -> Value {
         "netCategory": "traffic",
         "netType": "open",
     })
-}
-
-/// Current wall-clock millis, matching the `SystemClock` the handler reads.
-fn wall_now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("after epoch")
-        .as_millis() as u64
-}
-
-fn human_form_token() -> String {
-    issue_form_token(BOT_SECRET_BYTES, wall_now_millis() - 5_000)
 }
 
 // ---- Max nets per user ----------------------------------------------
@@ -374,6 +172,181 @@ async fn net_creation_past_the_burst_is_a_429_with_retry_after() {
         .expect("body");
     let problem: Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(problem["type"], "/errors/rate-limited");
+}
+
+// ---- Session-start rate limiter → 429 -----------------------------------
+
+/// Creates one net as `cookie` and returns its id.
+async fn create_one_net(app: &TestApp, cookie: &str, title: &str) -> String {
+    let (status, body) = send_json(
+        app.router(),
+        "POST",
+        "/api/net-definitions",
+        Some(definition_json(title)),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    body["id"].as_str().expect("id").to_owned()
+}
+
+fn start_request(cookie: &str, definition_id: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/net-sessions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, cookie)
+        .body(Body::from(
+            json!({ "definitionId": definition_id }).to_string(),
+        ))
+        .expect("build")
+}
+
+async fn session_rows(app: &TestApp, definition_id: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM net_sessions WHERE definition_id = $1::uuid")
+        .bind(definition_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("count sessions")
+}
+
+#[tokio::test]
+async fn session_start_past_the_per_account_burst_is_a_429_with_no_row() {
+    let app = test_app_configured(|s| s).await;
+    let owner = sign_in_consent_callsign(&app, "starter@example.com", "W1STR").await;
+    let definition_id = create_one_net(&app, &owner, "Busy Net").await;
+
+    // The burst is admitted. Each run is closed so the one-live-per-definition
+    // 409 cannot be what refuses the next start.
+    for n in 0..SESSION_START_BURST {
+        let response = app
+            .router()
+            .oneshot(start_request(&owner, &definition_id))
+            .await
+            .expect("route");
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "start {n} within the burst"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        let session_id = body["id"].as_str().expect("session id");
+        let (status, _) = send_json(
+            app.router(),
+            "POST",
+            &format!("/api/net-sessions/{session_id}/close"),
+            None,
+            Some(&owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "close {n}");
+    }
+
+    // The literal boundary holds here, unlike on a fast-refill governor: one
+    // cell replenishes every 20 minutes, so none can arrive mid-test.
+    let response = app
+        .router()
+        .oneshot(start_request(&owner, &definition_id))
+        .await
+        .expect("route");
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .expect("429 must carry Retry-After")
+        .to_str()
+        .expect("ascii")
+        .parse()
+        .expect("Retry-After is whole seconds");
+    assert!(
+        (20 * 60 - 60..=20 * 60).contains(&retry_after),
+        "the wait is at most one replenish period: {retry_after}"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let problem: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(problem["type"], "/errors/rate-limited");
+    // `session_events.session_id` references `net_sessions`, so no row also
+    // means no `session.started` event.
+    assert_eq!(
+        session_rows(&app, &definition_id).await,
+        i64::from(SESSION_START_BURST),
+        "a refused start writes no session row"
+    );
+
+    // Keyed per account: another owner on the same app still starts.
+    let other = sign_in_consent_callsign(&app, "neighbour@example.com", "W1NBR").await;
+    let other_net = create_one_net(&app, &other, "Neighbour Net").await;
+    let response = app
+        .router()
+        .oneshot(start_request(&other, &other_net))
+        .await
+        .expect("route");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "a different account has its own session-start bucket"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_start_still_spends_a_cell_and_the_bucket_is_the_accounts_not_the_nets() {
+    let app = test_app_configured(|s| s).await;
+    let owner = sign_in_consent_callsign(&app, "prober@example.com", "W1PRB").await;
+    let own_net = create_one_net(&app, &owner, "Own Net").await;
+    let second_net = create_one_net(&app, &owner, "Second Net").await;
+    let stranger = sign_in_consent_callsign(&app, "stranger@example.com", "W1STG").await;
+    let strangers_net = create_one_net(&app, &stranger, "Strangers Net").await;
+    let missing_net = "018f0000-0000-7000-8000-00000000dead";
+
+    // One start of each refused kind, one admitted, then already-live refusals
+    // up to the burst. The limiter is consulted before the definition is read,
+    // so every one of them spends a cell.
+    let mut expected = vec![
+        (missing_net, StatusCode::NOT_FOUND),
+        (strangers_net.as_str(), StatusCode::FORBIDDEN),
+        (own_net.as_str(), StatusCode::CREATED),
+    ];
+    while expected.len() < SESSION_START_BURST as usize {
+        expected.push((own_net.as_str(), StatusCode::CONFLICT));
+    }
+    for (n, (definition_id, status)) in expected.iter().enumerate() {
+        let response = app
+            .router()
+            .oneshot(start_request(&owner, definition_id))
+            .await
+            .expect("route");
+        assert_eq!(response.status(), *status, "start {n} within the burst");
+    }
+
+    // A net this account has never started: a per-definition key would admit it.
+    let response = app
+        .router()
+        .oneshot(start_request(&owner, &second_net))
+        .await
+        .expect("route");
+    assert_eq!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "refused starts spent the account's cells, whichever net they named"
+    );
+    let retry_after: u64 = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .expect("429 must carry Retry-After")
+        .to_str()
+        .expect("ascii")
+        .parse()
+        .expect("whole seconds");
+    assert!(
+        (20 * 60 - 60..=20 * 60).contains(&retry_after),
+        "the hint is the limiter's own wait, one replenish period: {retry_after}"
+    );
+    assert_eq!(session_rows(&app, &second_net).await, 0);
 }
 
 // ---- Max owners per net ---------------------------------------------

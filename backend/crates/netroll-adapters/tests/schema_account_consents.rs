@@ -4,38 +4,23 @@
 //! Postgres: one consent per (account, version), FK integrity, and a NOT NULL
 //! consent timestamp.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_account(pool: &PgPool, email: &str) -> Uuid {
@@ -68,7 +53,7 @@ async fn insert_consent(
 
 #[tokio::test]
 async fn one_consent_row_per_account_and_version() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "op@example.com").await;
 
     insert_consent(&pool, account_id, "2026-07-15")
@@ -89,7 +74,7 @@ async fn one_consent_row_per_account_and_version() {
 
 #[tokio::test]
 async fn consents_require_an_existing_account() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     let orphan = insert_consent(&pool, Uuid::now_v7(), "2026-07-15").await;
 
@@ -101,7 +86,7 @@ async fn consents_require_an_existing_account() {
 
 #[tokio::test]
 async fn consented_at_is_mandatory() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "op@example.com").await;
 
     let missing_timestamp = sqlx::query(

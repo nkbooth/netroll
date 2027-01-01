@@ -25,6 +25,8 @@ Request a data export from your profile. You receive your personal data in a por
 - Your favorites
 - Delivery configurations on nets you own
 
+![The Download your data section of Profile with its Download your data link](../assets/screenshots/export-or-delete-your-data-step-1.png)
+
 The export contains your data only. Other users' data is excluded, including from sessions you
 took part in.
 
@@ -32,12 +34,16 @@ took part in.
 
 Request deletion from your profile.
 
+![The Delete account panel after the first press, offering Confirm deletion and Keep my account](../assets/screenshots/export-or-delete-your-data-step-2.png)
+
 Your account moves to a pending-deletion state and stops being usable. It is not gone yet.
 
 ### Step 3: Undelete, if you didn't mean it
 
 You have a **15-minute grace window**. Sign in again during it — request a fresh magic link and
 follow it — and your account is fully restored.
+
+![The Sign in to NetRoll page the deleted account lands on, with ab0xx@example.com entered to request a fresh link](../assets/screenshots/export-or-delete-your-data-step-3.png)
 
 ### Step 4: Let deletion finalize
 

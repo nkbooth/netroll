@@ -162,10 +162,8 @@ const bodyTextStyle: CSSProperties = {
 
 const labelStyle: CSSProperties = {
   display: "block",
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
   marginBottom: "var(--space-1)",
 };
@@ -174,7 +172,7 @@ const inputStyle: CSSProperties = {
   padding: "var(--space-2) var(--space-3)",
   background: "var(--surface)",
   color: "var(--text)",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--control-border)",
   borderRadius: "var(--rounded-md)",
   font: "inherit",
   minWidth: "16rem",

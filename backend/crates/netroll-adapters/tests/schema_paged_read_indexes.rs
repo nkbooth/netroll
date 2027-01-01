@@ -6,7 +6,9 @@
 //! `net_definitions` index can lead with the account — a `created_at` one was
 //! tried and rejected, stealing the discovery `name` filter's plan for little gain.
 
-use std::str::FromStr;
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netroll_adapters::pg::favorites::FavoritesRepo;
@@ -18,9 +20,6 @@ use netroll_domain::net::validation::{
 };
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 /// The index, the table it must sit on, and the column list its definition
@@ -31,31 +30,18 @@ const FAVORITES_INDEX: (&str, &str, &str) = (
     "(account_id, created_at DESC, net_definition_id DESC)",
 );
 
-/// A fresh migrated database: the container, a pool, and the URL a second pool
-/// can be opened on.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool, String) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// A fresh migrated database: its handle, a pool, and the options a second
+/// pool can be opened with.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool, PgConnectOptions) {
+    let database = support_postgres::migrated_database().await;
 
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
     let pool = PgPoolOptions::new()
-        .connect(&url)
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool, url)
+    let options = database.connect_options();
+    (database, pool, options)
 }
 
 /// A second pool over the SAME database whose ONE session has sequential scans
@@ -69,9 +55,9 @@ async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool, String) {
 /// Exactly one connection, on purpose: a backend only ships its scan counters
 /// to the statistics collector when it finishes a LATER command, so the poll
 /// below must run on the very connection that ran the query.
-async fn ordered_plan_pool(url: &str) -> PgPool {
-    let options = PgConnectOptions::from_str(url)
-        .expect("parse database url")
+async fn ordered_plan_pool(options: &PgConnectOptions) -> PgPool {
+    let options = options
+        .clone()
         .options([("enable_seqscan", "off"), ("enable_sort", "off")]);
     PgPoolOptions::new()
         .max_connections(1)
@@ -147,7 +133,7 @@ fn sample_fields() -> NetDefinitionFields {
 
 #[tokio::test]
 async fn the_favorites_page_has_an_index_matching_its_order() {
-    let (_container, pool, _) = migrated_pool().await;
+    let (_database, pool, _) = migrated_pool().await;
     let (index, table, columns) = FAVORITES_INDEX;
 
     let definition: Option<String> = sqlx::query_scalar(
@@ -170,7 +156,7 @@ async fn the_favorites_page_has_an_index_matching_its_order() {
 
 #[tokio::test]
 async fn the_favorites_page_is_served_by_its_index() {
-    let (_container, pool, url) = migrated_pool().await;
+    let (_database, pool, options) = migrated_pool().await;
     let account = seed_account(&pool, "favorites-index@example.com").await;
     let owner = seed_account(&pool, "owner@example.com").await;
     let definitions = NetDefinitionRepo::new(pool.clone());
@@ -194,7 +180,7 @@ async fn the_favorites_page_is_served_by_its_index() {
             .expect("favorite");
     }
 
-    let scan_pool = ordered_plan_pool(&url).await;
+    let scan_pool = ordered_plan_pool(&options).await;
     let page = FavoritesRepo::new(scan_pool.clone())
         .list_for_account_page(account, 2, None)
         .await

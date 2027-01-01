@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 import { useState } from "react";
-import type { CSSProperties, ReactElement } from "react";
+import type { CSSProperties, ReactElement, Ref } from "react";
 
 import { messageForProblem } from "../../errors/problemMessages";
 import { ProblemError } from "../../features/auth/authApi";
@@ -60,6 +60,10 @@ export interface FavoriteToggleProps {
   /** Constant accessible label (ARIA APG toggle-button pattern — state lives in
    * `aria-pressed`, not the name). */
   readonly label?: string;
+  /** Roving-tabindex hook for a host grid; omitted, the button is tabbable. */
+  readonly tabIndex?: number;
+  /** Lets a host grid move focus to the button. */
+  readonly buttonRef?: Ref<HTMLButtonElement>;
 }
 
 /**
@@ -74,6 +78,8 @@ export function FavoriteToggle({
   favorited,
   onToggle,
   label = "Favorite this net",
+  tabIndex,
+  buttonRef,
 }: FavoriteToggleProps): ReactElement {
   const [pending, setPending] = useState(false);
   // null = no error yet; a Problem (or undefined for a network failure) once a
@@ -101,7 +107,11 @@ export function FavoriteToggle({
         type="button"
         aria-pressed={favorited}
         aria-label={label}
-        disabled={pending}
+        ref={buttonRef}
+        tabIndex={tabIndex}
+        // Not `disabled`: a disabled button drops focus to <body>, which would
+        // throw a keyboard user out of a host grid mid-write.
+        aria-disabled={pending || undefined}
         onClick={() => void handleClick()}
         style={buttonStyle}
       >

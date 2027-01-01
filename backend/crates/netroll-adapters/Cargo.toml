@@ -49,4 +49,6 @@ askama = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-testcontainers-modules = { version = "0.15", features = ["postgres"] }
+# Pins the bytes of the frozen old-log corpus, and keys the test database
+# template by its migration set.
+sha2 = { workspace = true }

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { render, screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
 
 import { UNRESOLVABLE_VIA_LABEL } from "../nets/connectionPresentation";
 import { RosterEntry } from "./RosterEntry";
 import { createSessionStore, selectRoster } from "./sessionStore";
 import type { DisplayRosterEntry } from "./sessionStore";
+import type { SessionSummaryBody } from "./sessionWire";
 import { expectNoAxeViolations } from "../../test/axe";
 
 /** A DisplayRosterEntry with the optional fields defaulted, for terse literals. */
@@ -30,7 +30,7 @@ function entry(overrides: Partial<DisplayRosterEntry> & { key: string; callsign:
     viaLabel: null,
     relayedBy: null,
     working: false,
-    worked: false,
+    outcome: null,
     version: 1,
     corrections: [],
     lockedBy: null,
@@ -193,8 +193,7 @@ describe("RosterEntry", () => {
   it("renders the staying indicator under showStaying without the rest of the staff surface", () => {
     // `showStaying` is a NEW prop beside `showReport` /
     // `showPrecedence`. Widening `showSource` instead would drag the soft-lock
-    // flag, the correction annotations, the working-cursor control and the Edit
-    // affordance onto the public roster with it.
+    // flag and the correction annotations onto the public roster with it.
     render(
       <ul>
         <RosterEntry
@@ -205,7 +204,6 @@ describe("RosterEntry", () => {
             signalReport: "599",
           })}
           showStaying
-          onEdit={() => {}}
         />
       </ul>,
     );
@@ -338,43 +336,16 @@ describe("RosterEntry", () => {
     expect(indicator?.querySelector("svg")).not.toBeNull();
   });
 
-  it("renders an Edit affordance on the operator surface that invokes onEdit", async () => {
-    const onEdit = vi.fn();
+  it("marks a row locked-by-another read-only: data-locked and an editing flag", () => {
     render(
       <ul>
-        <RosterEntry entry={entry({ key: "a", callsign: "W1AW" })} showSource onEdit={onEdit} />
-      </ul>,
-    );
-    const button = screen.getByRole("button", { name: /edit w1aw/i });
-    await userEvent.click(button);
-    expect(onEdit).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders NO Edit affordance on the public surface (showSource omitted)", () => {
-    const onEdit = vi.fn();
-    render(
-      <ul>
-        <RosterEntry entry={entry({ key: "a", callsign: "W1AW" })} onEdit={onEdit} />
-      </ul>,
-    );
-    expect(screen.queryByRole("button", { name: /edit/i })).not.toBeInTheDocument();
-  });
-
-  it("marks a row locked-by-another read-only: data-locked, an editing flag, and a disabled Edit", () => {
-    render(
-      <ul>
-        <RosterEntry
-          entry={entry({ key: "a", callsign: "W1AW", lockedBy: "W2BCD" })}
-          showSource
-          onEdit={() => {}}
-        />
+        <RosterEntry entry={entry({ key: "a", callsign: "W1AW", lockedBy: "W2BCD" })} showSource />
       </ul>,
     );
     expect(screen.getByRole("listitem").getAttribute("data-locked")).toBe("true");
     // The lock flag is present (structural, not asserting exact copy beyond the
     // holder callsign the operator must see).
     expect(document.querySelector("[data-lock-flag]")?.textContent).toContain("W2BCD");
-    expect(screen.getByRole("button", { name: /edit w1aw/i })).toBeDisabled();
   });
 
   it("renders a correction annotation per changed field (derived, structural)", () => {
@@ -397,17 +368,12 @@ describe("RosterEntry", () => {
     expect(document.querySelector('[data-correction="signal-report"]')).not.toBeNull();
   });
 
-  it("renders the WorkingCursor treatment on a working row", () => {
+  it("flags a working row for the working treatment", () => {
     render(
       <ul>
-        <RosterEntry
-          entry={entry({ key: "a", callsign: "W1AW", working: true })}
-          showSource
-          onSetWorking={() => {}}
-        />
+        <RosterEntry entry={entry({ key: "a", callsign: "W1AW", working: true })} showSource />
       </ul>,
     );
-    expect(screen.getByText(/working now/i)).toBeInTheDocument();
     // The row is flagged working for the left-bar/wash treatment.
     expect(screen.getByRole("listitem").getAttribute("data-working")).toBe("true");
   });
@@ -416,9 +382,8 @@ describe("RosterEntry", () => {
     render(
       <ul>
         <RosterEntry
-          entry={entry({ key: "a", callsign: "W1AW", worked: true, working: false })}
+          entry={entry({ key: "a", callsign: "W1AW", outcome: { kind: "worked" }, working: false })}
           showSource
-          onSetWorking={() => {}}
         />
       </ul>,
     );
@@ -428,68 +393,137 @@ describe("RosterEntry", () => {
     expect(screen.getByLabelText(/worked/i)).toBeInTheDocument();
   });
 
+  it("de-emphasizes a worked row with muted ink, never opacity that drops its text below AA", () => {
+    render(
+      <ul>
+        <RosterEntry
+          entry={entry({ key: "a", callsign: "W1AW", outcome: { kind: "worked" }, working: false })}
+          showSource
+        />
+      </ul>,
+    );
+    const li = screen.getByRole("listitem");
+    expect(li.style.opacity === "" || li.style.opacity === "1").toBe(true);
+    expect(within(li).getByText("W1AW")).toHaveStyle({ color: "var(--text-muted)" });
+  });
+
+  it("keeps an unworked callsign in full-strength ink", () => {
+    render(
+      <ul>
+        <RosterEntry entry={entry({ key: "a", callsign: "W1AW" })} showSource />
+      </ul>,
+    );
+    expect(screen.getByText("W1AW")).not.toHaveStyle({ color: "var(--text-muted)" });
+  });
+
   it("renders NEITHER the working nor worked treatment on the public surface", () => {
     render(
       <ul>
-        <RosterEntry entry={entry({ key: "a", callsign: "W1AW", working: true, worked: true })} />
+        <RosterEntry entry={entry({ key: "a", callsign: "W1AW", working: true, outcome: { kind: "worked" } })} />
       </ul>,
     );
     expect(screen.queryByText(/working now/i)).toBeNull();
     expect(screen.queryByLabelText(/worked/i)).toBeNull();
   });
 
-  it("the inline set-working control invokes onSetWorking with the row key", async () => {
-    const onSetWorking = vi.fn();
-    render(
-      <ul>
-        <RosterEntry
-          entry={entry({ key: "ci-1", callsign: "W1AW" })}
-          showSource
-          onSetWorking={onSetWorking}
-        />
-      </ul>,
-    );
-    await userEvent.click(screen.getByRole("button", { name: /set as working station/i }));
-    expect(onSetWorking).toHaveBeenCalledWith("ci-1");
+  it("dims only this round's worked stations: a round start un-dims an earlier round's", () => {
+    const store = createSessionStore();
+    store.getState().seedFromSnapshot({
+      id: "s",
+      lifecycle: "live",
+      startedAt: null,
+      closedAt: null,
+      connections: [],
+      latestSeq: 3,
+      workingCheckInId: null,
+      netNote: null,
+      controlState: "active",
+      round: 1,
+      rollSeq: 3,
+      roster: [
+        {
+          checkInId: "a",
+          callsign: "W1AW",
+          addedAt: "2026-07-16T00:00:00Z",
+          addedBy: null,
+          source: "staff",
+          staying: "in-and-out",
+          precedence: "routine",
+          worked: true,
+          outcome: "worked",
+          attempts: 0,
+          outcomeHistory: [],
+          version: 1,
+          corrections: [],
+        },
+      ],
+      definition: { title: "Net", connections: [], netCategory: "traffic", netType: "open" },
+    } as unknown as SessionSummaryBody);
+    const renderRow = () =>
+      render(
+        <ul>
+          <RosterEntry entry={selectRoster(store.getState())[0]} showSource />
+        </ul>,
+      );
+
+    const before = renderRow();
+    expect(before.getByRole("listitem").getAttribute("data-worked")).toBe("true");
+    before.unmount();
+
+    store.getState().applyEvent({
+      seq: 4,
+      at: "2026-07-16T00:05:00Z",
+      kind: "round.started",
+      payload: { round: 2 },
+    });
+    renderRow();
+    const li = screen.getByRole("listitem");
+    expect(li.getAttribute("data-worked")).toBe("false");
+    expect(within(li).getByText("W1AW")).not.toHaveStyle({ color: "var(--text-muted)" });
   });
 
-  it("selecting the row (click/focus) invokes onSelect with the row key", async () => {
-    const onSelect = vi.fn();
+  it("marks a no-answer row with the outcome and a labelled glyph, in normal ink", () => {
     render(
       <ul>
         <RosterEntry
-          entry={entry({ key: "ci-9", callsign: "W1AW" })}
+          entry={entry({ key: "a", callsign: "W1AW", outcome: { kind: "no-answer", attempts: 1 } })}
           showSource
-          onSelect={onSelect}
         />
       </ul>,
     );
     const li = screen.getByRole("listitem");
-    expect(li.getAttribute("tabindex")).toBe("0");
-    await userEvent.click(li);
-    expect(onSelect).toHaveBeenCalledWith("ci-9");
+    expect(li.getAttribute("data-outcome")).toBe("no-answer");
+    expect(li.getAttribute("data-worked")).toBe("false");
+    expect(li.querySelector("[data-no-answer-glyph]")).toHaveAttribute("role", "img");
+    expect(within(li).getByText("W1AW")).not.toHaveStyle({ color: "var(--text-muted)" });
   });
 
-  it("an optimistic (not-yet-echoed) row is not selectable as the w-hotkey target", () => {
-    // Review finding: the inline set-working control already excludes
-    // optimistic rows (they have no real checkInId yet), but row selection
-    // (which drives the `w` hotkey in LiveSessionPage) had no matching guard —
-    // selecting a pending row and pressing `w` would send a bogus id to the
-    // server. A still-pending row must not be focusable/clickable-selectable.
-    const onSelect = vi.fn();
+  it("carries the next tag, hidden from AT, and names the callsign cell next", () => {
     render(
       <ul>
-        <RosterEntry
-          entry={entry({ key: "pending-1", callsign: "W1AW", optimistic: true })}
-          showSource
-          onSelect={onSelect}
-        />
+        <RosterEntry entry={entry({ key: "a", callsign: "W1AW" })} showSource isNext />
       </ul>,
     );
     const li = screen.getByRole("listitem");
-    expect(li.getAttribute("tabindex")).toBeNull();
-    li.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    expect(onSelect).not.toHaveBeenCalled();
+    expect(li.getAttribute("data-next")).toBe("true");
+    expect(li.querySelector("[data-next-tag]")).toHaveAttribute("aria-hidden", "true");
+    // The visually hidden word sits in the callsign CELL beside the callsign, so the cell
+    // reads "W1AW next" while the callsign element itself still reads exactly "W1AW".
+    const callsign = li.querySelector("[data-callsign]");
+    expect(callsign?.textContent).toBe("W1AW");
+    expect(callsign?.parentElement?.querySelector("[data-next-label]")).not.toBeNull();
+    expect(li.querySelector("[data-callsign] [data-next-label]")).toBeNull();
+  });
+
+  it("carries no next tag on any other row", () => {
+    render(
+      <ul>
+        <RosterEntry entry={entry({ key: "a", callsign: "W1AW" })} showSource />
+      </ul>,
+    );
+    const li = screen.getByRole("listitem");
+    expect(li.getAttribute("data-next")).toBe("false");
+    expect(li.querySelector("[data-next-tag]")).toBeNull();
   });
 
   it("renders an absolute local Checked time instead of the relative Heard phrase when heardAbsolute is set (post-net summary)", () => {
@@ -506,7 +540,6 @@ describe("RosterEntry", () => {
   });
 
   it("renders the Report and Precedence cells via showReport/showPrecedence WITHOUT the rest of the staff affordances (post-net summary)", () => {
-    const onEdit = vi.fn();
     render(
       <ul>
         <RosterEntry
@@ -520,7 +553,6 @@ describe("RosterEntry", () => {
           showSourceBadge
           showReport
           showPrecedence
-          onEdit={onEdit}
         />
       </ul>,
     );
@@ -660,6 +692,8 @@ describe("the way-in correction annotation, end to end", () => {
           staying: "in-and-out",
           precedence: "routine",
           worked: false,
+          outcome: "none",
+          attempts: 0,
           version: 1,
           via: { kind: "connection", connectionId: uuid(0x10) },
         },

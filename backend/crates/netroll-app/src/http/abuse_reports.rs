@@ -8,13 +8,15 @@
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::post;
 use netroll_domain::bot_mitigation::BotVerdict;
 use serde::Deserialize;
 
+use super::AppJson;
+use super::client_ip::ClientIp;
 use super::problem::ApiError;
-use super::{AppJson, AppState};
+use crate::state::{AppState, ModerationState, RuntimeState};
 
 /// Upper bound on a report body — generous for a real complaint, but bounded so
 /// an unbounded blob cannot flow into storage from the public write.
@@ -46,31 +48,6 @@ struct AbuseReportRequest {
     hp_field: Option<String>,
 }
 
-/// Derives the client-IP rate-limit key from the forwarded headers the tower
-/// `SmartIpKeyExtractor` also honors (`X-Forwarded-For` / `X-Real-Ip`). This is
-/// trustworthy because the app runs behind Caddy on the tailnet, not directly
-/// internet-reachable (the `rate_limit` module's documented topology — the proxy
-/// sets the header, and the app is never reached directly). A request with no
-/// forwarded header shares a single `unknown` bucket, which in that topology
-/// never happens in production. Testable via the bare `api_router`: a test sets
-/// `X-Forwarded-For` to control the bucket.
-///
-/// Scans EVERY comma-separated hop within a header for the first non-blank
-/// entry before falling through to the next header
-/// name: a blank leading hop (`X-Forwarded-For: , 203.0.113.9`, which some
-/// proxy chains produce) must not fall all the way to `X-Real-Ip` or
-/// `unknown` when a real address is present later in the SAME header.
-fn client_ip_key(headers: &HeaderMap) -> String {
-    for header in ["x-forwarded-for", "x-real-ip"] {
-        if let Some(value) = headers.get(header).and_then(|v| v.to_str().ok())
-            && let Some(hop) = value.split(',').map(str::trim).find(|hop| !hop.is_empty())
-        {
-            return hop.to_owned();
-        }
-    }
-    "unknown".to_owned()
-}
-
 /// Trims an optional field to `None` when blank, else validates its length.
 fn bounded_optional(
     value: Option<String>,
@@ -88,15 +65,16 @@ fn bounded_optional(
 }
 
 async fn create_abuse_report(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    State(moderation): State<ModerationState>,
+    State(runtime): State<RuntimeState>,
+    client_ip: ClientIp,
     AppJson(body): AppJson<AbuseReportRequest>,
 ) -> Result<StatusCode, ApiError> {
     // Rate-limit at the TOP, before any work — the same public-write spam
     // vector signup and net creation are hardened against. IP-keyed (the
     // reporter may have no account).
-    let ip_key = client_ip_key(&headers);
-    if let Err(retry_after_secs) = state.abuse_report_limiter.check(&ip_key) {
+    let ip_key = client_ip.limiter_key();
+    if let Err(retry_after_secs) = moderation.abuse_report_limiter.check(&ip_key) {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
@@ -124,13 +102,13 @@ async fn create_abuse_report(
         bounded_optional(body.reporter_contact, MAX_REPORTER_CONTACT_LEN, "contact")?;
     let context_url = bounded_optional(body.context_url, MAX_CONTEXT_URL_LEN, "context link")?;
 
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
 
     // Bot mitigation: a honeypot/timing failure returns the SAME
     // neutral 202 a legitimate report gets — recording NO row — so a bot cannot
     // distinguish a drop from success, and no enumeration oracle is introduced.
     // A no-op when mitigation is disabled.
-    if state
+    if runtime
         .bot_mitigation
         .verify(body.form_token.as_deref(), body.hp_field.as_deref(), now)
         == BotVerdict::Bot
@@ -140,7 +118,7 @@ async fn create_abuse_report(
         return Ok(StatusCode::ACCEPTED);
     }
 
-    state
+    moderation
         .abuse_reports
         .record(
             &report_body,

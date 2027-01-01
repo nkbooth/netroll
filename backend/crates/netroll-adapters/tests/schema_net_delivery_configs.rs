@@ -5,38 +5,23 @@
 //! nullable `webhook_url` and `webhook_secret` columns, and the FK cascade from
 //! `net_definitions`.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_definition(pool: &PgPool) -> Uuid {
@@ -73,7 +58,7 @@ async fn insert_definition(pool: &PgPool) -> Uuid {
 
 #[tokio::test]
 async fn delivery_config_is_one_to_one_with_a_definition() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
 
     let insert = || {
@@ -97,7 +82,7 @@ async fn delivery_config_is_one_to_one_with_a_definition() {
 
 #[tokio::test]
 async fn delivery_emails_defaults_to_the_empty_set_and_webhook_columns_are_nullable() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
 
     // Insert only the key: emails must default to '{}', and webhook_url,
@@ -140,7 +125,7 @@ async fn delivery_emails_defaults_to_the_empty_set_and_webhook_columns_are_nulla
 
 #[tokio::test]
 async fn delivery_emails_round_trips_a_text_array() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
 
     let emails = vec!["a@example.com".to_owned(), "b@example.com".to_owned()];
@@ -182,7 +167,7 @@ async fn delivery_emails_round_trips_a_text_array() {
 
 #[tokio::test]
 async fn deleting_the_definition_cascades_to_its_delivery_config() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     sqlx::query("INSERT INTO net_delivery_configs (definition_id) VALUES ($1)")
         .bind(def)

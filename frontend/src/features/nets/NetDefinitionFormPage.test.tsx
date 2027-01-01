@@ -17,6 +17,8 @@ import { messageForProblemType } from "../../errors/problemMessages";
 import { expectNoAxeViolations } from "../../test/axe";
 import { LiveRegion, announce } from "../../ui/a11y/LiveRegion";
 import { NetDefinitionFormPage } from "./NetDefinitionFormPage";
+import { CADENCE_NOT_SCHEDULED } from "./scheduleForm";
+import { jsonResponse } from "../../test/fetchStubs";
 
 // PER-FILE ceilings, deliberately not a global `testTimeout` bump in
 // vite.config.ts. This is the largest form in the app — a long owner panel plus
@@ -48,16 +50,6 @@ import { NetDefinitionFormPage } from "./NetDefinitionFormPage";
 // contain the leak and delete the signal along with it.
 vi.setConfig({ testTimeout: 20_000 });
 configure({ asyncUtilTimeout: 5_000 });
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(status === 204 ? null : JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
 
 const account = {
   id: "me",
@@ -153,6 +145,53 @@ const created = {
 };
 
 /**
+ * One scripted answer to a sub-resource read or write: a status (a failure
+ * gets a problem body), a response the test releases itself (`held`), or no
+ * answer at all (`pending`).
+ */
+type ReadStep =
+  | { status: number; body?: unknown; problem?: unknown }
+  | { held: Promise<Response> }
+  | { pending: true };
+
+/** Takes the next step off a queue, leaving the last one in place. */
+function nextStep(queue: ReadStep[]): ReadStep {
+  const step = queue.length > 1 ? queue.shift() : queue[0];
+  if (step === undefined) {
+    throw new Error("an empty read queue answers nothing");
+  }
+  return step;
+}
+
+function answerRead(step: ReadStep): Response | Promise<Response> {
+  if ("held" in step) {
+    return step.held;
+  }
+  if ("pending" in step) {
+    return new Promise<Response>(() => {});
+  }
+  if (step.status >= 400) {
+    return jsonResponse(
+      step.status,
+      step.problem ?? { type: "/errors/internal", status: step.status },
+    );
+  }
+  return jsonResponse(step.status, step.body);
+}
+
+/** A response the test releases when it chooses. */
+function heldResponse(): {
+  held: Promise<Response>;
+  release: (status: number, body: unknown) => void;
+} {
+  let resolve: (response: Response) => void = () => {};
+  const held = new Promise<Response>((r) => {
+    resolve = r;
+  });
+  return { held, release: (status, body) => resolve(jsonResponse(status, body)) };
+}
+
+/**
  * A fetch mock dispatching by method + path. `me` overrides the /me account;
  * `onMutate` lets a test observe or override the create/update response.
  */
@@ -190,10 +229,40 @@ function makeFetch(opts: {
   scheduleGetPending?: boolean;
   /** Forces a failure status on `GET .../schedule`. */
   scheduleGetStatus?: number;
+  /** Successive `GET .../schedule` outcomes, consumed in order; the last one
+   * sticks. Takes precedence over every other schedule-read option. */
+  scheduleGetResponses?: ReadStep[];
+  /** Per-net-id queues of `GET .../schedule` outcomes, for tests that navigate
+   * between two edit pages. Takes precedence over every other schedule-read
+   * option for an id it names. */
+  scheduleGetResponsesById?: Record<string, ReadStep[]>;
+  /** Successive `PUT .../schedule` outcomes, consumed in order; the last one
+   * sticks. Takes precedence over `scheduleStatus`. */
+  scheduleSetResponses?: ReadStep[];
+  /** Successive `DELETE .../schedule` outcomes, consumed in order; the last
+   * one sticks. */
+  scheduleClearResponses?: ReadStep[];
   deliveryConfig?: unknown;
+  /** Forces a failure status on `GET .../delivery-config`. */
+  deliveryGetStatus?: number;
+  /** Leaves `GET .../delivery-config` forever pending. */
+  deliveryGetPending?: boolean;
+  /** Successive `GET .../delivery-config` outcomes, consumed in order; the
+   * last one sticks. */
+  deliveryGetResponses?: ReadStep[];
+  /** Per-net-id queues of `GET .../delivery-config` outcomes, for tests that
+   * navigate between two edit pages. Takes precedence over every other
+   * delivery-read option for an id it names. */
+  deliveryGetResponsesById?: Record<string, ReadStep[]>;
   deliverySetStatus?: number;
   deliverySetBody?: unknown;
   deliverySetProblem?: unknown;
+  /** Successive `PUT .../delivery-config` outcomes, consumed in order; the
+   * last one sticks. Takes precedence over `deliverySetStatus`. */
+  deliverySetResponses?: ReadStep[];
+  /** Successive `DELETE .../delivery-config` outcomes, consumed in order; the
+   * last one sticks. */
+  deliveryClearResponses?: ReadStep[];
   /** Successive `PUT .../connections` outcomes, consumed in order. An
    * exhausted queue falls through to a plain 200. */
   connectionResponses?: Array<{
@@ -228,9 +297,25 @@ function makeFetch(opts: {
     }
     if (url.endsWith("/delivery-config")) {
       if (method === "GET") {
+        const byId = opts.deliveryGetResponsesById?.[url.split("/")[3]];
+        if (byId !== undefined) {
+          return answerRead(nextStep(byId));
+        }
+        if (opts.deliveryGetResponses !== undefined) {
+          return answerRead(nextStep(opts.deliveryGetResponses));
+        }
+        if (opts.deliveryGetPending === true) {
+          return new Promise<Response>(() => {});
+        }
+        if (opts.deliveryGetStatus !== undefined) {
+          return answerRead({ status: opts.deliveryGetStatus });
+        }
         return jsonResponse(200, opts.deliveryConfig ?? offConfig);
       }
       if (method === "PUT") {
+        if (opts.deliverySetResponses !== undefined) {
+          return answerRead(nextStep(opts.deliverySetResponses));
+        }
         if (
           opts.deliverySetStatus !== undefined &&
           opts.deliverySetStatus >= 400
@@ -240,6 +325,9 @@ function makeFetch(opts: {
         return jsonResponse(200, opts.deliverySetBody ?? offConfig);
       }
       if (method === "DELETE") {
+        if (opts.deliveryClearResponses !== undefined) {
+          return answerRead(nextStep(opts.deliveryClearResponses));
+        }
         return jsonResponse(204, null);
       }
     }
@@ -247,6 +335,13 @@ function makeFetch(opts: {
       return jsonResponse(200, { occurrences: opts.occurrences ?? [] });
     }
     if (url.endsWith("/schedule") && method === "GET") {
+      const byId = opts.scheduleGetResponsesById?.[url.split("/")[3]];
+      if (byId !== undefined) {
+        return answerRead(nextStep(byId));
+      }
+      if (opts.scheduleGetResponses !== undefined) {
+        return answerRead(nextStep(opts.scheduleGetResponses));
+      }
       if (opts.scheduleGetPending === true) {
         return new Promise<Response>(() => {});
       }
@@ -271,12 +366,18 @@ function makeFetch(opts: {
         : jsonResponse(200, opts.storedSchedule);
     }
     if (url.endsWith("/schedule") && method === "PUT") {
+      if (opts.scheduleSetResponses !== undefined) {
+        return answerRead(nextStep(opts.scheduleSetResponses));
+      }
       if (opts.scheduleStatus !== undefined && opts.scheduleStatus >= 400) {
         return jsonResponse(opts.scheduleStatus, opts.scheduleProblem);
       }
       return jsonResponse(200, { occurrences: opts.occurrences ?? [] });
     }
     if (url.endsWith("/schedule") && method === "DELETE") {
+      if (opts.scheduleClearResponses !== undefined) {
+        return answerRead(nextStep(opts.scheduleClearResponses));
+      }
       return jsonResponse(204, null);
     }
     if (url.startsWith("/api/net-definitions/") && method === "GET") {
@@ -379,6 +480,23 @@ describe("NetDefinitionFormPage gating", () => {
 });
 
 describe("NetDefinitionFormPage chrome", () => {
+  it("bounds its segmented controls and unchecked radio dots in the control border, not the hairline", async () => {
+    renderAt("/nets/new", makeFetch({}));
+
+    const type = await screen.findByRole("radiogroup", { name: "Type" });
+    expect(type.getAttribute("style")).toMatch(/border[^;]*var\(--control-border\)/);
+    const unchecked = screen
+      .getAllByRole("radio")
+      .filter((radio) => radio.getAttribute("aria-checked") === "false" && radio.querySelector("span"));
+    const dots = unchecked
+      .map((radio) => radio.querySelector("span[aria-hidden='true']"))
+      .filter((dot) => dot !== null);
+    expect(dots.length).toBeGreaterThan(0);
+    for (const dot of dots) {
+      expect(dot.getAttribute("style")).toMatch(/border[^;]*var\(--control-border\)/);
+    }
+  });
+
   it("gives Description a multi-line box, not a one-line input", async () => {
     renderAt("/nets/new", makeFetch({}));
 
@@ -1027,6 +1145,11 @@ describe("NetDefinitionFormPage schedule hydration", () => {
 
     // A disabled control with no stated reason is indistinguishable from a dead
     // panel — and a request that never settles stays here forever.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /save delivery/i }),
+      ).toBeEnabled(),
+    );
     expect(screen.getByRole("status")).toBeInTheDocument();
 
     await userEvent.click(save);
@@ -1104,13 +1227,21 @@ describe("NetDefinitionFormPage schedule hydration", () => {
   });
 
   it("does not leave the panel permanently unsavable when the read fails", async () => {
-    // The sibling sub-resource loads swallow errors so a transient failure does
-    // not blank the form; the schedule load follows that posture, but must
-    // still RESOLVE, or a blip would lock the owner out of their own schedule.
+    // A failed read must not be savable (the defaults would replace the stored
+    // rule), but it must not be a dead end either: a blip would lock the owner
+    // out of their own schedule. The retry is the way back.
     renderAt(
       "/nets/abc/edit",
-      makeFetch({ scheduleGetStatus: 500 }),
+      makeFetch({ scheduleGetResponses: [{ status: 500 }, { status: 204 }] }),
     );
+    const retry = await within(await findSchedulePanel()).findByRole("button", {
+      name: /try again/i,
+    });
+    expect(
+      screen.getByRole("button", { name: /save schedule/i }),
+    ).toBeDisabled();
+
+    await userEvent.click(retry);
 
     await waitFor(() =>
       expect(
@@ -1119,6 +1250,15 @@ describe("NetDefinitionFormPage schedule hydration", () => {
     );
   });
 });
+
+/**
+ * The Delivery panel, once its config has loaded. Its fields are on screen and
+ * editable before that, and the load then replaces whatever was typed.
+ */
+async function deliveryLoaded(): Promise<void> {
+  const save = await screen.findByRole("button", { name: /save delivery/i });
+  await waitFor(() => expect(save).toBeEnabled());
+}
 
 describe("NetDefinitionFormPage delivery config", () => {
   it("sends the entered emails and webhook URL on save", async () => {
@@ -1137,9 +1277,8 @@ describe("NetDefinitionFormPage delivery config", () => {
     });
     renderAt("/nets/abc/edit", fetchMock);
 
-    await userEvent.click(
-      await screen.findByRole("button", { name: /add email/i }),
-    );
+    await deliveryLoaded();
+    await userEvent.click(screen.getByRole("button", { name: /add email/i }));
     await userEvent.type(
       screen.getByLabelText("Delivery email 1"),
       "alerts@example.com",
@@ -1253,7 +1392,8 @@ describe("NetDefinitionFormPage delivery config", () => {
     });
     renderAt("/nets/abc/edit", fetchMock);
 
-    const field = await screen.findByLabelText("Discord webhook URL");
+    await deliveryLoaded();
+    const field = screen.getByLabelText("Discord webhook URL");
     fireEvent.change(field, {
       target: { value: "  https://discord.com/api/webhooks/12/typed-tok  " },
     });
@@ -1290,8 +1430,9 @@ describe("NetDefinitionFormPage delivery config", () => {
     });
     renderAt("/nets/abc/edit", fetchMock);
 
+    await deliveryLoaded();
     await userEvent.type(
-      await screen.findByLabelText("Webhook URL"),
+      screen.getByLabelText("Webhook URL"),
       "https://hooks.example.com/net",
     );
     await userEvent.click(
@@ -1341,8 +1482,9 @@ describe("NetDefinitionFormPage delivery config", () => {
     });
     renderAt("/nets/abc/edit", fetchMock);
 
+    await deliveryLoaded();
     await userEvent.type(
-      await screen.findByLabelText("Webhook URL"),
+      screen.getByLabelText("Webhook URL"),
       "http://hooks.example.com/net",
     );
     await userEvent.click(
@@ -1352,6 +1494,1393 @@ describe("NetDefinitionFormPage delivery config", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "webhook url: must use https",
     );
+  });
+});
+
+// --- The sub-resource load guards ------------------------------------
+
+type Call = { url: string; method: string; body: unknown };
+
+/** The Delivery panel: the section its level-2 heading opens. */
+function deliveryPanel(): HTMLElement {
+  const section = screen
+    .getByRole("heading", { level: 2, name: "Delivery" })
+    .closest("section");
+  if (section === null) {
+    throw new Error("the Delivery heading is not inside a section");
+  }
+  return section;
+}
+
+const schedulePanel = (): HTMLElement =>
+  screen.getByRole("group", { name: "Schedule" });
+
+/** The panels render only once the account is known; these wait for them. */
+async function findDeliveryPanel(): Promise<HTMLElement> {
+  await screen.findByRole("heading", { level: 2, name: "Delivery" });
+  return deliveryPanel();
+}
+
+const findSchedulePanel = (): Promise<HTMLElement> =>
+  screen.findByRole("group", { name: "Schedule" });
+
+const reads = (calls: Call[], suffix: string): Call[] =>
+  calls.filter((c) => c.method === "GET" && c.url.endsWith(suffix));
+
+const writes = (calls: Call[], suffix: string): Call[] =>
+  calls.filter(
+    (c) => (c.method === "PUT" || c.method === "DELETE") && c.url.endsWith(suffix),
+  );
+
+/** Lets every response already handed to the page finish parsing. */
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+const STORED_DELIVERY = {
+  emails: ["net-a@example.com", "backup@example.com"],
+  webhookUrl: "https://hooks.example.com/net-a",
+  discordWebhookUrl: "https://discord.com/api/webhooks/1/net-a",
+  webhookConfigured: true,
+  webhookSecretSet: true,
+};
+
+const OTHER_DELIVERY = {
+  emails: ["net-b@example.com"],
+  webhookUrl: null,
+  discordWebhookUrl: null,
+  webhookConfigured: false,
+  webhookSecretSet: false,
+};
+
+const FORBIDDEN = { type: "/errors/forbidden", status: 403 };
+
+describe("NetDefinitionFormPage delivery load guard", () => {
+  it("sends no write when the delivery read failed", async () => {
+    // The PUT is a full replace built from the panel's state, so a Save over
+    // a panel that never loaded erases every stored target.
+    const calls: Call[] = [];
+    renderAt("/nets/abc/edit", makeFetch({ calls, deliveryGetStatus: 500 }));
+    await waitFor(() => expect(reads(calls, "/delivery-config")).toHaveLength(1));
+    // The failed state, not the loading one: both disable the buttons.
+    await within(await findDeliveryPanel()).findByRole("alert");
+
+    const panel = deliveryPanel();
+    await userEvent.click(within(panel).getByRole("button", { name: /save delivery/i }));
+    await userEvent.click(within(panel).getByRole("button", { name: /clear delivery/i }));
+
+    expect(writes(calls, "/delivery-config")).toEqual([]);
+    expect(within(panel).getByRole("button", { name: /save delivery/i })).toBeDisabled();
+    expect(within(panel).getByRole("button", { name: /clear delivery/i })).toBeDisabled();
+  });
+
+  it("sends no write while the delivery read is still pending", async () => {
+    const calls: Call[] = [];
+    renderAt("/nets/abc/edit", makeFetch({ calls, deliveryGetPending: true }));
+    await waitFor(() => expect(reads(calls, "/delivery-config")).toHaveLength(1));
+    await settle();
+
+    const panel = deliveryPanel();
+    await userEvent.click(within(panel).getByRole("button", { name: /save delivery/i }));
+    await userEvent.click(within(panel).getByRole("button", { name: /clear delivery/i }));
+
+    expect(writes(calls, "/delivery-config")).toEqual([]);
+    expect(within(panel).getByRole("button", { name: /save delivery/i })).toBeDisabled();
+    expect(within(panel).getByRole("button", { name: /clear delivery/i })).toBeDisabled();
+    // An unsavable panel says why, rather than looking dead.
+    expect(within(panel).getByRole("status")).toBeInTheDocument();
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("announces a failed read with the problem it was refused with, and a retry", async () => {
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponses: [{ status: 403, problem: FORBIDDEN }],
+      }),
+    );
+
+    const panel = await findDeliveryPanel();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      messageForProblemType(FORBIDDEN.type),
+    );
+    expect(within(panel).getByRole("button", { name: /try again/i })).toBeEnabled();
+    expect(within(panel).queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("recovers on Try again, re-reading only the delivery config, and round-trips what is stored", async () => {
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponses: [{ status: 500 }, { status: 200, body: STORED_DELIVERY }],
+        deliverySetBody: STORED_DELIVERY,
+      }),
+    );
+    const panel = await findDeliveryPanel();
+    const retry = await within(panel).findByRole("button", { name: /try again/i });
+    const before = {
+      definition: calls.filter(
+        (c) => c.method === "GET" && /^\/api\/net-definitions\/abc$/.test(c.url),
+      ).length,
+      schedule: reads(calls, "/schedule").length,
+      occurrences: reads(calls, "/occurrences").length,
+    };
+
+    await userEvent.click(retry);
+
+    const save = within(panel).getByRole("button", { name: /save delivery/i });
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(within(panel).getByLabelText("Delivery email 1")).toHaveValue(
+      STORED_DELIVERY.emails[0],
+    );
+    expect(within(panel).getByLabelText("Delivery email 2")).toHaveValue(
+      STORED_DELIVERY.emails[1],
+    );
+    expect(within(panel).getByLabelText("Webhook URL")).toHaveValue(
+      STORED_DELIVERY.webhookUrl,
+    );
+    expect(within(panel).getByLabelText("Discord webhook URL")).toHaveValue(
+      STORED_DELIVERY.discordWebhookUrl,
+    );
+    expect(within(panel).getByTestId("webhook-secret-set")).toBeInTheDocument();
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("status")).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: /try again/i })).not.toBeInTheDocument();
+    expect(reads(calls, "/delivery-config")).toHaveLength(2);
+    expect({
+      definition: calls.filter(
+        (c) => c.method === "GET" && /^\/api\/net-definitions\/abc$/.test(c.url),
+      ).length,
+      schedule: reads(calls, "/schedule").length,
+      occurrences: reads(calls, "/occurrences").length,
+    }).toEqual(before);
+
+    await userEvent.click(save);
+
+    await waitFor(() =>
+      expect(writes(calls, "/delivery-config").map((c) => c.body)).toEqual([
+        {
+          emails: STORED_DELIVERY.emails,
+          webhookUrl: STORED_DELIVERY.webhookUrl,
+          discordWebhookUrl: STORED_DELIVERY.discordWebhookUrl,
+        },
+      ]),
+    );
+  });
+
+  it("does not carry one net's targets into another net whose read fails", async () => {
+    // The edit route reuses this component across an id change, so without a
+    // reset net A's targets would sit in net B's panel, savable onto B.
+    const calls: Call[] = [];
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponsesById: {
+          "net-a": [{ status: 200, body: STORED_DELIVERY }],
+          "net-b": [{ status: 500 }],
+        },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 1")).toHaveValue(
+        STORED_DELIVERY.emails[0],
+      ),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() =>
+      expect(
+        calls.filter((c) => c.method === "GET" && c.url.endsWith("/net-b/delivery-config")),
+      ).toHaveLength(1),
+    );
+    await settle();
+
+    const panel = deliveryPanel();
+    expect(within(panel).queryByLabelText("Delivery email 1")).not.toBeInTheDocument();
+    expect(within(panel).getByLabelText("Webhook URL")).toHaveValue("");
+    expect(within(panel).getByLabelText("Discord webhook URL")).toHaveValue("");
+    expect(within(panel).queryByTestId("webhook-secret-set")).not.toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: /save delivery/i })).toBeDisabled();
+    await userEvent.click(within(panel).getByRole("button", { name: /save delivery/i }));
+    expect(writes(calls, "/delivery-config")).toEqual([]);
+  });
+
+  it("does not carry one net's targets into another net whose read is still pending", async () => {
+    const calls: Call[] = [];
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponsesById: {
+          "net-a": [{ status: 200, body: STORED_DELIVERY }],
+          "net-b": [{ pending: true }],
+        },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 1")).toHaveValue(
+        STORED_DELIVERY.emails[0],
+      ),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() =>
+      expect(
+        calls.filter((c) => c.method === "GET" && c.url.endsWith("/net-b/delivery-config")),
+      ).toHaveLength(1),
+    );
+    await settle();
+
+    const panel = deliveryPanel();
+    expect(within(panel).queryByLabelText("Delivery email 1")).not.toBeInTheDocument();
+    expect(within(panel).getByLabelText("Webhook URL")).toHaveValue("");
+    expect(within(panel).getByLabelText("Discord webhook URL")).toHaveValue("");
+    expect(within(panel).queryByTestId("webhook-secret-set")).not.toBeInTheDocument();
+    await userEvent.click(within(panel).getByRole("button", { name: /save delivery/i }));
+    await userEvent.click(within(panel).getByRole("button", { name: /clear delivery/i }));
+    expect(writes(calls, "/delivery-config")).toEqual([]);
+  });
+
+  it("does not carry a revealed secret into the next net", async () => {
+    const minted = { ...STORED_DELIVERY, webhookSecret: "one-time-secret" };
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        deliveryGetResponsesById: {
+          "net-a": [{ status: 200, body: STORED_DELIVERY }],
+          "net-b": [{ pending: true }],
+        },
+        deliverySetBody: minted,
+      }),
+    );
+    const save = await screen.findByRole("button", { name: /save delivery/i });
+    await waitFor(() => expect(screen.getByLabelText("Delivery email 1")).toHaveValue(STORED_DELIVERY.emails[0]));
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.click(save);
+    expect(await screen.findByTestId("webhook-secret-reveal")).toBeInTheDocument();
+
+    await router.navigate("/nets/net-b/edit");
+    await settle();
+
+    expect(screen.queryByTestId("webhook-secret-reveal")).not.toBeInTheDocument();
+  });
+
+  it("does not carry a save refusal into the next net", async () => {
+    const calls: Call[] = [];
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponsesById: {
+          "net-a": [{ status: 200, body: STORED_DELIVERY }],
+          "net-b": [{ status: 200, body: OTHER_DELIVERY }],
+        },
+        deliverySetStatus: 422,
+        deliverySetProblem: {
+          type: "/errors/delivery-config-invalid",
+          status: 422,
+          detail: "webhook url: must use https",
+        },
+      }),
+    );
+    const save = await screen.findByRole("button", { name: /save delivery/i });
+    await waitFor(() => expect(screen.getByLabelText("Delivery email 1")).toHaveValue(STORED_DELIVERY.emails[0]));
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.click(save);
+    expect(await within(await findDeliveryPanel()).findByRole("alert")).toBeInTheDocument();
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() =>
+      expect(
+        calls.filter((c) => c.method === "GET" && c.url.endsWith("/net-b/delivery-config")),
+      ).toHaveLength(1),
+    );
+    await settle();
+
+    expect(within(deliveryPanel()).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("never applies the previous net's late answer over the next net's (positive control: the route change)", async () => {
+    // Green before the guard: the load effect's cleanup already drops a
+    // superseded answer on an id change. Kept so the new guard cannot lose it.
+    const lateA = heldResponse();
+    const calls: Call[] = [];
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponsesById: {
+          "net-a": [{ held: lateA.held }],
+          "net-b": [{ status: 200, body: OTHER_DELIVERY }],
+        },
+      }),
+    );
+    // Net A's read must be in flight before the route moves, or there is no
+    // late answer to drop.
+    await waitFor(() => expect(reads(calls, "/net-a/delivery-config")).toHaveLength(1));
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 1")).toHaveValue("net-b@example.com"),
+    );
+
+    lateA.release(200, STORED_DELIVERY);
+    await settle();
+
+    expect(reads(calls, "/net-a/delivery-config")).toHaveLength(1);
+
+    expect(screen.getByLabelText("Delivery email 1")).toHaveValue("net-b@example.com");
+    expect(screen.queryByLabelText("Delivery email 2")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Webhook URL")).toHaveValue("");
+    expect(screen.getByLabelText("Discord webhook URL")).toHaveValue("");
+    expect(screen.queryByTestId("webhook-secret-set")).not.toBeInTheDocument();
+  });
+
+  it("never applies a retried read's late answer after the route has moved on", async () => {
+    // A retry is not tied to the load effect's lifetime, so only the panel's
+    // own request guard can drop its answer once another net has loaded.
+    const lateRetry = heldResponse();
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        deliveryGetResponsesById: {
+          "net-a": [{ status: 500 }, { held: lateRetry.held }],
+          "net-b": [{ status: 200, body: OTHER_DELIVERY }],
+        },
+      }),
+    );
+    await userEvent.click(
+      await within(await findDeliveryPanel()).findByRole("button", { name: /try again/i }),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    const save = screen.getByRole("button", { name: /save delivery/i });
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(screen.getByLabelText("Delivery email 1")).toHaveValue("net-b@example.com");
+
+    lateRetry.release(200, STORED_DELIVERY);
+    await settle();
+
+    expect(screen.getByLabelText("Delivery email 1")).toHaveValue("net-b@example.com");
+    expect(screen.queryByLabelText("Delivery email 2")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Webhook URL")).toHaveValue("");
+    expect(screen.getByLabelText("Discord webhook URL")).toHaveValue("");
+    expect(screen.queryByTestId("webhook-secret-set")).not.toBeInTheDocument();
+  });
+
+  it("returns to loading while a retry is in flight", async () => {
+    const retryAnswer = heldResponse();
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponses: [{ status: 500 }, { held: retryAnswer.held }],
+      }),
+    );
+    const panel = await findDeliveryPanel();
+    await userEvent.click(await within(panel).findByRole("button", { name: /try again/i }));
+
+    await waitFor(() => expect(reads(calls, "/delivery-config")).toHaveLength(2));
+    expect(within(panel).getByRole("status")).toBeInTheDocument();
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: /try again/i })).not.toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: /save delivery/i })).toBeDisabled();
+  });
+
+  it("returns to the failed state when the retry fails too, and still recovers on the next", async () => {
+    const secondAnswer = heldResponse();
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponses: [
+          { status: 500 },
+          { held: secondAnswer.held },
+          { status: 200, body: STORED_DELIVERY },
+        ],
+      }),
+    );
+    const panel = await findDeliveryPanel();
+    await userEvent.click(await within(panel).findByRole("button", { name: /try again/i }));
+    await waitFor(() => expect(reads(calls, "/delivery-config")).toHaveLength(2));
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+
+    secondAnswer.release(500, { type: "/errors/internal", status: 500 });
+
+    expect(await within(panel).findByRole("alert")).toBeInTheDocument();
+    expect(within(panel).queryByRole("status")).not.toBeInTheDocument();
+    const save = within(panel).getByRole("button", { name: /save delivery/i });
+    const clear = within(panel).getByRole("button", { name: /clear delivery/i });
+    expect(save).toBeDisabled();
+    expect(clear).toBeDisabled();
+    await userEvent.click(save);
+    await userEvent.click(clear);
+    expect(writes(calls, "/delivery-config")).toEqual([]);
+
+    const retry = within(panel).getByRole("button", { name: /try again/i });
+    expect(retry).toBeEnabled();
+    await userEvent.click(retry);
+
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(reads(calls, "/delivery-config")).toHaveLength(3);
+    expect(within(panel).getByLabelText("Delivery email 1")).toHaveValue(
+      STORED_DELIVERY.emails[0],
+    );
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("never applies a retried read's late refusal after the route has moved on", async () => {
+    // The refusal path needs the same request guard as the success path: a
+    // late failure for net A must not mark net B's loaded panel as failed.
+    const lateRetry = heldResponse();
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        deliveryGetResponsesById: {
+          "net-a": [{ status: 500 }, { held: lateRetry.held }],
+          "net-b": [{ status: 200, body: OTHER_DELIVERY }],
+        },
+      }),
+    );
+    await userEvent.click(
+      await within(await findDeliveryPanel()).findByRole("button", { name: /try again/i }),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    const save = within(deliveryPanel()).getByRole("button", { name: /save delivery/i });
+    await waitFor(() => expect(save).toBeEnabled());
+
+    lateRetry.release(500, { type: "/errors/internal", status: 500 });
+    await settle();
+
+    expect(save).toBeEnabled();
+    expect(within(deliveryPanel()).queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Delivery email 1")).toHaveValue("net-b@example.com");
+  });
+
+  it("has no WCAG 2.1 AA violations in the failed state", async () => {
+    vi.stubGlobal("fetch", makeFetch({ deliveryGetStatus: 500, scheduleGetStatus: 500 }));
+    const router = createMemoryRouter(
+      [{ path: "/nets/:id/edit", element: <NetDefinitionFormPage /> }],
+      { initialEntries: ["/nets/abc/edit"] },
+    );
+    const { container } = render(<RouterProvider router={router} />);
+    await within(await findDeliveryPanel()).findByRole("button", { name: /try again/i });
+    await within(await findSchedulePanel()).findByRole("button", { name: /try again/i });
+
+    await expectNoAxeViolations(container);
+  });
+});
+
+describe("NetDefinitionFormPage schedule load guard", () => {
+  const FRIDAY = {
+    kind: "recurring",
+    timezone: "America/New_York",
+    frequency: "weekly",
+    timeOfDay: "21:30",
+    weekday: "friday",
+  };
+
+  it("sends no write when the schedule read failed", async () => {
+    // The schedule PUT is a full replace too: the starting values saved over a
+    // rule that could not be read would replace it.
+    const calls: Call[] = [];
+    renderAt("/nets/abc/edit", makeFetch({ calls, scheduleGetStatus: 500 }));
+    await waitFor(() => expect(reads(calls, "/schedule")).toHaveLength(1));
+    // The failed state, not the loading one: both disable the buttons.
+    await within(await findSchedulePanel()).findByRole("alert");
+
+    const panel = schedulePanel();
+    await userEvent.click(within(panel).getByRole("button", { name: /save schedule/i }));
+    await userEvent.click(within(panel).getByRole("button", { name: /clear schedule/i }));
+
+    expect(writes(calls, "/schedule")).toEqual([]);
+    expect(within(panel).getByRole("button", { name: /save schedule/i })).toBeDisabled();
+    expect(within(panel).getByRole("button", { name: /clear schedule/i })).toBeDisabled();
+  });
+
+  it("announces a failed read with the problem it was refused with, and a retry", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({ scheduleGetResponses: [{ status: 403, problem: FORBIDDEN }] }),
+    );
+
+    const panel = await findSchedulePanel();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      messageForProblemType(FORBIDDEN.type),
+    );
+    expect(within(panel).getByRole("button", { name: /try again/i })).toBeEnabled();
+    expect(within(panel).queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("recovers on Try again, re-reading only the schedule, and round-trips the stored rule", async () => {
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        scheduleGetResponses: [{ status: 500 }, { status: 200, body: FRIDAY }],
+      }),
+    );
+    const panel = await findSchedulePanel();
+    const retry = await within(panel).findByRole("button", { name: /try again/i });
+    const before = {
+      definition: calls.filter(
+        (c) => c.method === "GET" && /^\/api\/net-definitions\/abc$/.test(c.url),
+      ).length,
+      delivery: reads(calls, "/delivery-config").length,
+      occurrences: reads(calls, "/occurrences").length,
+    };
+
+    await userEvent.click(retry);
+
+    const save = within(panel).getByRole("button", { name: /save schedule/i });
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(within(panel).getByLabelText("Weekday")).toHaveValue("friday");
+    expect(within(panel).getByLabelText("Time of day")).toHaveValue("21:30");
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("status")).not.toBeInTheDocument();
+    expect(reads(calls, "/schedule")).toHaveLength(2);
+    expect({
+      definition: calls.filter(
+        (c) => c.method === "GET" && /^\/api\/net-definitions\/abc$/.test(c.url),
+      ).length,
+      delivery: reads(calls, "/delivery-config").length,
+      occurrences: reads(calls, "/occurrences").length,
+    }).toEqual(before);
+
+    await userEvent.click(save);
+
+    await waitFor(() =>
+      expect(writes(calls, "/schedule").map((c) => c.body)).toEqual([
+        expect.objectContaining({ weekday: "friday", timeOfDay: "21:30" }),
+      ]),
+    );
+  });
+
+  it("never applies a retried read's late answer after the route has moved on", async () => {
+    const lateRetry = heldResponse();
+    const calls: Call[] = [];
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        scheduleGetResponses: [{ status: 500 }, { held: lateRetry.held }, { status: 204 }],
+      }),
+    );
+    await userEvent.click(
+      await within(await findSchedulePanel()).findByRole("button", { name: /try again/i }),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    const save = within(schedulePanel()).getByRole("button", { name: /save schedule/i });
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(screen.getByLabelText("Weekday")).toHaveValue("tuesday");
+
+    lateRetry.release(200, FRIDAY);
+    await settle();
+
+    expect(screen.getByLabelText("Weekday")).toHaveValue("tuesday");
+    await userEvent.click(save);
+    await waitFor(() => expect(writes(calls, "/schedule")).toHaveLength(1));
+    expect(writes(calls, "/schedule")[0]).toMatchObject({
+      url: "/api/net-definitions/net-b/schedule",
+      body: expect.objectContaining({ weekday: "tuesday" }),
+    });
+  });
+
+  it("returns to loading while a retry is in flight", async () => {
+    const retryAnswer = heldResponse();
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        scheduleGetResponses: [{ status: 500 }, { held: retryAnswer.held }],
+      }),
+    );
+    const panel = await findSchedulePanel();
+    await userEvent.click(await within(panel).findByRole("button", { name: /try again/i }));
+
+    await waitFor(() => expect(reads(calls, "/schedule")).toHaveLength(2));
+    expect(within(panel).getByRole("status")).toBeInTheDocument();
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: /try again/i })).not.toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: /save schedule/i })).toBeDisabled();
+  });
+
+  it("never applies a retried read's late refusal after the route has moved on", async () => {
+    const lateRetry = heldResponse();
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        scheduleGetResponses: [{ status: 500 }, { held: lateRetry.held }, { status: 204 }],
+      }),
+    );
+    await userEvent.click(
+      await within(await findSchedulePanel()).findByRole("button", { name: /try again/i }),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    const save = within(schedulePanel()).getByRole("button", { name: /save schedule/i });
+    await waitFor(() => expect(save).toBeEnabled());
+
+    lateRetry.release(500, { type: "/errors/internal", status: 500 });
+    await settle();
+
+    expect(save).toBeEnabled();
+    expect(within(schedulePanel()).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("returns to the failed state when the retry fails too, and still recovers on the next", async () => {
+    const secondAnswer = heldResponse();
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        scheduleGetResponses: [
+          { status: 500 },
+          { held: secondAnswer.held },
+          { status: 200, body: FRIDAY },
+        ],
+      }),
+    );
+    const panel = await findSchedulePanel();
+    await userEvent.click(await within(panel).findByRole("button", { name: /try again/i }));
+    await waitFor(() => expect(reads(calls, "/schedule")).toHaveLength(2));
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+
+    secondAnswer.release(500, { type: "/errors/internal", status: 500 });
+
+    expect(await within(panel).findByRole("alert")).toBeInTheDocument();
+    expect(within(panel).queryByRole("status")).not.toBeInTheDocument();
+    const save = within(panel).getByRole("button", { name: /save schedule/i });
+    const clear = within(panel).getByRole("button", { name: /clear schedule/i });
+    expect(save).toBeDisabled();
+    expect(clear).toBeDisabled();
+    await userEvent.click(save);
+    await userEvent.click(clear);
+    expect(writes(calls, "/schedule")).toEqual([]);
+
+    const retry = within(panel).getByRole("button", { name: /try again/i });
+    expect(retry).toBeEnabled();
+    await userEvent.click(retry);
+
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(reads(calls, "/schedule")).toHaveLength(3);
+    expect(within(panel).getByLabelText("Weekday")).toHaveValue("friday");
+    expect(within(panel).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  const SCHEDULE_REFUSAL = {
+    type: "/errors/schedule-invalid",
+    status: 422,
+    detail: "weekday: is required for a weekly schedule",
+  };
+
+  /** What the panel's two hydrated controls show. */
+  const shownRule = (): { weekday: string; timeOfDay: string } => ({
+    weekday: (screen.getByLabelText("Weekday") as HTMLSelectElement).value,
+    timeOfDay: (screen.getByLabelText("Time of day") as HTMLInputElement).value,
+  });
+
+  /** Loads net A's Friday rule, then moves to net B, whose read is scripted. */
+  async function fromFridayNetTo(netB: ReadStep[], calls: Call[]): Promise<void> {
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        scheduleGetResponsesById: {
+          "net-a": [{ status: 200, body: FRIDAY }],
+          "net-b": netB,
+        },
+      }),
+    );
+    await waitFor(() => expect(screen.getByLabelText("Weekday")).toHaveValue("friday"));
+    expect(screen.getByLabelText("Time of day")).toHaveValue("21:30");
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() => expect(reads(calls, "/net-b/schedule")).toHaveLength(1));
+  }
+
+  it("does not carry one net's rule into another net whose read is still pending", async () => {
+    // The controls stay editable while a read is out, so net A's rule left in
+    // them is a draft of the wrong net.
+    const calls: Call[] = [];
+    await fromFridayNetTo([{ pending: true }], calls);
+    await settle();
+
+    expect(within(schedulePanel()).getByRole("status")).toBeInTheDocument();
+    expect(shownRule()).toEqual({ weekday: "tuesday", timeOfDay: "20:00" });
+    expect(
+      within(schedulePanel()).getByRole("button", { name: /save schedule/i }),
+    ).toBeDisabled();
+  });
+
+  it("does not carry one net's rule into another net whose read fails", async () => {
+    const calls: Call[] = [];
+    await fromFridayNetTo([{ status: 500 }], calls);
+    await within(schedulePanel()).findByRole("button", { name: /try again/i });
+
+    expect(shownRule()).toEqual({ weekday: "tuesday", timeOfDay: "20:00" });
+    expect(
+      within(schedulePanel()).getByRole("button", { name: /save schedule/i }),
+    ).toBeDisabled();
+  });
+
+  /** Net A loaded and its save refused, so the panel holds a save refusal. */
+  async function refuseASaveThenMoveTo(netB: ReadStep[], calls: Call[]): Promise<void> {
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        scheduleGetResponsesById: {
+          "net-a": [{ status: 200, body: FRIDAY }],
+          "net-b": netB,
+        },
+        scheduleStatus: 422,
+        scheduleProblem: SCHEDULE_REFUSAL,
+      }),
+    );
+    const save = within(await findSchedulePanel()).getByRole("button", {
+      name: /save schedule/i,
+    });
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.click(save);
+    await waitFor(() => expect(writes(calls, "/net-a/schedule")).toHaveLength(1));
+    expect(await within(schedulePanel()).findByRole("alert")).toBeInTheDocument();
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() => expect(reads(calls, "/net-b/schedule")).toHaveLength(1));
+  }
+
+  it("does not carry a save refusal into the next net", async () => {
+    const calls: Call[] = [];
+    await refuseASaveThenMoveTo([{ status: 204 }], calls);
+    await waitFor(() =>
+      expect(within(schedulePanel()).queryByRole("status")).not.toBeInTheDocument(),
+    );
+
+    expect(within(schedulePanel()).queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      within(schedulePanel()).getByRole("button", { name: /save schedule/i }),
+    ).toBeEnabled();
+  });
+
+  it("shows only the read failure in the next net, not the previous net's save refusal, and none once a retry loads", async () => {
+    const calls: Call[] = [];
+    await refuseASaveThenMoveTo([{ status: 500 }, { status: 204 }], calls);
+    const retry = await within(schedulePanel()).findByRole("button", { name: /try again/i });
+
+    expect(within(schedulePanel()).getAllByRole("alert")).toHaveLength(1);
+
+    await userEvent.click(retry);
+    await waitFor(() =>
+      expect(
+        within(schedulePanel()).getByRole("button", { name: /save schedule/i }),
+      ).toBeEnabled(),
+    );
+    expect(within(schedulePanel()).queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
+// --- Writes still in flight when the route moves to another net ------
+//
+// The edit route reuses the component across an id change, so a write issued
+// for net A is answered into whatever net is then on screen unless the page
+// drops it.
+
+describe("NetDefinitionFormPage delivery write in flight across a net change", () => {
+  const MINTED = { ...STORED_DELIVERY, webhookSecret: "one-time-secret" };
+  const REFUSAL = {
+    type: "/errors/delivery-config-invalid",
+    status: 422,
+    detail: "webhook url: must use https",
+  };
+
+  /** Everything the Delivery panel shows that a write's answer can change. */
+  const shown = (): Record<string, unknown> => {
+    const panel = deliveryPanel();
+    const value = (label: string): string =>
+      (within(panel).getByLabelText(label) as HTMLInputElement).value;
+    return {
+      emails: within(panel)
+        .queryAllByLabelText(/^Delivery email \d+$/)
+        .map((input) => (input as HTMLInputElement).value),
+      webhookUrl: value("Webhook URL"),
+      discordWebhookUrl: value("Discord webhook URL"),
+      secretSet: within(panel).queryByTestId("webhook-secret-set") !== null,
+      secretRevealed: within(panel).queryByTestId("webhook-secret-reveal") !== null,
+      alerts: within(panel).queryAllByRole("alert").length,
+    };
+  };
+
+  const button = (name: RegExp): HTMLElement =>
+    within(deliveryPanel()).getByRole("button", { name });
+
+  /**
+   * Loads net A, issues one write on it that the test still holds, then moves
+   * to net B and waits for B's own config to be on screen.
+   */
+  async function leaveNetAMidWrite(opts: {
+    write: "save" | "clear";
+    netA: unknown;
+    netB: { emails: string[] };
+    writeAnswers: ReadStep[];
+    calls: Call[];
+  }): Promise<void> {
+    const { calls } = opts;
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        deliveryGetResponsesById: {
+          "net-a": [{ status: 200, body: opts.netA }],
+          "net-b": [{ status: 200, body: opts.netB }],
+        },
+        ...(opts.write === "save"
+          ? { deliverySetResponses: opts.writeAnswers }
+          : { deliveryClearResponses: opts.writeAnswers }),
+      }),
+    );
+    await findDeliveryPanel();
+    const trigger = button(opts.write === "save" ? /save delivery/i : /clear delivery/i);
+    await waitFor(() => expect(trigger).toBeEnabled());
+    await userEvent.click(trigger);
+    await waitFor(() =>
+      expect(writes(calls, "/net-a/delivery-config").map((c) => c.method)).toEqual([
+        opts.write === "save" ? "PUT" : "DELETE",
+      ]),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() => expect(reads(calls, "/net-b/delivery-config")).toHaveLength(1));
+    await waitFor(() =>
+      expect(within(deliveryPanel()).queryByRole("status")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByLabelText("Delivery email 1")).toHaveValue(opts.netB.emails[0]);
+  }
+
+  const NET_B_SHOWN = {
+    emails: OTHER_DELIVERY.emails,
+    webhookUrl: "",
+    discordWebhookUrl: "",
+    secretSet: false,
+    secretRevealed: false,
+    alerts: 0,
+  };
+
+  it("applies a save's answer, not what was on screen, when the net has not changed", async () => {
+    // The positive side of the guard: the server's answer is the stored
+    // state, so every field of it replaces the panel's.
+    const answer = {
+      emails: ["as-stored@example.com"],
+      webhookUrl: "https://hooks.example.com/as-stored",
+      discordWebhookUrl: null,
+      webhookConfigured: true,
+      webhookSecretSet: true,
+    };
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        deliveryConfig: OTHER_DELIVERY,
+        deliverySetResponses: [{ status: 200, body: answer }],
+      }),
+    );
+    await findDeliveryPanel();
+    await waitFor(() => expect(button(/save delivery/i)).toBeEnabled());
+    expect(shown()).toEqual(NET_B_SHOWN);
+
+    await userEvent.click(button(/save delivery/i));
+
+    await waitFor(() =>
+      expect(shown()).toEqual({
+        emails: answer.emails,
+        webhookUrl: answer.webhookUrl,
+        discordWebhookUrl: "",
+        secretSet: true,
+        secretRevealed: false,
+        alerts: 0,
+      }),
+    );
+    expect(writes(calls, "/delivery-config")).toHaveLength(1);
+  });
+
+  it("shows a clear's refusal when the net has not changed", async () => {
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        deliveryConfig: STORED_DELIVERY,
+        deliveryClearResponses: [{ status: 500 }],
+      }),
+    );
+    await findDeliveryPanel();
+    await waitFor(() => expect(button(/clear delivery/i)).toBeEnabled());
+
+    await userEvent.click(button(/clear delivery/i));
+
+    expect(await within(deliveryPanel()).findByRole("alert")).toBeInTheDocument();
+    // A refused clear leaves the stored targets on screen and the panel usable.
+    expect(shown()).toMatchObject({ emails: STORED_DELIVERY.emails, alerts: 1 });
+    expect(button(/clear delivery/i)).toBeEnabled();
+    expect(writes(calls, "/delivery-config").map((c) => c.method)).toEqual(["DELETE"]);
+  });
+
+  it("leaves the next net's Save and Clear usable while the previous net's save is unanswered", async () => {
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "save",
+      netA: STORED_DELIVERY,
+      netB: OTHER_DELIVERY,
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    expect({
+      save: !(button(/save delivery/i) as HTMLButtonElement).disabled,
+      clear: !(button(/clear delivery/i) as HTMLButtonElement).disabled,
+    }).toEqual({ save: true, clear: true });
+  });
+
+  it("never applies the previous net's late save answer, or its one-time secret, to the next net", async () => {
+    const lateA = heldResponse();
+    const calls: Call[] = [];
+    await leaveNetAMidWrite({
+      write: "save",
+      netA: STORED_DELIVERY,
+      netB: OTHER_DELIVERY,
+      writeAnswers: [{ held: lateA.held }, { status: 200, body: OTHER_DELIVERY }],
+      calls,
+    });
+
+    lateA.release(200, MINTED);
+    await settle();
+
+    expect(shown()).toEqual(NET_B_SHOWN);
+    // One unedited Save on net B must send B's own targets, not net A's.
+    expect(button(/save delivery/i)).toBeEnabled();
+    await userEvent.click(button(/save delivery/i));
+    await waitFor(() =>
+      expect(writes(calls, "/net-b/delivery-config").map((c) => c.body)).toEqual([
+        { emails: OTHER_DELIVERY.emails, webhookUrl: null, discordWebhookUrl: null },
+      ]),
+    );
+  });
+
+  it("never applies the previous net's late save refusal to the next net", async () => {
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "save",
+      netA: STORED_DELIVERY,
+      netB: OTHER_DELIVERY,
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    lateA.release(422, REFUSAL);
+    await settle();
+
+    expect(shown()).toEqual(NET_B_SHOWN);
+    expect(button(/save delivery/i)).toBeEnabled();
+  });
+
+  it("never applies the previous net's late clear to the next net", async () => {
+    // Net B is the one with stored targets here: a clear answered into it
+    // would blank them, and the next Save would erase them and the secret.
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "clear",
+      netA: OTHER_DELIVERY,
+      netB: STORED_DELIVERY,
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    lateA.release(204, null);
+    await settle();
+
+    expect(shown()).toEqual({
+      emails: STORED_DELIVERY.emails,
+      webhookUrl: STORED_DELIVERY.webhookUrl,
+      discordWebhookUrl: STORED_DELIVERY.discordWebhookUrl,
+      secretSet: true,
+      secretRevealed: false,
+      alerts: 0,
+    });
+    expect(button(/save delivery/i)).toBeEnabled();
+  });
+
+  it("never applies the previous net's late clear refusal to the next net", async () => {
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "clear",
+      netA: STORED_DELIVERY,
+      netB: OTHER_DELIVERY,
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    lateA.release(500, { type: "/errors/internal", status: 500 });
+    await settle();
+
+    expect(shown()).toEqual(NET_B_SHOWN);
+    expect(button(/save delivery/i)).toBeEnabled();
+  });
+
+  it("keeps the next net's own save busy when the previous net's answer lands first", async () => {
+    // The previous net's answer must not end a busy state it did not start.
+    const lateA = heldResponse();
+    const ownB = heldResponse();
+    const calls: Call[] = [];
+    await leaveNetAMidWrite({
+      write: "save",
+      netA: STORED_DELIVERY,
+      netB: OTHER_DELIVERY,
+      writeAnswers: [{ held: lateA.held }, { held: ownB.held }],
+      calls,
+    });
+    expect(button(/save delivery/i)).toBeEnabled();
+    await userEvent.click(button(/save delivery/i));
+    await waitFor(() => expect(writes(calls, "/net-b/delivery-config")).toHaveLength(1));
+    expect(button(/save delivery/i)).toBeDisabled();
+
+    lateA.release(200, MINTED);
+    await settle();
+
+    expect(button(/save delivery/i)).toBeDisabled();
+    expect(shown()).toEqual(NET_B_SHOWN);
+
+    ownB.release(200, OTHER_DELIVERY);
+    await waitFor(() => expect(button(/save delivery/i)).toBeEnabled());
+    expect(shown()).toEqual(NET_B_SHOWN);
+  });
+
+  it("keeps the next net's own clear busy when the previous net's clear answer lands first", async () => {
+    // The clear twin: the previous net's clear must not end a busy state it
+    // did not start, any more than its save may.
+    const lateA = heldResponse();
+    const ownB = heldResponse();
+    const calls: Call[] = [];
+    await leaveNetAMidWrite({
+      write: "clear",
+      netA: OTHER_DELIVERY,
+      netB: STORED_DELIVERY,
+      writeAnswers: [{ held: lateA.held }, { held: ownB.held }],
+      calls,
+    });
+    expect(button(/clear delivery/i)).toBeEnabled();
+    await userEvent.click(button(/clear delivery/i));
+    await waitFor(() => expect(writes(calls, "/net-b/delivery-config")).toHaveLength(1));
+    expect(button(/save delivery/i)).toBeDisabled();
+    expect(button(/clear delivery/i)).toBeDisabled();
+
+    lateA.release(204, null);
+    await settle();
+
+    expect(button(/save delivery/i)).toBeDisabled();
+    expect(button(/clear delivery/i)).toBeDisabled();
+
+    ownB.release(204, null);
+    await waitFor(() => expect(button(/save delivery/i)).toBeEnabled());
+    expect(shown()).toEqual({
+      emails: [],
+      webhookUrl: "",
+      discordWebhookUrl: "",
+      secretSet: false,
+      secretRevealed: false,
+      alerts: 0,
+    });
+  });
+});
+
+describe("NetDefinitionFormPage schedule write in flight across a net change", () => {
+  const FRIDAY = {
+    kind: "recurring",
+    timezone: "America/New_York",
+    frequency: "weekly",
+    timeOfDay: "21:30",
+    weekday: "friday",
+  };
+  const MONDAY = { ...FRIDAY, timeOfDay: "19:00", weekday: "monday" };
+  const OCCURRENCE = { id: "o1", scheduledStartAt: "2027-01-05T20:00:00+00:00" };
+  const REFUSAL = {
+    type: "/errors/schedule-invalid",
+    status: 422,
+    detail: "weekday: is required for a weekly schedule",
+  };
+
+  /** Everything outside the controls that a schedule write's answer can change. */
+  const shown = (): Record<string, unknown> => {
+    const summary = screen.getByRole("region", { name: "Summary" });
+    const cadence = within(summary).getByText("Cadence").nextElementSibling?.textContent;
+    return {
+      occurrences: screen.getByLabelText("Upcoming occurrences").children.length,
+      railSaysScheduled: cadence !== CADENCE_NOT_SCHEDULED,
+      alerts: within(schedulePanel()).queryAllByRole("alert").length,
+    };
+  };
+
+  const button = (name: RegExp): HTMLElement =>
+    within(schedulePanel()).getByRole("button", { name });
+
+  /**
+   * Loads net A's Friday rule, issues one write on it that the test still
+   * holds, then moves to net B and waits for B's own read to have landed.
+   */
+  async function leaveNetAMidWrite(opts: {
+    write: "save" | "clear";
+    /** Net B's stored rule; `null` is a net with none. */
+    netB: { weekday: string } | null;
+    /** What every `GET .../occurrences` answers, for both nets. */
+    occurrences: unknown[];
+    writeAnswers: ReadStep[];
+    calls: Call[];
+  }): Promise<void> {
+    const { calls } = opts;
+    const router = renderAt(
+      "/nets/net-a/edit",
+      makeFetch({
+        calls,
+        occurrences: opts.occurrences,
+        scheduleGetResponsesById: {
+          "net-a": [{ status: 200, body: FRIDAY }],
+          "net-b": [opts.netB === null ? { status: 204 } : { status: 200, body: opts.netB }],
+        },
+        ...(opts.write === "save"
+          ? { scheduleSetResponses: opts.writeAnswers }
+          : { scheduleClearResponses: opts.writeAnswers }),
+      }),
+    );
+    await findSchedulePanel();
+    await waitFor(() => expect(screen.getByLabelText("Weekday")).toHaveValue("friday"));
+    const trigger = button(opts.write === "save" ? /save schedule/i : /clear schedule/i);
+    await waitFor(() => expect(trigger).toBeEnabled());
+    await userEvent.click(trigger);
+    await waitFor(() =>
+      expect(writes(calls, "/net-a/schedule").map((c) => c.method)).toEqual([
+        opts.write === "save" ? "PUT" : "DELETE",
+      ]),
+    );
+
+    await router.navigate("/nets/net-b/edit");
+    await waitFor(() => expect(reads(calls, "/net-b/schedule")).toHaveLength(1));
+    await waitFor(() => expect(reads(calls, "/net-b/occurrences")).toHaveLength(1));
+    await waitFor(() =>
+      expect(within(schedulePanel()).queryByRole("status")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Weekday")).toHaveValue(opts.netB?.weekday ?? "tuesday"),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Upcoming occurrences").children.length).toBe(
+        opts.occurrences.length,
+      ),
+    );
+  }
+
+  it("shows the occurrences a save answers with, not the ones read earlier, when the net has not changed", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        occurrences: [],
+        scheduleSetResponses: [{ status: 200, body: { occurrences: [OCCURRENCE] } }],
+      }),
+    );
+    await findSchedulePanel();
+    await waitFor(() => expect(button(/save schedule/i)).toBeEnabled());
+    expect(shown()).toEqual({ occurrences: 0, railSaysScheduled: false, alerts: 0 });
+
+    await userEvent.click(button(/save schedule/i));
+
+    await waitFor(() =>
+      expect(shown()).toEqual({ occurrences: 1, railSaysScheduled: true, alerts: 0 }),
+    );
+  });
+
+  it("shows a clear's refusal when the net has not changed", async () => {
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        storedSchedule: MONDAY,
+        occurrences: [OCCURRENCE],
+        scheduleClearResponses: [{ status: 500 }],
+      }),
+    );
+    await findSchedulePanel();
+    await waitFor(() => expect(button(/clear schedule/i)).toBeEnabled());
+    await waitFor(() =>
+      expect(shown()).toEqual({ occurrences: 1, railSaysScheduled: true, alerts: 0 }),
+    );
+
+    await userEvent.click(button(/clear schedule/i));
+
+    expect(await within(schedulePanel()).findByRole("alert")).toBeInTheDocument();
+    // A refused clear leaves the rule and its occurrences shown, and the panel usable.
+    expect(shown()).toEqual({ occurrences: 1, railSaysScheduled: true, alerts: 1 });
+    expect(button(/clear schedule/i)).toBeEnabled();
+    expect(writes(calls, "/schedule").map((c) => c.method)).toEqual(["DELETE"]);
+  });
+
+  it("leaves the next net's Save and Clear usable while the previous net's save is unanswered", async () => {
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "save",
+      netB: null,
+      occurrences: [],
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    expect({
+      save: !(button(/save schedule/i) as HTMLButtonElement).disabled,
+      clear: !(button(/clear schedule/i) as HTMLButtonElement).disabled,
+    }).toEqual({ save: true, clear: true });
+  });
+
+  it("never applies the previous net's late save answer to the next net", async () => {
+    // Net B has no rule and no occurrences; net A's answer carries both.
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "save",
+      netB: null,
+      occurrences: [],
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    lateA.release(200, { occurrences: [OCCURRENCE] });
+    await settle();
+
+    expect(shown()).toEqual({ occurrences: 0, railSaysScheduled: false, alerts: 0 });
+    expect(button(/save schedule/i)).toBeEnabled();
+  });
+
+  it("never applies the previous net's late save refusal to the next net", async () => {
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "save",
+      netB: null,
+      occurrences: [],
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    lateA.release(422, REFUSAL);
+    await settle();
+
+    expect(shown()).toEqual({ occurrences: 0, railSaysScheduled: false, alerts: 0 });
+    expect(button(/save schedule/i)).toBeEnabled();
+  });
+
+  it("never applies the previous net's late clear to the next net", async () => {
+    // Net B has a stored rule and an occurrence; a clear answered into it
+    // would show it as unscheduled.
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "clear",
+      netB: MONDAY,
+      occurrences: [OCCURRENCE],
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    lateA.release(204, null);
+    await settle();
+
+    expect(shown()).toEqual({ occurrences: 1, railSaysScheduled: true, alerts: 0 });
+    expect(button(/save schedule/i)).toBeEnabled();
+  });
+
+  it("never applies the previous net's late clear refusal to the next net", async () => {
+    const lateA = heldResponse();
+    await leaveNetAMidWrite({
+      write: "clear",
+      netB: MONDAY,
+      occurrences: [OCCURRENCE],
+      writeAnswers: [{ held: lateA.held }],
+      calls: [],
+    });
+
+    lateA.release(500, { type: "/errors/internal", status: 500 });
+    await settle();
+
+    expect(shown()).toEqual({ occurrences: 1, railSaysScheduled: true, alerts: 0 });
+    expect(button(/save schedule/i)).toBeEnabled();
+  });
+
+  it("keeps the next net's own save busy when the previous net's answer lands first", async () => {
+    // The previous net's answer must not end a busy state it did not start.
+    const lateA = heldResponse();
+    const ownB = heldResponse();
+    const calls: Call[] = [];
+    await leaveNetAMidWrite({
+      write: "save",
+      netB: null,
+      occurrences: [],
+      writeAnswers: [{ held: lateA.held }, { held: ownB.held }],
+      calls,
+    });
+    expect(button(/save schedule/i)).toBeEnabled();
+    await userEvent.click(button(/save schedule/i));
+    await waitFor(() => expect(writes(calls, "/net-b/schedule")).toHaveLength(1));
+    expect(button(/save schedule/i)).toBeDisabled();
+
+    lateA.release(200, { occurrences: [OCCURRENCE] });
+    await settle();
+
+    expect(button(/save schedule/i)).toBeDisabled();
+    expect(shown()).toEqual({ occurrences: 0, railSaysScheduled: false, alerts: 0 });
+
+    ownB.release(200, { occurrences: [] });
+    await waitFor(() => expect(button(/save schedule/i)).toBeEnabled());
+    expect(shown()).toEqual({ occurrences: 0, railSaysScheduled: true, alerts: 0 });
+  });
+
+  it("keeps the next net's own clear busy when the previous net's clear answer lands first", async () => {
+    // The clear twin: the previous net's clear must not end a busy state it
+    // did not start, any more than its save may.
+    const lateA = heldResponse();
+    const ownB = heldResponse();
+    const calls: Call[] = [];
+    await leaveNetAMidWrite({
+      write: "clear",
+      netB: MONDAY,
+      occurrences: [OCCURRENCE],
+      writeAnswers: [{ held: lateA.held }, { held: ownB.held }],
+      calls,
+    });
+    expect(button(/clear schedule/i)).toBeEnabled();
+    await userEvent.click(button(/clear schedule/i));
+    await waitFor(() => expect(writes(calls, "/net-b/schedule")).toHaveLength(1));
+    expect(button(/save schedule/i)).toBeDisabled();
+    expect(button(/clear schedule/i)).toBeDisabled();
+
+    lateA.release(204, null);
+    await settle();
+
+    expect(button(/save schedule/i)).toBeDisabled();
+    expect(button(/clear schedule/i)).toBeDisabled();
+    expect(shown()).toEqual({ occurrences: 1, railSaysScheduled: true, alerts: 0 });
+
+    ownB.release(204, null);
+    await waitFor(() => expect(button(/save schedule/i)).toBeEnabled());
+    expect(shown()).toEqual({ occurrences: 0, railSaysScheduled: false, alerts: 0 });
   });
 });
 
@@ -2595,15 +4124,21 @@ describe("NetDefinitionFormPage connection editor — assistive technology", () 
     );
     render(
       <>
-        <LiveRegion />
+        <div data-testid="live-region-host">
+          <LiveRegion />
+        </div>
         <RouterProvider router={router} />
       </>,
     );
+    // The page's panels show `status` lines of their own while they load, so
+    // the announcer is read from its own host, never from the whole screen.
+    const liveRegion = (): HTMLElement =>
+      within(screen.getByTestId("live-region-host")).getByRole("status");
     await screen.findAllByTestId("connection-row");
     // The announcer is a module singleton, so an earlier test's message is
     // still in it; clear it rather than reading a stale one as this one.
     act(() => announce(""));
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(liveRegion()).toBeEmptyDOMElement();
 
     await userEvent.click(
       within(rows()[1]).getByRole("button", { name: /move up/i }),
@@ -2613,7 +4148,7 @@ describe("NetDefinitionFormPage connection editor — assistive technology", () 
     // position 1), so focus must be placed deliberately rather than dropped
     // to the body.
     expect(rows()[0]).toHaveFocus();
-    expect(screen.getByRole("status").textContent).toMatch(/1.*2/);
+    expect(liveRegion().textContent).toMatch(/1.*2/);
   });
 
   it("has no WCAG 2.1 AA violations with a multi-row connection list", async () => {
@@ -2635,5 +4170,976 @@ describe("NetDefinitionFormPage connection editor — assistive technology", () 
     await screen.findAllByTestId("connection-row");
 
     await expectNoAxeViolations(container);
+  });
+});
+
+describe("NetDefinitionFormPage — the rail's Cadence on an existing net", () => {
+  const FRIDAY_RULE = {
+    kind: "recurring",
+    timezone: "America/New_York",
+    frequency: "weekly",
+    timeOfDay: "21:30",
+    weekday: "friday",
+  };
+
+  /** The value beside the rail's Cadence label. */
+  const cadence = (): string => {
+    const summary = screen.getByRole("region", { name: "Summary" });
+    const label = within(summary).getByText("Cadence");
+    return label.nextElementSibling?.textContent ?? "";
+  };
+
+  async function scheduleReady(): Promise<void> {
+    await waitFor(() => expect(screen.getByRole("button", { name: /save schedule/i })).toBeEnabled());
+  }
+
+  it("reads not scheduled for a net with no stored rule", async () => {
+    renderAt("/nets/abc/edit", makeFetch({}));
+    await scheduleReady();
+
+    expect(cadence()).toBe(CADENCE_NOT_SCHEDULED);
+    // The rail says something, not nothing.
+    expect(cadence().trim()).not.toBe("");
+  });
+
+  it("does not carry a touched draft into the next net when that net's rule cannot be read", async () => {
+    // The first net's read fails and is retried to a loaded panel, so the
+    // owner can touch a control; the second net's read then fails for good.
+    const router = renderAt(
+      "/nets/first-net/edit",
+      makeFetch({
+        scheduleGetResponses: [{ status: 500 }, { status: 204 }, { status: 500 }],
+      }),
+    );
+    await userEvent.click(
+      await within(await findSchedulePanel()).findByRole("button", { name: /try again/i }),
+    );
+    await scheduleReady();
+    await userEvent.selectOptions(screen.getByLabelText("Weekday"), "friday");
+    expect(cadence()).toMatch(/friday/i);
+
+    await router.navigate("/nets/second-net/edit");
+
+    await waitFor(() => expect(cadence()).toBe(CADENCE_NOT_SCHEDULED));
+    await within(await findSchedulePanel()).findByRole("button", { name: /try again/i });
+    expect(
+      screen.getByRole("button", { name: /save schedule/i }),
+    ).toBeDisabled();
+    // The controls too, not only the rail: the draft itself must be gone.
+    expect(screen.getByLabelText("Weekday")).toHaveValue("tuesday");
+  });
+
+  it("previews the draft once the owner changes a schedule control, and keeps it after a save", async () => {
+    renderAt("/nets/abc/edit", makeFetch({ occurrences: [] }));
+    await scheduleReady();
+
+    await userEvent.selectOptions(screen.getByLabelText("Weekday"), "friday");
+    expect(cadence()).not.toBe(CADENCE_NOT_SCHEDULED);
+    expect(cadence()).toMatch(/friday/i);
+
+    await userEvent.click(screen.getByRole("button", { name: /save schedule/i }));
+    await scheduleReady();
+    expect(cadence()).toMatch(/friday/i);
+  });
+
+  it("returns to not scheduled once a stored rule is cleared", async () => {
+    renderAt("/nets/abc/edit", makeFetch({ storedSchedule: FRIDAY_RULE, occurrences: [] }));
+    await waitFor(() => expect(cadence()).toMatch(/friday/i));
+    await scheduleReady();
+
+    await userEvent.click(screen.getByRole("button", { name: /clear schedule/i }));
+
+    await waitFor(() => expect(cadence()).toBe(CADENCE_NOT_SCHEDULED));
+  });
+
+  it("previews the draft again when the owner changes a control after a clear", async () => {
+    renderAt("/nets/abc/edit", makeFetch({ storedSchedule: FRIDAY_RULE, occurrences: [] }));
+    await waitFor(() => expect(cadence()).toMatch(/friday/i));
+    await scheduleReady();
+    await userEvent.click(screen.getByRole("button", { name: /clear schedule/i }));
+    await waitFor(() => expect(cadence()).toBe(CADENCE_NOT_SCHEDULED));
+
+    await userEvent.selectOptions(screen.getByLabelText("Weekday"), "monday");
+
+    expect(cadence()).toMatch(/monday/i);
+  });
+
+  it("shows a stored rule even when it matches the panel's starting values", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        storedSchedule: { kind: "recurring", timezone: "America/New_York", frequency: "weekly", timeOfDay: "20:00", weekday: "tuesday" },
+      }),
+    );
+    await scheduleReady();
+
+    expect(cadence()).not.toBe(CADENCE_NOT_SCHEDULED);
+    expect(cadence()).toMatch(/tuesday/i);
+  });
+
+  it("does not carry a stored rule's cadence into the next net, which has none", async () => {
+    const router = renderAt(
+      "/nets/scheduled-net/edit",
+      makeFetch({ schedulesById: { "scheduled-net": FRIDAY_RULE } }),
+    );
+    await waitFor(() => expect(cadence()).toMatch(/friday/i));
+
+    await router.navigate("/nets/unscheduled-net/edit");
+
+    await waitFor(() => expect(screen.getByLabelText("Weekday")).toHaveValue("tuesday"));
+    await scheduleReady();
+    expect(cadence()).toBe(CADENCE_NOT_SCHEDULED);
+  });
+
+  it("shows the stored rule after the owner saves the panel's starting values untouched", async () => {
+    renderAt("/nets/abc/edit", makeFetch({ occurrences: [] }));
+    await scheduleReady();
+    expect(cadence()).toBe(CADENCE_NOT_SCHEDULED);
+
+    await userEvent.click(screen.getByRole("button", { name: /save schedule/i }));
+
+    // The PUT stored Weekly · Tuesday 20:00, so the rail names that rule.
+    await waitFor(() => expect(cadence()).not.toBe(CADENCE_NOT_SCHEDULED));
+    expect(cadence()).toMatch(/tuesday/i);
+  });
+
+  it("shows the stored rule after a clear followed by a save with no control changed", async () => {
+    renderAt("/nets/abc/edit", makeFetch({ storedSchedule: FRIDAY_RULE, occurrences: [] }));
+    await waitFor(() => expect(cadence()).toMatch(/friday/i));
+    await scheduleReady();
+    await userEvent.click(screen.getByRole("button", { name: /clear schedule/i }));
+    await waitFor(() => expect(cadence()).toBe(CADENCE_NOT_SCHEDULED));
+
+    await userEvent.click(screen.getByRole("button", { name: /save schedule/i }));
+
+    await waitFor(() => expect(cadence()).toMatch(/friday/i));
+  });
+
+  it("stays not scheduled when a save of the starting values is refused", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({ scheduleStatus: 422, scheduleProblem: { type: "/errors/schedule-invalid", title: "Invalid", status: 422 } }),
+    );
+    await scheduleReady();
+
+    await userEvent.click(screen.getByRole("button", { name: /save schedule/i }));
+    await scheduleReady();
+
+    expect(cadence()).toBe(CADENCE_NOT_SCHEDULED);
+  });
+
+  it("does not carry one net's touched draft into the next net, which has no rule", async () => {
+    const router = renderAt("/nets/first-net/edit", makeFetch({}));
+    await scheduleReady();
+    await userEvent.selectOptions(screen.getByLabelText("Weekday"), "friday");
+    expect(cadence()).toMatch(/friday/i);
+
+    await router.navigate("/nets/second-net/edit");
+
+    await waitFor(() => expect(screen.getByLabelText("Weekday")).toHaveValue("tuesday"));
+    await scheduleReady();
+    expect(cadence()).toBe(CADENCE_NOT_SCHEDULED);
+  });
+});
+
+// --- Refused delivery recipients ---------------------------------------------
+
+const NOT_STAFF = "/errors/delivery-recipient-not-staff";
+
+const OWNER_ONLY_DELIVERY = {
+  emails: ["owner@example.com"],
+  webhookUrl: null,
+  discordWebhookUrl: null,
+  webhookConfigured: false,
+  webhookSecretSet: false,
+};
+
+/** Loads the owner-only config, adds a second row and types `typed` into it. */
+async function addRowTyping(typed: string): Promise<void> {
+  await waitFor(() =>
+    expect(screen.getByLabelText("Delivery email 1")).toHaveValue("owner@example.com"),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Add email" }));
+  await userEvent.type(screen.getByLabelText("Delivery email 2"), typed);
+}
+
+/** The id the panel's error carries, which a marked row must point at. */
+function deliveryAlertId(): string {
+  const id = within(deliveryPanel()).getByRole("alert").id;
+  expect(id).not.toBe("");
+  return id;
+}
+
+describe("NetDefinitionFormPage refused delivery recipients", () => {
+  it("marks exactly the rows the server refused, matching them in any case", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        definition: { ...created, id: "abc" },
+        deliveryConfig: OWNER_ONLY_DELIVERY,
+        deliverySetStatus: 422,
+        deliverySetProblem: {
+          type: NOT_STAFF,
+          status: 422,
+          refusedEmails: ["outsider@example.com"],
+        },
+      }),
+    );
+    await addRowTyping("  Outsider@Example.COM");
+
+    await userEvent.click(screen.getByRole("button", { name: /save delivery/i }));
+    await within(deliveryPanel()).findByRole("alert");
+
+    const refused = screen.getByLabelText("Delivery email 2");
+    const kept = screen.getByLabelText("Delivery email 1");
+    expect(refused).toHaveAttribute("aria-invalid", "true");
+    expect(refused.getAttribute("aria-describedby")?.split(" ")).toContain(deliveryAlertId());
+    expect(kept).not.toHaveAttribute("aria-invalid", "true");
+    expect(kept.getAttribute("aria-describedby") ?? "").not.toContain(deliveryAlertId());
+  });
+
+  it("marks a refused row whose value is padded with non-breaking spaces", async () => {
+    // An email input strips ASCII whitespace from its value and nothing else,
+    // so a pasted non-breaking space stays in the row. The save trims it and
+    // the server names the trimmed address; the row must still be found.
+    const NBSP = "\u00a0";
+    const padded = `${NBSP}Outsider@Example.com${NBSP}`;
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        calls,
+        definition: { ...created, id: "abc" },
+        deliveryConfig: OWNER_ONLY_DELIVERY,
+        deliverySetStatus: 422,
+        deliverySetProblem: {
+          type: NOT_STAFF,
+          status: 422,
+          refusedEmails: ["outsider@example.com"],
+        },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 1")).toHaveValue("owner@example.com"),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add email" }));
+    fireEvent.change(screen.getByLabelText("Delivery email 2"), { target: { value: padded } });
+    // The premise: the input kept the padding, so the row's own value is not
+    // the address the server will name.
+    expect(screen.getByLabelText("Delivery email 2")).toHaveValue(padded);
+
+    await userEvent.click(screen.getByRole("button", { name: /save delivery/i }));
+    await within(deliveryPanel()).findByRole("alert");
+
+    expect(
+      calls.find((c) => c.method === "PUT" && c.url.endsWith("/delivery-config"))?.body,
+    ).toMatchObject({ emails: ["owner@example.com", "Outsider@Example.com"] });
+    const refused = screen.getByLabelText("Delivery email 2");
+    expect(refused).toHaveValue(padded);
+    expect(refused).toHaveAttribute("aria-invalid", "true");
+    expect(refused.getAttribute("aria-describedby")?.split(" ")).toContain(deliveryAlertId());
+    expect(screen.getByLabelText("Delivery email 1")).not.toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("clears the marks once the refused row is edited and the save lands", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        definition: { ...created, id: "abc" },
+        deliveryConfig: OWNER_ONLY_DELIVERY,
+        deliverySetResponses: [
+          {
+            status: 422,
+            problem: { type: NOT_STAFF, status: 422, refusedEmails: ["outsider@example.com"] },
+          },
+          {
+            status: 200,
+            body: { ...OWNER_ONLY_DELIVERY, emails: ["owner@example.com", "co-owner@example.com"] },
+          },
+        ],
+      }),
+    );
+    await addRowTyping("outsider@example.com");
+    const save = screen.getByRole("button", { name: /save delivery/i });
+    await userEvent.click(save);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 2")).toHaveAttribute("aria-invalid", "true"),
+    );
+
+    const row = screen.getByLabelText("Delivery email 2");
+    await userEvent.clear(row);
+    await userEvent.type(row, "co-owner@example.com");
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.click(save);
+
+    await waitFor(() =>
+      expect(within(deliveryPanel()).queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    for (const label of ["Delivery email 1", "Delivery email 2"]) {
+      expect(screen.getByLabelText(label)).not.toHaveAttribute("aria-invalid", "true");
+    }
+  });
+
+  it("keeps the mark on the refused address when a row above it is removed", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        definition: { ...created, id: "abc" },
+        deliveryConfig: OWNER_ONLY_DELIVERY,
+        deliverySetStatus: 422,
+        deliverySetProblem: { type: NOT_STAFF, status: 422, refusedEmails: ["outsider@example.com"] },
+      }),
+    );
+    await addRowTyping("outsider@example.com");
+    await userEvent.click(screen.getByRole("button", { name: /save delivery/i }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 2")).toHaveAttribute("aria-invalid", "true"),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove delivery email 1" }));
+
+    const moved = screen.getByLabelText("Delivery email 1");
+    expect(moved).toHaveValue("outsider@example.com");
+    expect(moved).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("drops the earlier marks when a later save is refused for another reason", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        definition: { ...created, id: "abc" },
+        deliveryConfig: OWNER_ONLY_DELIVERY,
+        deliverySetResponses: [
+          {
+            status: 422,
+            problem: { type: NOT_STAFF, status: 422, refusedEmails: ["outsider@example.com"] },
+          },
+          { status: 422, problem: { type: "/errors/delivery-config-invalid", status: 422 } },
+        ],
+      }),
+    );
+    await addRowTyping("outsider@example.com");
+    const save = screen.getByRole("button", { name: /save delivery/i });
+    await userEvent.click(save);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 2")).toHaveAttribute("aria-invalid", "true"),
+    );
+
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.click(save);
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("Delivery email 2")).not.toHaveAttribute("aria-invalid", "true"),
+    );
+    expect(screen.getByLabelText("Delivery email 1")).not.toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("marks no row for a refusal that names none", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        definition: { ...created, id: "abc" },
+        deliveryConfig: OWNER_ONLY_DELIVERY,
+        deliverySetStatus: 422,
+        deliverySetProblem: { type: "/errors/delivery-config-invalid", status: 422 },
+      }),
+    );
+    await addRowTyping("outsider@example.com");
+
+    await userEvent.click(screen.getByRole("button", { name: /save delivery/i }));
+    await within(deliveryPanel()).findByRole("alert");
+
+    for (const label of ["Delivery email 1", "Delivery email 2"]) {
+      expect(screen.getByLabelText(label)).not.toHaveAttribute("aria-invalid", "true");
+    }
+  });
+});
+
+// --- What each panel holds, and what it leaves alone ------------------
+
+/** `base`, except the requests `answer` takes, which the test answers itself. */
+function answering(
+  base: ReturnType<typeof makeFetch>,
+  answer: (method: string, url: string) => Promise<Response> | Response | undefined,
+) {
+  return vi.fn(async (url: string, init?: RequestInit) =>
+    (await answer(init?.method ?? "GET", url)) ?? base(url, init),
+  );
+}
+
+const requested = (mock: ReturnType<typeof answering>, method: string, suffix: string): number =>
+  mock.mock.calls.filter(([url, init]) => (init?.method ?? "GET") === method && url.endsWith(suffix))
+    .length;
+
+const namedButton = (name: string): HTMLElement => screen.getByRole("button", { name });
+
+/** Waits until the definition and both panels are loaded and may be saved. */
+async function editPageReady(): Promise<void> {
+  await screen.findByRole("group", { name: "Schedule" });
+  await waitFor(() => {
+    expect(namedButton("Save changes")).toBeEnabled();
+    expect(namedButton("Save schedule")).toBeEnabled();
+    expect(namedButton("Save delivery")).toBeEnabled();
+  });
+}
+
+const ownerNames = (): string[] =>
+  within(screen.getByRole("group", { name: "Owners" }))
+    .queryAllByRole("button", { name: /^Remove / })
+    .map((control) => control.getAttribute("aria-label")?.replace("Remove ", "") ?? "");
+
+const TWO_OWNERS = [
+  { accountId: "me", callsign: "W1AW" },
+  { accountId: "other", callsign: "K2XYZ" },
+];
+
+describe("NetDefinitionFormPage requests before the account is through the gate", () => {
+  it.each([
+    ["signed out", { meStatus: 401 }, "sign-in"],
+    ["unconsented", { me: { ...account, consentRequired: true } }, "consent"],
+    ["without a callsign", { me: { ...account, callsign: null } }, "profile"],
+  ])("asks for nothing about the net when the visitor is %s", async (_who, me, destination) => {
+    const calls: Call[] = [];
+    renderAt("/nets/abc/edit", makeFetch({ ...me, calls }));
+
+    await screen.findByTestId(destination);
+    await settle();
+
+    expect(calls.map((c) => c.url)).toEqual(["/api/accounts/me"]);
+  });
+
+  it("asks for nothing about the net while the account is still being read", async () => {
+    const mock = answering(makeFetch({}), (_method, url) =>
+      url === "/api/accounts/me" ? new Promise<Response>(() => {}) : undefined,
+    );
+    renderAt("/nets/abc/edit", mock);
+    await waitFor(() => expect(requested(mock, "GET", "/api/accounts/me")).toBe(1));
+    await settle();
+
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("NetDefinitionFormPage owner operations", () => {
+  const callsignBox = (): HTMLElement => screen.getByLabelText("Add co-owner by callsign");
+  const definition = { ...created, id: "abc", owners: TWO_OWNERS };
+  const REFUSED = { type: "/errors/last-owner", status: 409 };
+
+  it("empties the callsign box once the owner is added", async () => {
+    renderAt("/nets/abc/edit", makeFetch({ definition }));
+    await editPageReady();
+    await userEvent.type(callsignBox(), "KC0XXX");
+
+    await userEvent.click(namedButton("+ Add owner"));
+
+    await waitFor(() => expect(callsignBox()).toHaveValue(""));
+    expect(callsignBox()).toBeEnabled();
+  });
+
+  it("keeps the typed callsign when the add is refused, and leaves the controls usable", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      answering(makeFetch({ definition }), (method, url) =>
+        method === "POST" && url.endsWith("/owners") ? jsonResponse(409, REFUSED) : undefined,
+      ),
+    );
+    await editPageReady();
+    await userEvent.type(callsignBox(), "KC0XXX");
+
+    await userEvent.click(namedButton("+ Add owner"));
+
+    await within(screen.getByRole("group", { name: "Owners" })).findByRole("alert");
+    expect(callsignBox()).toHaveValue("KC0XXX");
+    expect(callsignBox()).toBeEnabled();
+    expect(namedButton("+ Add owner")).toBeEnabled();
+  });
+
+  it("disables only the owner controls while an operation is unanswered", async () => {
+    const removal = heldResponse();
+    renderAt(
+      "/nets/abc/edit",
+      answering(makeFetch({ definition }), (method) =>
+        method === "DELETE" ? removal.held : undefined,
+      ),
+    );
+    await editPageReady();
+    const controls = (): HTMLElement[] => [
+      callsignBox(),
+      namedButton("+ Add owner"),
+      namedButton("Remove W1AW"),
+      namedButton("Remove K2XYZ"),
+    ];
+
+    await userEvent.click(namedButton("Remove K2XYZ"));
+
+    for (const control of controls()) {
+      expect(control).toBeDisabled();
+    }
+    for (const save of ["Save changes", "Save schedule", "Save delivery"]) {
+      expect(namedButton(save)).toBeEnabled();
+    }
+    expect(screen.getByLabelText("Title")).toBeEnabled();
+
+    removal.release(204, null);
+    await waitFor(() => expect(callsignBox()).toBeEnabled());
+    for (const control of controls()) {
+      expect(control).toBeEnabled();
+    }
+  });
+
+  it("clears the last refusal as the next operation starts", async () => {
+    const answers = [Promise.resolve(jsonResponse(409, REFUSED)), new Promise<Response>(() => {})];
+    renderAt(
+      "/nets/abc/edit",
+      answering(makeFetch({ definition }), (method) =>
+        method === "DELETE" ? answers.shift() : undefined,
+      ),
+    );
+    await editPageReady();
+    await userEvent.click(namedButton("Remove K2XYZ"));
+    const owners = within(screen.getByRole("group", { name: "Owners" }));
+    await owners.findByRole("alert");
+
+    await userEvent.click(namedButton("Remove K2XYZ"));
+
+    expect(answers).toHaveLength(0);
+    expect(owners.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
+describe("NetDefinitionFormPage definition save", () => {
+  it("shows the owners and the share link the save answered with", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        definition: { ...created, id: "abc" },
+        mutateStatus: 200,
+        mutateBody: { ...created, id: "abc", linkToken: "tok-reissued", owners: TWO_OWNERS },
+      }),
+    );
+    await editPageReady();
+    expect(ownerNames()).toEqual(["W1AW"]);
+
+    await userEvent.click(namedButton("Save changes"));
+
+    await waitFor(() => expect(ownerNames()).toEqual(["W1AW", "K2XYZ"]));
+    expect((screen.getByLabelText("Share link") as HTMLInputElement).value).toMatch(
+      /\/tok-reissued$/,
+    );
+  });
+
+  it("keeps a failure no row caused on screen while the connection list is edited", async () => {
+    renderAt("/nets/abc/edit", makeFetch({ mutateStatus: 500, mutateBody: { status: 500 } }));
+    await editPageReady();
+    await userEvent.click(namedButton("Save changes"));
+    await screen.findByTestId("save-error");
+
+    await userEvent.click(namedButton("Add connection"));
+
+    expect(screen.getAllByTestId("connection-row")).toHaveLength(2);
+    expect(screen.getByTestId("save-error")).toBeInTheDocument();
+  });
+
+  it("disables every one of the definition's own controls while it is unanswered, and no other panel's", async () => {
+    const save = heldResponse();
+    renderAt(
+      "/nets/abc/edit",
+      answering(makeFetch({ definition: { ...created, id: "abc" } }), (method, url) =>
+        method === "PUT" && url.endsWith("/connections") ? save.held : undefined,
+      ),
+    );
+    await editPageReady();
+    const own = (): HTMLElement[] => [
+      ...["Identity", "Operating", "Ways to reach this net", "Geography"].flatMap((name) => {
+        const group = screen.getByRole("group", { name });
+        const controls = [...group.querySelectorAll<HTMLElement>("input, select, textarea, button")];
+        expect(controls.length).toBeGreaterThan(0);
+        return controls;
+      }),
+      ...within(screen.getByRole("radiogroup", { name: "Visibility" })).getAllByRole("radio"),
+      namedButton("Save changes"),
+    ];
+    const usable = (): HTMLElement[] => own().filter((control) => !control.matches(":disabled"));
+    const others = (): HTMLElement[] => [
+      namedButton("Save schedule"),
+      namedButton("Clear schedule"),
+      screen.getByLabelText("Timezone"),
+      namedButton("Save delivery"),
+      namedButton("Clear delivery"),
+      screen.getByLabelText("Webhook URL"),
+      screen.getByLabelText("Add co-owner by callsign"),
+      namedButton("+ Add owner"),
+    ];
+    const usableBefore = usable().length;
+
+    await userEvent.click(namedButton("Save changes"));
+
+    expect(usable()).toEqual([]);
+    for (const control of others()) {
+      expect(control).toBeEnabled();
+    }
+
+    save.release(200, { ...created, id: "abc" });
+    await waitFor(() => expect(namedButton("Save changes")).toBeEnabled());
+    expect(usable()).toHaveLength(usableBefore);
+  });
+});
+
+describe("NetDefinitionFormPage panels that work alone", () => {
+  it.each([
+    ["Save schedule", "/schedule", ["Timezone", "Clear schedule"], ["Webhook URL", "Save delivery"]],
+    ["Save delivery", "/delivery-config", ["Webhook URL", "Clear delivery"], ["Timezone", "Save schedule"]],
+  ])("%s disables its own panel only while it is unanswered", async (save, path, own, others) => {
+    const mock = answering(makeFetch({}), (method, url) =>
+      method === "PUT" && url.endsWith(path) ? new Promise<Response>(() => {}) : undefined,
+    );
+    renderAt("/nets/abc/edit", mock);
+    await editPageReady();
+    const control = (name: string): HTMLElement =>
+      screen.queryByRole("button", { name }) ?? screen.getByLabelText(name);
+
+    await userEvent.click(namedButton(save));
+
+    expect(requested(mock, "PUT", path)).toBe(1);
+    for (const name of [save, ...own]) {
+      expect(control(name)).toBeDisabled();
+    }
+    for (const name of [...others, "Save changes", "Title", "+ Add owner"]) {
+      expect(control(name)).toBeEnabled();
+    }
+    for (const card of within(screen.getByRole("radiogroup", { name: "Visibility" })).getAllByRole("radio")) {
+      expect(card).toBeEnabled();
+    }
+  });
+
+  it("still saves the schedule, the delivery and an owner when the definition cannot be read", async () => {
+    const calls: Call[] = [];
+    renderAt("/nets/abc/edit", makeFetch({ calls, definitionStatus: 404 }));
+    await screen.findByRole("alert");
+    await waitFor(() => {
+      expect(namedButton("Save schedule")).toBeEnabled();
+      expect(namedButton("Save delivery")).toBeEnabled();
+    });
+
+    await userEvent.click(namedButton("Save schedule"));
+    await userEvent.click(namedButton("Save delivery"));
+
+    await waitFor(() => {
+      expect(writes(calls, "/abc/schedule")).toHaveLength(1);
+      expect(writes(calls, "/abc/delivery-config")).toHaveLength(1);
+    });
+    expect(namedButton("Save changes")).toBeDisabled();
+
+    await userEvent.type(screen.getByLabelText("Add co-owner by callsign"), "KC0XXX");
+    await userEvent.click(namedButton("+ Add owner"));
+    await waitFor(() =>
+      expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/abc/owners"))).toHaveLength(1),
+    );
+  });
+
+  it("keeps Schedule and Owners inside the form, and Delivery outside it", async () => {
+    renderAt("/nets/abc/edit", makeFetch({}));
+    await editPageReady();
+
+    const form = screen.getByLabelText("Title").closest("form");
+    expect(form).not.toBeNull();
+    expect(form).toContainElement(screen.getByRole("group", { name: "Schedule" }));
+    expect(form).toContainElement(screen.getByRole("group", { name: "Owners" }));
+    expect(form).not.toContainElement(namedButton("Save delivery"));
+  });
+
+  it("never lists the previous net's late occurrences under the next net", async () => {
+    const lateA = heldResponse();
+    const ofNetB = [
+      { id: "b1", scheduledStartAt: "2027-02-05T20:00:00+00:00" },
+      { id: "b2", scheduledStartAt: "2027-02-12T20:00:00+00:00" },
+    ];
+    const listed = (): number => screen.getByLabelText("Upcoming occurrences").children.length;
+    const router = renderAt(
+      "/nets/net-a/edit",
+      answering(makeFetch({ occurrences: ofNetB }), (_method, url) =>
+        url.endsWith("/net-a/occurrences") ? lateA.held : undefined,
+      ),
+    );
+    await editPageReady();
+    expect(listed()).toBe(0);
+    await router.navigate("/nets/net-b/edit");
+    // Net B's own list must be on screen first, or its answer would hide net A's.
+    await waitFor(() => expect(listed()).toBe(2));
+
+    lateA.release(200, {
+      occurrences: [{ id: "o1", scheduledStartAt: "2027-01-05T20:00:00+00:00" }],
+    });
+    await settle();
+
+    expect(listed()).toBe(2);
+  });
+
+  it("raises no alert when only the upcoming occurrences cannot be read", async () => {
+    const occurrences = heldResponse();
+    renderAt(
+      "/nets/abc/edit",
+      answering(makeFetch({}), (_method, url) =>
+        url.endsWith("/occurrences") ? occurrences.held : undefined,
+      ),
+    );
+    await editPageReady();
+
+    occurrences.release(500, { type: "/errors/internal", status: 500 });
+    await settle();
+
+    expect(screen.queryAllByRole("alert")).toHaveLength(0);
+    expect(namedButton("Save changes")).toBeEnabled();
+    expect(namedButton("Save schedule")).toBeEnabled();
+  });
+});
+
+describe("NetDefinitionFormPage revealed signing secret", () => {
+  const MINTED = { ...STORED_DELIVERY, webhookSecret: "one-time-secret" };
+
+  // jsdom has no clipboard, so the test that needs one defines it.
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  /** Saves the delivery panel once and waits for the secret that save minted. */
+  async function revealSecret(opts: Parameters<typeof makeFetch>[0]): Promise<void> {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({
+        deliverySetResponses: [{ status: 200, body: MINTED }, { pending: true }],
+        ...opts,
+      }),
+    );
+    await editPageReady();
+    await userEvent.click(namedButton("Save delivery"));
+    await screen.findByTestId("webhook-secret-reveal");
+    await waitFor(() => expect(namedButton("Save delivery")).toBeEnabled());
+  }
+
+  it.each(["Save delivery", "Clear delivery"])("goes as soon as the next %s starts", async (next) => {
+    await revealSecret({ deliveryClearResponses: [{ pending: true }] });
+
+    await userEvent.click(namedButton(next));
+
+    expect(namedButton(next)).toBeDisabled();
+    expect(screen.queryByTestId("webhook-secret-reveal")).not.toBeInTheDocument();
+  });
+
+  it("is what Copy writes to the clipboard", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await revealSecret({});
+
+    await userEvent.click(namedButton("Copy webhook signing secret"));
+
+    expect(writeText.mock.calls).toEqual([["one-time-secret"]]);
+  });
+});
+
+describe("NetDefinitionFormPage create, its bot checks and the page it becomes", () => {
+  const TOKEN = "/api/form-tokens";
+
+  /** Fills what a create needs: a title and the first way in's frequency. */
+  async function fillCreateForm(): Promise<void> {
+    fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "Typed Title" } });
+    fireEvent.change(screen.getByLabelText("Frequency (MHz)"), { target: { value: "14.230" } });
+  }
+
+  it("reads the form token once on create, without waiting for the account", async () => {
+    const me = heldResponse();
+    const mock = answering(makeFetch({}), (_method, url) => {
+      if (url === "/api/accounts/me") {
+        return me.held;
+      }
+      // Answered in full: an empty answer reads as a failure, and is retried.
+      return url === TOKEN ? jsonResponse(200, { formToken: null }) : undefined;
+    });
+    renderAt("/nets/new", mock);
+
+    await waitFor(() => expect(requested(mock, "GET", TOKEN)).toBe(1));
+
+    me.release(200, account);
+    await screen.findByLabelText("Title");
+    await settle();
+    expect(requested(mock, "GET", TOKEN)).toBe(1);
+    expect(mock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads no form token on edit", async () => {
+    const mock = answering(makeFetch({}), () => undefined);
+    renderAt("/nets/abc/edit", mock);
+    await editPageReady();
+
+    expect(requested(mock, "GET", TOKEN)).toBe(0);
+  });
+
+  it("holds Create until the form token arrives, then sends it with the honeypot's value", async () => {
+    const token = heldResponse();
+    const calls: Call[] = [];
+    renderAt(
+      "/nets/new",
+      answering(makeFetch({ calls }), (_method, url) => (url === TOKEN ? token.held : undefined)),
+    );
+    await fillCreateForm();
+    fireEvent.change(screen.getByLabelText("Leave this field blank"), {
+      target: { value: "filled by a bot" },
+    });
+    await settle();
+    expect(namedButton("Create net")).toBeDisabled();
+    expect(screen.getByLabelText("Title")).toBeEnabled();
+    expect(screen.getByLabelText("Frequency (MHz)")).toBeEnabled();
+    for (const card of within(screen.getByRole("radiogroup", { name: "Visibility" })).getAllByRole("radio")) {
+      expect(card).toBeEnabled();
+    }
+
+    token.release(200, { formToken: "signed-token" });
+    await waitFor(() => expect(namedButton("Create net")).toBeEnabled());
+    await userEvent.click(namedButton("Create net"));
+
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({
+        title: "Typed Title",
+        formToken: "signed-token",
+        hpField: "filled by a bot",
+      }),
+    );
+  });
+
+  it("fills the edit form from the create's answer, savable before the net's own read answers", async () => {
+    const calls: Call[] = [];
+    const answer = { ...created, title: "Title As Stored", definitionVersion: 7 };
+    renderAt(
+      "/nets/new",
+      makeFetch({ calls, mutateBody: answer, definitionPendingIds: ["new-id"] }),
+    );
+    await fillCreateForm();
+    await waitFor(() => expect(namedButton("Create net")).toBeEnabled());
+
+    await userEvent.click(namedButton("Create net"));
+
+    await waitFor(() => expect(screen.getByLabelText("Title")).toHaveValue("Title As Stored"));
+    expect(namedButton("Save changes")).toBeEnabled();
+    expect(reads(calls, "/new-id")).toHaveLength(1);
+    expect(ownerNames()).toEqual(["W1AW"]);
+
+    await userEvent.click(namedButton("Save changes"));
+    await waitFor(() => expect(writes(calls, "/new-id/connections")).toHaveLength(1));
+    expect(writes(calls, "/new-id/connections")[0].body).toMatchObject({
+      expectedDefinitionVersion: 7,
+      connections: [{ id: "conn-hf", plannedFrequencyHz: 14_230_000 }],
+    });
+  });
+
+  it("does not come back to the create form on Back once the net exists", async () => {
+    const router = renderAt("/profile", makeFetch({}));
+    await router.navigate("/nets/new");
+    await fillCreateForm();
+    await waitFor(() => expect(namedButton("Create net")).toBeEnabled());
+    await userEvent.click(namedButton("Create net"));
+    await screen.findByRole("button", { name: "Save changes" });
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+
+    expect(await screen.findByTestId("profile")).toBeInTheDocument();
+  });
+
+  it("offers no panel that needs the net to exist", async () => {
+    renderAt("/nets/new", makeFetch({}));
+    await screen.findByLabelText("Title");
+
+    for (const name of ["Schedule", "Owners"]) {
+      expect(screen.queryByRole("group", { name })).not.toBeInTheDocument();
+    }
+    expect(screen.queryByRole("heading", { name: "Delivery" })).not.toBeInTheDocument();
+  });
+
+  it("has no WCAG 2.1 AA violations on create", async () => {
+    renderAt("/nets/new", makeFetch({}));
+    await screen.findByLabelText("Title");
+
+    await expectNoAxeViolations(document.body);
+  });
+});
+
+describe("NetDefinitionFormPage schedule draft", () => {
+  const cadence = (): string =>
+    within(screen.getByRole("region", { name: "Summary" })).getByText("Cadence").nextElementSibling
+      ?.textContent ?? "";
+
+  const change = (label: string, value: string): void => {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  };
+
+  // Both walls sit within hours of a clock change, on the far side of the
+  // instant the zone's first-guess offset is read at, so a single pass is an
+  // hour out. By hand: 03:30 EDT (UTC-4) and 03:30 EST (UTC-5).
+  it.each([
+    ["forward", "2027-03-14T03:30", "2027-03-14T07:30:00.000Z"],
+    ["back", "2027-11-07T03:30", "2027-11-07T08:30:00.000Z"],
+  ])("sends the right instant just after the clocks go %s", async (_way, wall, instant) => {
+    const calls: Call[] = [];
+    renderAt("/nets/abc/edit", makeFetch({ calls }));
+    await editPageReady();
+    await userEvent.click(screen.getByRole("radio", { name: "One-off" }));
+    change("Timezone", "America/New_York");
+    change("One-off start", wall);
+
+    await userEvent.click(namedButton("Save schedule"));
+
+    await waitFor(() => expect(writes(calls, "/schedule")).toHaveLength(1));
+    expect(writes(calls, "/schedule")[0].body).toEqual({
+      kind: "one-off",
+      timezone: "America/New_York",
+      oneOffStartAt: instant,
+    });
+  });
+
+  it("previews a monthly rule by its day and time, and sends that day and no weekday", async () => {
+    const calls: Call[] = [];
+    renderAt("/nets/abc/edit", makeFetch({ calls }));
+    await editPageReady();
+    change("Timezone", "America/New_York");
+    change("Frequency", "monthly");
+    change("Time of day", "18:45");
+    change("Day of month", "23");
+
+    expect(cadence()).toMatch(/monthly.*\b23\b.*18:45/i);
+
+    await userEvent.click(namedButton("Save schedule"));
+    await waitFor(() => expect(writes(calls, "/schedule")).toHaveLength(1));
+    expect(writes(calls, "/schedule")[0].body).toEqual({
+      kind: "recurring",
+      timezone: "America/New_York",
+      frequency: "monthly",
+      timeOfDay: "18:45",
+      dayOfMonth: "23",
+    });
+  });
+
+  it("previews a one-off rule as neither unscheduled nor recurring", async () => {
+    renderAt("/nets/abc/edit", makeFetch({}));
+    await editPageReady();
+
+    await userEvent.click(screen.getByRole("radio", { name: "One-off" }));
+
+    expect(cadence()).toBe(screen.getByRole("radio", { name: "One-off" }).textContent);
+  });
+
+  it("clears the last refusal as the next save starts", async () => {
+    renderAt(
+      "/nets/abc/edit",
+      makeFetch({ scheduleSetResponses: [{ status: 400 }, { pending: true }] }),
+    );
+    await editPageReady();
+    await userEvent.click(namedButton("Save schedule"));
+    await within(schedulePanel()).findByRole("alert");
+
+    await userEvent.click(namedButton("Save schedule"));
+
+    expect(namedButton("Save schedule")).toBeDisabled();
+    expect(within(schedulePanel()).queryByRole("alert")).not.toBeInTheDocument();
   });
 });

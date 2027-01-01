@@ -1,0 +1,6 @@
+{
+  "name": "netroll-docs-capture",
+  "private": true,
+  "type": "module",
+  "description": "Docs screenshot captures; run through run.sh. Dependencies come from frontend/node_modules."
+}

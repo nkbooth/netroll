@@ -8,45 +8,27 @@
 
 use chrono::{DateTime, Utc};
 use netroll_domain::admin::PageCursor;
+use netroll_domain::audit::{AuditEntry, net_created};
 use netroll_domain::authz::would_orphan;
 use netroll_domain::caps::within_cap;
 use netroll_domain::net::NetDefinition;
 use netroll_domain::net::connection::NetConnectionSet;
-use netroll_domain::net::enums::{NetCategory, NetType, Visibility};
+use netroll_domain::net::enums::Visibility;
 use netroll_domain::net::validation::NetDefinitionFields;
+use netroll_domain::ports::nets::{AddOwnerOutcome, NetDefinitionStore, RemoveOwnerOutcome};
+use netroll_domain::ports::storage::{Page, StorageFuture};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decode::{category_and_type, decode_error};
+use super::fault::storage_error;
 use super::net_connections::{load_for_definition, load_for_definitions, replace_connections};
-use super::{Page, into_page, millis_from_utc, utc_from_millis};
+use super::{into_page, millis_from_utc, utc_from_millis};
 
 /// Postgres repository for `net_definitions` + `net_definition_owners`.
 #[derive(Clone)]
 pub struct NetDefinitionRepo {
     pool: PgPool,
-}
-
-/// Outcome of [`NetDefinitionRepo::remove_owner`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoveOwnerOutcome {
-    /// `account_id` was removed from the owner set.
-    Removed,
-    /// Removing `account_id` would have left the net with zero owners — the
-    /// delete never ran.
-    WouldOrphan,
-    /// `account_id` was not a member of the owner set — nothing to remove.
-    NotAMember,
-}
-
-/// Outcome of [`NetDefinitionRepo::add_owner`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddOwnerOutcome {
-    /// `account_id` is now an owner — either freshly inserted, or already an
-    /// owner (an idempotent re-add adds no row and is NEVER cap-refused).
-    Added,
-    /// The net already sits at the configured owner cap and `account_id` is not
-    /// already an owner — no row was inserted.
-    AtCap,
 }
 
 /// The `net_definitions` row shape, shared by create/find/update so the
@@ -67,11 +49,6 @@ struct DefinitionRow {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     archived_at: Option<DateTime<Utc>>,
-}
-
-/// Maps an out-of-vocabulary enum value read from storage to a decode error.
-fn decode_error(column: &str) -> sqlx::Error {
-    sqlx::Error::Decode(format!("net_definitions.{column} holds an unknown enum value").into())
 }
 
 /// The refusal a definition holding NO `net_connections` rows reads as, on a
@@ -121,6 +98,7 @@ impl DefinitionRow {
         owner_account_ids: Vec<Uuid>,
         connections: NetConnectionSet,
     ) -> Result<NetDefinition, sqlx::Error> {
+        let (net_category, net_type) = category_and_type(&self.net_category, &self.net_type)?;
         Ok(NetDefinition {
             id: self.id,
             definition_version: self.definition_version,
@@ -130,13 +108,11 @@ impl DefinitionRow {
             state: self.state,
             grid: self.grid,
             connections,
-            net_category: NetCategory::try_from(self.net_category.as_str())
-                .map_err(|()| decode_error("net_category"))?,
-            net_type: NetType::try_from(self.net_type.as_str())
-                .map_err(|()| decode_error("net_type"))?,
+            net_category,
+            net_type,
             expected_duration_minutes: self.expected_duration_minutes,
             visibility: Visibility::try_from(self.visibility.as_str())
-                .map_err(|()| decode_error("visibility"))?,
+                .map_err(|()| decode_error("net_definitions", "visibility"))?,
             link_token: self.link_token,
             owner_account_ids,
             created_at_millis: millis_from_utc(self.created_at),
@@ -168,6 +144,28 @@ impl NetDefinitionRepo {
         owner_account_id: Uuid,
         link_token: &str,
         now_millis: u64,
+    ) -> Result<NetDefinition, sqlx::Error> {
+        self.create_audited(
+            fields,
+            connections,
+            owner_account_id,
+            link_token,
+            now_millis,
+            |_| None,
+        )
+        .await
+    }
+
+    /// [`Self::create`], appending the audit row `audit` builds from the new
+    /// definition's id inside the same transaction.
+    pub async fn create_audited(
+        &self,
+        fields: &NetDefinitionFields,
+        connections: &NetConnectionSet,
+        owner_account_id: Uuid,
+        link_token: &str,
+        now_millis: u64,
+        audit: impl FnOnce(Uuid) -> Option<AuditEntry>,
     ) -> Result<NetDefinition, sqlx::Error> {
         let now = utc_from_millis(now_millis);
         let id = Uuid::now_v7();
@@ -212,6 +210,7 @@ impl NetDefinitionRepo {
         // The ONE connection writer, in this same transaction: a definition row
         // never exists without its connection rows.
         replace_connections(&mut tx, id, connections, now).await?;
+        super::audit_log::append_some_in(&mut tx, audit(id), now_millis).await?;
         tx.commit().await?;
         row.into_definition(vec![owner_account_id], connections.clone())
     }
@@ -414,7 +413,19 @@ impl NetDefinitionRepo {
         fields: &NetDefinitionFields,
         now_millis: u64,
     ) -> Result<NetDefinition, sqlx::Error> {
+        self.update_audited(id, fields, now_millis, None).await
+    }
+
+    /// [`Self::update`], appending `audit` in the same transaction as the write.
+    pub async fn update_audited(
+        &self,
+        id: Uuid,
+        fields: &NetDefinitionFields,
+        now_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> Result<NetDefinition, sqlx::Error> {
         let now = utc_from_millis(now_millis);
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as!(
             DefinitionRow,
             "UPDATE net_definitions SET
@@ -438,9 +449,11 @@ impl NetDefinitionRepo {
             fields.visibility.as_str(),
             now,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
+        super::audit_log::append_some_in(&mut tx, audit, now_millis).await?;
+        tx.commit().await?;
 
         let owners = self.owner_account_ids(id).await?;
         let connections = load_for_definition(&self.pool, id)
@@ -462,12 +475,16 @@ impl NetDefinitionRepo {
     /// `(id, definition_version)`. A connection edit that left the version
     /// alone would let two sessions started either side of it claim the same
     /// stamp, and the stamp would be a lie.
-    pub async fn update_connections(
+    ///
+    /// `audit` is appended in the same transaction when the compare-and-swap
+    /// wins; a lost race writes no row.
+    pub async fn update_connections_audited(
         &self,
         id: Uuid,
         expected_version: i32,
         connections: &NetConnectionSet,
         now_millis: u64,
+        audit: Option<AuditEntry>,
     ) -> Result<Option<NetDefinition>, sqlx::Error> {
         let now = utc_from_millis(now_millis);
         let mut tx = self.pool.begin().await?;
@@ -487,6 +504,7 @@ impl NetDefinitionRepo {
             return Ok(None);
         }
         replace_connections(&mut tx, id, connections, now).await?;
+        super::audit_log::append_some_in(&mut tx, audit, now_millis).await?;
         tx.commit().await?;
 
         // Re-read through the ordinary read so the caller gets the same shape
@@ -741,15 +759,183 @@ impl NetDefinitionRepo {
     /// hard-deleted, so a definition with
     /// history can never be deleted out from under a started session.
     pub async fn archive(&self, id: Uuid, now_millis: u64) -> Result<bool, sqlx::Error> {
+        self.archive_audited(id, now_millis, None).await
+    }
+
+    /// [`Self::archive`], appending `audit` in the same transaction when this
+    /// call archived the net. A repeat archive writes no row.
+    pub async fn archive_audited(
+        &self,
+        id: Uuid,
+        now_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, sqlx::Error> {
         let now = utc_from_millis(now_millis);
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query!(
             "UPDATE net_definitions SET archived_at = $2
              WHERE id = $1 AND archived_at IS NULL",
             id,
             now,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() == 1)
+        let newly_archived = result.rows_affected() == 1;
+        if newly_archived {
+            super::audit_log::append_some_in(&mut tx, audit, now_millis).await?;
+        }
+        tx.commit().await?;
+        Ok(newly_archived)
+    }
+}
+
+impl NetDefinitionStore for NetDefinitionRepo {
+    fn create_audited<'a>(
+        &'a self,
+        fields: &'a NetDefinitionFields,
+        connections: &'a NetConnectionSet,
+        owner_account_id: Uuid,
+        link_token: &'a str,
+        now_millis: u64,
+    ) -> StorageFuture<'a, NetDefinition> {
+        Box::pin(async move {
+            self.create_audited(
+                fields,
+                connections,
+                owner_account_id,
+                link_token,
+                now_millis,
+                |definition_id| Some(net_created(owner_account_id, definition_id)),
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn find_by_id(&self, id: Uuid) -> StorageFuture<'_, Option<NetDefinition>> {
+        Box::pin(async move { self.find_by_id(id).await.map_err(storage_error) })
+    }
+
+    fn find_by_link_token<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> StorageFuture<'a, Option<NetDefinition>> {
+        Box::pin(async move { self.find_by_link_token(token).await.map_err(storage_error) })
+    }
+
+    fn list_owned_page(
+        &self,
+        account_id: Uuid,
+        limit: usize,
+        cursor: Option<PageCursor>,
+    ) -> StorageFuture<'_, Page<NetDefinition>> {
+        Box::pin(async move {
+            self.list_owned_page(account_id, limit, cursor)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn update_audited<'a>(
+        &'a self,
+        id: Uuid,
+        fields: &'a NetDefinitionFields,
+        now_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> StorageFuture<'a, NetDefinition> {
+        Box::pin(async move {
+            self.update_audited(id, fields, now_millis, audit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn update_connections_audited<'a>(
+        &'a self,
+        id: Uuid,
+        expected_version: i32,
+        connections: &'a NetConnectionSet,
+        now_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> StorageFuture<'a, Option<NetDefinition>> {
+        Box::pin(async move {
+            self.update_connections_audited(id, expected_version, connections, now_millis, audit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn count_active_owned_nets(&self, account_id: Uuid) -> StorageFuture<'_, i64> {
+        Box::pin(async move {
+            self.count_active_owned_nets(account_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn owned_active_definitions(&self, account_id: Uuid) -> StorageFuture<'_, Vec<(Uuid, String)>> {
+        Box::pin(async move {
+            self.owned_active_definitions(account_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn add_owner(
+        &self,
+        net_definition_id: Uuid,
+        account_id: Uuid,
+        now_millis: u64,
+        max_owners: usize,
+    ) -> StorageFuture<'_, AddOwnerOutcome> {
+        Box::pin(async move {
+            self.add_owner(net_definition_id, account_id, now_millis, max_owners)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn remove_owner(
+        &self,
+        net_definition_id: Uuid,
+        account_id: Uuid,
+    ) -> StorageFuture<'_, RemoveOwnerOutcome> {
+        Box::pin(async move {
+            self.remove_owner(net_definition_id, account_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn owners_with_callsign(
+        &self,
+        net_definition_id: Uuid,
+    ) -> StorageFuture<'_, Vec<(Uuid, Option<String>)>> {
+        Box::pin(async move {
+            self.owners_with_callsign(net_definition_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn archive_ownerless(&self, now_millis: u64) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.archive_ownerless(now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn archive_audited(
+        &self,
+        id: Uuid,
+        now_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> StorageFuture<'_, bool> {
+        Box::pin(async move {
+            self.archive_audited(id, now_millis, audit)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

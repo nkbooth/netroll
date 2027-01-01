@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RouterProvider, createMemoryRouter, useLocation } from "react-router";
 
 import { messageForProblemType } from "../../errors/problemMessages";
 import { ProblemError } from "../auth/authApi";
+import { publishAccount, useAccount } from "../auth/accountStore";
 import { expectNoAxeViolations } from "../../test/axe";
 import { fetchRecentCheckIns } from "./checkInHistoryApi";
 import type { CheckInHistoryEntry } from "./checkInHistoryApi";
 import { ProfilePage } from "./ProfilePage";
+import { callsignSavedMessage } from "./callsignSavedMessage";
+import { LiveRegion, announce } from "../../ui/a11y/LiveRegion";
+import { jsonResponse } from "../../test/fetchStubs";
 
 // The history is its own request with its own lifecycle; default every test to
 // an empty page so unrelated assertions aren't reading a failed section, and
@@ -33,16 +37,6 @@ function historyEntry(overrides: Partial<CheckInHistoryEntry> = {}) {
     checkedInAt: "2026-07-21T01:02:03+00:00",
     ...overrides,
   };
-}
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
 }
 
 const GRAVATAR = "https://gravatar.com/avatar/abc123?d=mp";
@@ -1475,4 +1469,1331 @@ describe("ProfilePage", () => {
     );
   });
 
+});
+
+describe("ProfilePage · callsign save confirmation", () => {
+  /** Profile with the shell's polite region beside it, as the app mounts it. */
+  function renderProfileWithRegion(fetchMock: ReturnType<typeof vi.fn>) {
+    vi.stubGlobal("fetch", fetchMock);
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/profile",
+          element: (
+            <>
+              <ProfilePage />
+              <LiveRegion />
+            </>
+          ),
+        },
+      ],
+      { initialEntries: ["/profile"] },
+    );
+    render(<RouterProvider router={router} />);
+    return router;
+  }
+
+  const politeRegion = (): Element | null => document.querySelector('[aria-live="polite"]');
+
+  beforeEach(() => {
+    announce("");
+  });
+
+  it("gives the callsign input the id the banner's anchor targets", async () => {
+    renderProfile(vi.fn().mockResolvedValueOnce(meResponse(false, null)));
+
+    expect(await screen.findByRole("textbox", { name: "Callsign" })).toHaveAttribute("id", "callsign");
+  });
+
+  it("announces the saved callsign and moves focus to Change callsign", async () => {
+    const user = userEvent.setup();
+    renderProfileWithRegion(
+      vi
+        .fn()
+        .mockResolvedValueOnce(meResponse(false, null))
+        .mockResolvedValueOnce(jsonResponse(200, accountBody({ callsign: "W1AW" }))),
+    );
+    await user.type(await screen.findByRole("textbox", { name: "Callsign" }), "w1aw");
+    await user.click(screen.getByRole("button", { name: /save callsign/i }));
+
+    const change = await screen.findByRole("button", { name: /change callsign/i });
+    // The server's normalized value is what is confirmed, not what was typed.
+    expect(politeRegion()?.textContent).toBe(callsignSavedMessage("W1AW"));
+    expect(document.activeElement).toBe(change);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(document.activeElement).toBe(change);
+  });
+
+  it("announces the new callsign and lands on Change callsign after a change, too", async () => {
+    const user = userEvent.setup();
+    renderProfileWithRegion(
+      vi
+        .fn()
+        .mockResolvedValueOnce(meResponse(false, "W1AW"))
+        .mockResolvedValueOnce(jsonResponse(200, accountBody({ callsign: "N1CCK" }))),
+    );
+    await user.click(await screen.findByRole("button", { name: /change callsign/i }));
+    await user.type(screen.getByRole("textbox", { name: "Callsign" }), "n1cck");
+    await user.click(screen.getByRole("button", { name: /save callsign/i }));
+
+    await waitFor(() => expect(politeRegion()?.textContent).toBe(callsignSavedMessage("N1CCK")));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /change callsign/i }));
+  });
+
+  it("leaves focus alone when Profile loads with a callsign already set", async () => {
+    renderProfileWithRegion(vi.fn().mockResolvedValueOnce(meResponse(false, "W1AW")));
+
+    await screen.findByRole("button", { name: /change callsign/i });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("does not pull focus back to Change callsign on a later profile save", async () => {
+    const user = userEvent.setup();
+    renderProfileWithRegion(
+      vi
+        .fn()
+        .mockResolvedValueOnce(meResponse(false, null))
+        .mockResolvedValueOnce(jsonResponse(200, accountBody({ callsign: "W1AW" })))
+        .mockResolvedValueOnce(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Hiram" }))),
+    );
+    await user.type(await screen.findByRole("textbox", { name: "Callsign" }), "w1aw");
+    await user.click(screen.getByRole("button", { name: /save callsign/i }));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: /change callsign/i })),
+    );
+
+    const save = screen.getByRole("button", { name: /save profile/i });
+    await user.click(save);
+    await screen.findByDisplayValue("Hiram");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+
+    expect(document.activeElement).toBe(save);
+  });
+
+  describe("where focus goes when the save answers late", () => {
+    /** Profile with the callsign PUT held open until the test answers it. */
+    async function saveHeldOpen() {
+      const user = userEvent.setup();
+      let answerSave: (response: Response) => void = () => {};
+      renderProfileWithRegion(
+        vi
+          .fn()
+          .mockResolvedValueOnce(meResponse(false, null))
+          .mockReturnValueOnce(new Promise<Response>((resolve) => (answerSave = resolve))),
+      );
+      const field = await screen.findByRole("textbox", { name: "Callsign" });
+      await user.type(field, "w1aw");
+      await user.click(screen.getByRole("button", { name: /save callsign/i }));
+      const saved = async (): Promise<HTMLElement> => {
+        await act(async () => answerSave(jsonResponse(200, accountBody({ callsign: "W1AW" }))));
+        const change = await screen.findByRole("button", { name: /change callsign/i });
+        await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+        return change;
+      };
+      return { user, saved };
+    }
+
+    it("leaves focus in another field the user moved to while the save was in flight", async () => {
+      const { user, saved } = await saveHeldOpen();
+      const displayName = screen.getByRole("textbox", { name: "Display name" });
+      await user.click(displayName);
+      await user.type(displayName, "Hi");
+
+      const change = await saved();
+
+      expect(document.activeElement).toBe(displayName);
+      expect(document.activeElement).not.toBe(change);
+      // Typing carries on in the field; nothing was lost to the button.
+      await user.keyboard("ram");
+      expect(displayName).toHaveValue("Hiram");
+      // The save is still confirmed aloud.
+      expect(politeRegion()?.textContent).toBe(callsignSavedMessage("W1AW"));
+    });
+
+    it("leaves focus on a control outside the callsign row", async () => {
+      const { saved } = await saveHeldOpen();
+      const saveProfile = screen.getByRole("button", { name: /save profile/i });
+      saveProfile.focus();
+
+      await saved();
+
+      expect(document.activeElement).toBe(saveProfile);
+    });
+
+    it("moves focus to Change callsign when it had fallen to the body", async () => {
+      const { saved } = await saveHeldOpen();
+      // jsdom will not blur the disabled Save button, so focus leaves by way
+      // of another control.
+      const saveProfile = screen.getByRole("button", { name: /save profile/i });
+      saveProfile.focus();
+      saveProfile.blur();
+      expect(document.activeElement).toBe(document.body);
+
+      const change = await saved();
+
+      expect(document.activeElement).toBe(change);
+    });
+
+    it("moves focus to Change callsign when it was still in the callsign row", async () => {
+      const { saved } = await saveHeldOpen();
+      const row = screen.getByRole("textbox", { name: "Callsign" }).parentElement as HTMLElement;
+      expect(row.contains(document.activeElement)).toBe(true);
+
+      const change = await saved();
+
+      expect(document.activeElement).toBe(change);
+    });
+  });
+
+  it("says nothing and keeps focus in the form when the save is refused", async () => {
+    const user = userEvent.setup();
+    renderProfileWithRegion(
+      vi
+        .fn()
+        .mockResolvedValueOnce(meResponse(false, null))
+        .mockResolvedValueOnce(
+          jsonResponse(400, { type: "/errors/callsign-invalid", status: 400, detail: "needs a digit" }),
+        ),
+    );
+    const field = await screen.findByRole("textbox", { name: "Callsign" });
+    await user.type(field, "ABC");
+    await user.click(screen.getByRole("button", { name: /save callsign/i }));
+
+    await screen.findByRole("alert");
+    expect(politeRegion()?.textContent).toBe("");
+    const row = field.parentElement as HTMLElement;
+    expect(row.contains(document.activeElement)).toBe(true);
+  });
+});
+
+describe("ProfilePage · a Sign out while Profile is open", () => {
+  /** What the shared account store holds, drawn outside the routes so it outlives Profile. */
+  function StoreProbe() {
+    const known = useAccount();
+    const text =
+      known === undefined ? "unknown" : known === null ? "signed-out" : `${known.displayName ?? ""}|${known.callsign ?? ""}|${known.avatarUrl ?? ""}`;
+    return <div data-testid="store-account">{text}</div>;
+  }
+  const stored = (): string => screen.getByTestId("store-account").textContent ?? "";
+
+  function deferredResponse() {
+    let resolve!: (response: Response) => void;
+    const promise = new Promise<Response>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  /** Answers /me with `me`, and every other request from `routes` by `METHOD url`, else 200 me. */
+  function renderWithStore(me: () => Promise<Response>, routes: Record<string, () => Promise<Response>> = {}) {
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const route = routes[`${method} ${url}`];
+      if (route !== undefined) {
+        return route();
+      }
+      if (url === "/api/accounts/me") {
+        return me();
+      }
+      return Promise.resolve(jsonResponse(200, accountBody({ callsign: "W1AW" })));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const router = createMemoryRouter(
+      [
+        { path: "/", element: <div data-testid="home" /> },
+        { path: "/profile", element: <ProfilePage /> },
+        { path: "/sign-in", element: <div data-testid="sign-in" /> },
+      ],
+      { initialEntries: ["/", "/profile"], initialIndex: 1 },
+    );
+    render(
+      <>
+        <RouterProvider router={router} />
+        <StoreProbe />
+      </>,
+    );
+    return { router, fetchMock };
+  }
+
+  const signedIn = () => Promise.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria" })));
+
+  it("stays on Profile when its own save changes the account", async () => {
+    const user = userEvent.setup();
+    const { router } = renderWithStore(signedIn, {
+      "PUT /api/accounts/me/profile": () =>
+        Promise.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria P" }))),
+    });
+    await screen.findAllByText("W1AW");
+    await waitFor(() => expect(stored()).toBe("Maria|W1AW|"));
+
+    await user.click(screen.getByRole("button", { name: /save profile/i }));
+    await waitFor(() => expect(stored()).toBe("Maria P|W1AW|"));
+
+    expect(router.state.location.pathname).toBe("/profile");
+    expect(screen.queryByTestId("sign-in")).not.toBeInTheDocument();
+  });
+
+  it("leaves for sign-in, in Profile's place, when the header signs out", async () => {
+    const { router } = renderWithStore(signedIn);
+    await screen.findAllByText("W1AW");
+    await waitFor(() => expect(stored()).toBe("Maria|W1AW|"));
+
+    act(() => publishAccount(null));
+
+    expect(await screen.findByTestId("sign-in")).toBeInTheDocument();
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect(stored()).toBe("signed-out");
+  });
+
+  it("does not put the account back when Profile's own load answers after the sign-out", async () => {
+    const load = deferredResponse();
+    renderWithStore(() => load.promise);
+    act(() => publishAccount(accountBody({ callsign: "W1AW", displayName: "Maria" }) as never));
+
+    act(() => publishAccount(null));
+    await act(async () => {
+      load.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(stored()).toBe("signed-out");
+  });
+
+  it("does not put the account back when an avatar upload answers after the sign-out", async () => {
+    const user = userEvent.setup();
+    const upload = deferredResponse();
+    renderWithStore(signedIn, { "POST /api/accounts/me/avatar": () => upload.promise });
+    await screen.findAllByText("W1AW");
+    await user.click(screen.getByRole("button", { name: /change avatar/i }));
+    await user.upload(
+      screen.getByLabelText(/choose an image/i),
+      new File([new Uint8Array([1, 2, 3])], "me.png", { type: "image/png" }),
+    );
+
+    act(() => publishAccount(null));
+    await act(async () => {
+      upload.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria", avatarUrl: "/avatars/1.png" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(stored()).toBe("signed-out");
+  });
+
+  it("does not put the account back when an avatar removal answers after the sign-out", async () => {
+    const user = userEvent.setup();
+    const removal = deferredResponse();
+    renderWithStore(
+      () => Promise.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria", avatarUrl: "/avatars/1.png" }))),
+      { "DELETE /api/accounts/me/avatar": () => removal.promise },
+    );
+    await screen.findAllByText("W1AW");
+    await user.click(screen.getByRole("button", { name: /change avatar/i }));
+    await user.click(screen.getByRole("button", { name: /remove avatar/i }));
+
+    act(() => publishAccount(null));
+    await act(async () => {
+      removal.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(stored()).toBe("signed-out");
+  });
+
+  it("does not put the account back when a profile save answers after the sign-out", async () => {
+    const user = userEvent.setup();
+    const save = deferredResponse();
+    renderWithStore(signedIn, { "PUT /api/accounts/me/profile": () => save.promise });
+    await screen.findAllByText("W1AW");
+    await user.click(screen.getByRole("button", { name: /save profile/i }));
+
+    act(() => publishAccount(null));
+    await act(async () => {
+      save.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(stored()).toBe("signed-out");
+  });
+
+  it("does not put the account back when a callsign save answers after the sign-out", async () => {
+    const user = userEvent.setup();
+    const save = deferredResponse();
+    renderWithStore(
+      () => Promise.resolve(jsonResponse(200, accountBody({ callsign: null, displayName: "Maria" }))),
+      { "PUT /api/accounts/me/callsign": () => save.promise },
+    );
+    await user.type(await screen.findByRole("textbox", { name: "Callsign" }), "K0NEW");
+    await user.click(screen.getByRole("button", { name: /save callsign/i }));
+
+    act(() => publishAccount(null));
+    await act(async () => {
+      save.resolve(jsonResponse(200, accountBody({ callsign: "K0NEW", displayName: "Maria" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(stored()).toBe("signed-out");
+  });
+
+  async function uploadHeld(user: ReturnType<typeof userEvent.setup>) {
+    const upload = deferredResponse();
+    const rendered = renderWithStore(signedIn, { "POST /api/accounts/me/avatar": () => upload.promise });
+    await screen.findAllByText("W1AW");
+    await waitFor(() => expect(stored()).toBe("Maria|W1AW|"));
+    await user.click(screen.getByRole("button", { name: /change avatar/i }));
+    await user.upload(
+      screen.getByLabelText(/choose an image/i),
+      new File([new Uint8Array([1, 2, 3])], "me.png", { type: "image/png" }),
+    );
+    const answer = async (): Promise<void> => {
+      await act(async () => {
+        upload.resolve(jsonResponse(200, accountBody({ callsign: "W1AW", displayName: "Maria", avatarUrl: "/avatars/1.png" })));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    return { ...rendered, answer };
+  }
+
+  it("lets an avatar upload land after the owner leaves Profile, when nobody signed out", async () => {
+    const user = userEvent.setup();
+    const { router, answer } = await uploadHeld(user);
+
+    await act(async () => {
+      await router.navigate("/");
+    });
+    await screen.findByTestId("home");
+    await answer();
+
+    expect(stored()).toBe("Maria|W1AW|/avatars/1.png");
+  });
+
+  it("keeps the account signed in since, when an avatar upload begun before the sign-out answers", async () => {
+    const user = userEvent.setup();
+    const { answer } = await uploadHeld(user);
+
+    act(() => publishAccount(null));
+    act(() => publishAccount(accountBody({ callsign: "K0NEW", displayName: "Other" }) as never));
+    await answer();
+
+    expect(stored()).toBe("Other|K0NEW|");
+  });
+
+  it("lets two saves in flight both land when nobody signs out, the later answer last", async () => {
+    const user = userEvent.setup();
+    const callsignSave = deferredResponse();
+    const profileSave = deferredResponse();
+    renderWithStore(
+      () => Promise.resolve(jsonResponse(200, accountBody({ callsign: null, displayName: "Maria" }))),
+      {
+        "PUT /api/accounts/me/callsign": () => callsignSave.promise,
+        "PUT /api/accounts/me/profile": () => profileSave.promise,
+      },
+    );
+    await user.type(await screen.findByRole("textbox", { name: "Callsign" }), "K0NEW");
+    await user.click(screen.getByRole("button", { name: /save profile/i }));
+    await user.click(screen.getByRole("button", { name: /save callsign/i }));
+
+    // The callsign answers first; the profile save that began before it still lands.
+    await act(async () => {
+      callsignSave.resolve(jsonResponse(200, accountBody({ callsign: "K0NEW", displayName: "Maria" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(stored()).toBe("Maria|K0NEW|");
+    await act(async () => {
+      profileSave.resolve(jsonResponse(200, accountBody({ callsign: "K0NEW", displayName: "Maria P" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(stored()).toBe("Maria P|K0NEW|");
+  });
+});
+
+describe("ProfilePage · what each section keeps, sends and blocks", () => {
+  type Answer = Response | Promise<Response> | Error;
+  type User = ReturnType<typeof userEvent.setup>;
+
+  const AVATAR = "/api/accounts/me/avatar";
+  const PROFILE = "/api/accounts/me/profile";
+  const CALLSIGN = "/api/accounts/me/callsign";
+  const QRZ = "/api/accounts/me/qrz-credentials";
+  const EMAIL_CHANGE = "/api/accounts/me/email-change";
+
+  const maria = {
+    callsign: "W1AW",
+    displayName: "Maria",
+    location: "Hartford, CT",
+    grid: "FN31pr",
+    avatarUrl: "/avatars/1.png",
+  };
+
+  function StoreProbe() {
+    const known = useAccount();
+    const text =
+      known === undefined ? "unknown" : known === null ? "signed-out" : `${known.displayName ?? ""}|${known.callsign ?? ""}`;
+    return <div data-testid="store-account">{text}</div>;
+  }
+  const stored = (): string => screen.getByTestId("store-account").textContent ?? "";
+
+  function held() {
+    let resolve!: (response: Response) => void;
+    const promise = new Promise<Response>((r) => {
+      resolve = r;
+    });
+    const answer = async (response: Response): Promise<void> => {
+      await act(async () => {
+        resolve(response);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+    return { promise, answer };
+  }
+
+  const account = (overrides: Record<string, unknown> = {}): Response =>
+    jsonResponse(200, accountBody({ ...maria, ...overrides }));
+  const noContent = (): Response => jsonResponse(204, null);
+  const refusal = (status: number): Response =>
+    jsonResponse(status, { type: "/errors/validation", status, detail: "refused by the server" });
+
+  /**
+   * Opens Profile for `me`. Each `METHOD url` in `routes` lists its answers in order; a request
+   * nobody scripted fails the way a dropped connection does.
+   */
+  function openProfile(me: Answer, routes: Record<string, Answer[]> = {}) {
+    const queues = new Map(Object.entries(routes).map(([key, answers]) => [key, [...answers]]));
+    queues.set("GET /api/accounts/me", [me]);
+    const sent: { request: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = `${(init?.method ?? "GET").toUpperCase()} ${String(input)}`;
+        sent.push({ request, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+        const answer = queues.get(request)?.shift();
+        if (answer === undefined || answer instanceof Error) {
+          throw answer ?? new TypeError(`unscripted ${request}`);
+        }
+        return answer;
+      }),
+    );
+    const router = createMemoryRouter(
+      [
+        { path: "/", element: <div data-testid="home" /> },
+        { path: "/profile", element: <ProfilePage /> },
+        { path: "/sign-in", element: <div data-testid="sign-in" /> },
+        { path: "/consent", element: <ConsentProbe /> },
+      ],
+      { initialEntries: ["/", "/profile"], initialIndex: 1 },
+    );
+    const view = render(
+      <>
+        <RouterProvider router={router} />
+        <StoreProbe />
+      </>,
+    );
+    const bodies = (request: string): unknown[] => sent.filter((s) => s.request === request).map((s) => s.body);
+    return { ...view, router, bodies, user: userEvent.setup() };
+  }
+
+  // A render loop never ends by itself inside `act` and would hold the whole run. React reports
+  // one, so its report fails the test it happens in.
+  beforeEach(() => {
+    // So that a test which stops early cannot leave its queued history to answer the next one.
+    vi.mocked(fetchRecentCheckIns).mockReset().mockResolvedValue({ items: [], nextCursor: null });
+    const report = console.error;
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      if (String(args[0]).includes("Maximum update depth")) {
+        throw new Error("the page renders in a loop");
+      }
+      report(...args);
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const button = (name: string): HTMLElement => screen.getByRole("button", { name });
+  const field = (name: string): HTMLElement => screen.getByLabelText(name, { exact: true });
+  const picker = (): HTMLInputElement => screen.getByLabelText(/choose an image/i);
+  const image = (): File => new File([new Uint8Array([1, 2, 3])], "me.png", { type: "image/png" });
+  const loaded = (): Promise<HTMLElement> => screen.findByRole("button", { name: "Save profile" });
+  const band = (): HTMLElement => document.querySelector("[data-identity-band]") as HTMLElement;
+  /** Long enough for an effect that would run again with an old answer to have done so. */
+  const settle = (): Promise<void> =>
+    act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+  /** Where the browser's Back button leads: home, unless Profile was left behind in the history. */
+  const goBack = (router: ReturnType<typeof openProfile>["router"]): Promise<void> =>
+    act(async () => {
+      await router.navigate(-1);
+    });
+
+  describe("the avatar", () => {
+    it.each([
+      ["an upload", `POST ${AVATAR}`, (user: User) => user.upload(picker(), image())],
+      ["a removal", `DELETE ${AVATAR}`, (user: User) => user.click(button("Remove avatar"))],
+    ] as const)("blocks its own controls and no others during %s", async (_what, request, start) => {
+      const answer = held();
+      const { user } = openProfile(account(), { [request]: [answer.promise] });
+      await loaded();
+      await user.click(button("Change avatar"));
+
+      await start(user);
+
+      expect(picker()).toBeDisabled();
+      expect(button("Remove avatar")).toBeDisabled();
+      for (const free of [button("Save profile"), button("Save avatar"), field("Avatar URL"), field("Display name")]) {
+        expect(free).toBeEnabled();
+      }
+
+      await answer.answer(account({ avatarUrl: "/avatars/2.png" }));
+      expect(picker()).toBeEnabled();
+      expect(button("Remove avatar")).toBeEnabled();
+    });
+
+    it.each([
+      ["upload", "POST", (user: User) => user.upload(picker(), image())],
+      ["removal", "DELETE", (user: User) => user.click(button("Remove avatar"))],
+    ] as const)("drops the last refusal as soon as the next %s begins", async (_what, method, start) => {
+      const next = held();
+      const routes: Record<string, Answer[]> = { [`POST ${AVATAR}`]: [refusal(422)] };
+      (routes[`${method} ${AVATAR}`] ??= []).push(next.promise);
+      const { user } = openProfile(account(), routes);
+      await loaded();
+      await user.click(button("Change avatar"));
+      await user.upload(picker(), image());
+      await screen.findByRole("alert");
+
+      await start(user);
+
+      expect(picker()).toBeDisabled();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("keeps its refusal and the typed address while its panel is closed", async () => {
+      const { user } = openProfile(account(), { [`POST ${AVATAR}`]: [refusal(422)] });
+      await loaded();
+      await user.click(button("Change avatar"));
+      await user.upload(picker(), image());
+      await screen.findByRole("alert");
+      await user.clear(field("Avatar URL"));
+      await user.type(field("Avatar URL"), "https://example.com/new.png");
+
+      await user.click(button("Change avatar"));
+      expect(screen.queryByLabelText(/choose an image/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await user.click(button("Change avatar"));
+
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(field("Avatar URL")).toHaveValue("https://example.com/new.png");
+    });
+
+    it("stays blocked when its panel is closed and opened during an upload", async () => {
+      const upload = held();
+      const { user } = openProfile(account(), { [`POST ${AVATAR}`]: [upload.promise] });
+      await loaded();
+      await user.click(button("Change avatar"));
+      await user.upload(picker(), image());
+
+      await user.click(button("Change avatar"));
+      expect(screen.queryByLabelText(/choose an image/i)).not.toBeInTheDocument();
+      await user.click(button("Change avatar"));
+
+      expect(picker()).toBeDisabled();
+      expect(button("Remove avatar")).toBeDisabled();
+    });
+
+    it("is drawn again when an upload lands on the address that had failed", async () => {
+      const { user } = openProfile(account(), { [`POST ${AVATAR}`]: [account()] });
+      await loaded();
+      fireEvent.error(screen.getByRole("img", { name: "Your avatar" }));
+      expect(screen.queryByRole("img", { name: "Your avatar" })).not.toBeInTheDocument();
+      await user.click(button("Change avatar"));
+
+      await user.upload(picker(), image());
+
+      expect(await screen.findByRole("img", { name: "Your avatar" })).toHaveAttribute("src", "/avatars/1.png");
+    });
+
+    // Only the avatar value is pinned here: what an avatar answer does to the other three fields
+    // is a separate question.
+    it("sends the uploaded avatar, not the old one, with the next profile save", async () => {
+      const { user, bodies } = openProfile(account(), {
+        [`POST ${AVATAR}`]: [account({ avatarUrl: "/avatars/2.png" })],
+        [`PUT ${PROFILE}`]: [account({ avatarUrl: "/avatars/2.png" })],
+      });
+      await loaded();
+      await user.click(button("Change avatar"));
+      await user.upload(picker(), image());
+      await waitFor(() =>
+        expect(screen.getByRole("img", { name: "Your avatar" })).toHaveAttribute("src", "/avatars/2.png"),
+      );
+
+      await user.click(button("Save profile"));
+
+      expect(bodies(`PUT ${PROFILE}`)).toEqual([expect.objectContaining({ avatarUrl: "/avatars/2.png" })]);
+    });
+
+    it("sends no avatar with the profile save that follows a removal", async () => {
+      const { user, bodies } = openProfile(account(), {
+        [`DELETE ${AVATAR}`]: [account({ avatarUrl: null })],
+        [`PUT ${PROFILE}`]: [account({ avatarUrl: null })],
+      });
+      await loaded();
+      await user.click(button("Change avatar"));
+      await user.click(button("Remove avatar"));
+      await waitFor(() => expect(screen.queryByRole("img", { name: "Your avatar" })).not.toBeInTheDocument());
+
+      await user.click(button("Save profile"));
+
+      expect(bodies(`PUT ${PROFILE}`)).toEqual([expect.objectContaining({ avatarUrl: null })]);
+    });
+
+    it("saves a typed address together with the other three fields", async () => {
+      const save = held();
+      const { user, bodies } = openProfile(account(), { [`PUT ${PROFILE}`]: [save.promise] });
+      await loaded();
+      await user.click(button("Change avatar"));
+      await user.clear(field("Avatar URL"));
+      await user.type(field("Avatar URL"), " https://example.com/new.png ");
+
+      await user.click(button("Save avatar"));
+
+      expect(bodies(`PUT ${PROFILE}`)).toEqual([
+        { displayName: "Maria", location: "Hartford, CT", grid: "FN31pr", avatarUrl: "https://example.com/new.png" },
+      ]);
+      expect(field("Avatar URL")).toBeDisabled();
+
+      await save.answer(account({ avatarUrl: "https://example.com/new.png" }));
+      expect(field("Avatar URL")).toBeEnabled();
+      expect(screen.getByRole("img", { name: "Your avatar" })).toHaveAttribute("src", "https://example.com/new.png");
+    });
+
+    // A browser fires no change event for the file an input already holds.
+    it("holds no file after a pick, so the same one can be picked again", async () => {
+      const { user } = openProfile(account(), { [`POST ${AVATAR}`]: [refusal(422)] });
+      await loaded();
+      await user.click(button("Change avatar"));
+
+      await user.upload(picker(), image());
+      await screen.findByRole("alert");
+
+      expect(picker().value).toBe("");
+    });
+
+    it("tells the rest of the app what a removal answered", async () => {
+      const { user } = openProfile(account(), {
+        [`DELETE ${AVATAR}`]: [account({ avatarUrl: null, displayName: "Maria R" })],
+      });
+      await loaded();
+      await user.click(button("Change avatar"));
+
+      await user.click(button("Remove avatar"));
+
+      await waitFor(() => expect(stored()).toBe("Maria R|W1AW"));
+    });
+
+    it("says so when a removal is refused, and offers it again", async () => {
+      const { user } = openProfile(account(), { [`DELETE ${AVATAR}`]: [refusal(409)] });
+      await loaded();
+      await user.click(button("Change avatar"));
+
+      await user.click(button("Remove avatar"));
+
+      expect(await screen.findAllByRole("alert")).toHaveLength(1);
+      expect(band()).toContainElement(screen.getByRole("alert"));
+      expect(button("Remove avatar")).toBeEnabled();
+      expect(screen.getByRole("img", { name: "Your avatar" })).toHaveAttribute("src", "/avatars/1.png");
+    });
+
+    it("offers Remove only for an image this server stores", async () => {
+      const { user } = openProfile(account({ avatarUrl: "https://example.com/me.png" }));
+      await loaded();
+
+      await user.click(button("Change avatar"));
+
+      expect(picker()).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Remove avatar" })).not.toBeInTheDocument();
+    });
+
+    it("draws the stored account, not what is being typed, until a save", async () => {
+      const { user } = openProfile(account());
+      await loaded();
+      await user.click(button("Change avatar"));
+
+      await user.clear(field("Avatar URL"));
+      await user.type(field("Avatar URL"), "https://example.com/new.png");
+      await user.clear(field("Display name"));
+      await user.type(field("Display name"), "Zed");
+
+      expect(screen.getByRole("img", { name: "Your avatar" })).toHaveAttribute("src", "/avatars/1.png");
+      expect(button("Remove avatar")).toBeInTheDocument();
+      expect(band()).toHaveTextContent("Maria");
+      expect(band()).not.toHaveTextContent("Zed");
+    });
+
+    it("is asked for without telling its host where it is shown", async () => {
+      openProfile(account({ avatarUrl: "https://example.com/me.png" }));
+
+      expect(await screen.findByRole("img", { name: "Your avatar" })).toHaveAttribute("referrerpolicy", "no-referrer");
+    });
+
+    it("has no WCAG 2.1 AA violations with its panel open", async () => {
+      const { user } = openProfile(account());
+      await loaded();
+      await user.click(button("Change avatar"));
+      expect(picker()).toBeInTheDocument();
+
+      await expectNoAxeViolations(document.body);
+    });
+  });
+
+  describe("the profile save", () => {
+    it.each([
+      ["set", false, true],
+      ["cleared", true, false],
+    ])("shows the QRZ credentials as %s when its answer says so", async (_what, before, after) => {
+      const { user } = openProfile(account({ qrzCredentialsSet: before }), {
+        [`PUT ${PROFILE}`]: [account({ displayName: "Maria P", qrzCredentialsSet: after })],
+      });
+      await loaded();
+
+      await user.click(button("Save profile"));
+
+      await waitFor(() => expect(band()).toHaveTextContent("Maria P"));
+      expect(screen.queryAllByRole("button", { name: "Clear" })).toHaveLength(after ? 1 : 0);
+    });
+
+    it("blocks both of its buttons and leaves the avatar's own controls usable", async () => {
+      const save = held();
+      const { user, bodies } = openProfile(account(), { [`PUT ${PROFILE}`]: [save.promise] });
+      await loaded();
+      await user.click(button("Change avatar"));
+
+      await user.click(button("Save profile"));
+
+      expect(button("Save profile")).toBeDisabled();
+      expect(button("Save avatar")).toBeDisabled();
+      expect(picker()).toBeEnabled();
+      expect(button("Remove avatar")).toBeEnabled();
+      expect(bodies(`PUT ${PROFILE}`)).toHaveLength(1);
+
+      await save.answer(account());
+      expect(button("Save profile")).toBeEnabled();
+      expect(button("Save avatar")).toBeEnabled();
+    });
+
+    it("raises one alert, beside the profile fields, when Save avatar sent it", async () => {
+      const { user } = openProfile(account(), { [`PUT ${PROFILE}`]: [refusal(400)] });
+      await loaded();
+      await user.click(button("Change avatar"));
+
+      await user.click(button("Save avatar"));
+      await screen.findAllByRole("alert");
+
+      const alerts = screen.getAllByRole("alert");
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0].parentElement).toContainElement(field("Display name"));
+      expect(band()).not.toContainElement(alerts[0]);
+    });
+  });
+
+  describe("the callsign form", () => {
+    it("closes and empties on Cancel, and still shows the refusal when it is opened again", async () => {
+      const { user } = openProfile(account(), { [`PUT ${CALLSIGN}`]: [refusal(400)] });
+      await loaded();
+      await user.click(button("Change callsign"));
+      await user.type(field("Callsign"), "zz");
+      await user.click(button("Save callsign"));
+      await screen.findByRole("alert");
+
+      await user.click(button("Cancel"));
+      expect(screen.queryByLabelText("Callsign", { exact: true })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await user.click(button("Change callsign"));
+
+      expect(field("Callsign")).toHaveValue("");
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+
+    it("blocks Save callsign, and not Cancel, while a save is in flight", async () => {
+      const save = held();
+      const { user, bodies } = openProfile(account(), { [`PUT ${CALLSIGN}`]: [save.promise] });
+      await loaded();
+      await user.click(button("Change callsign"));
+      await user.type(field("Callsign"), "ka0xxx");
+
+      await user.click(button("Save callsign"));
+
+      expect(button("Save callsign")).toBeDisabled();
+      expect(button("Cancel")).toBeEnabled();
+      expect(bodies(`PUT ${CALLSIGN}`)).toEqual([{ callsign: "ka0xxx" }]);
+
+      await save.answer(account({ callsign: "KA0XXX" }));
+      expect(button("Change callsign")).toBeInTheDocument();
+    });
+
+    it("is empty when it is opened again after a save", async () => {
+      const { user } = openProfile(account(), { [`PUT ${CALLSIGN}`]: [account({ callsign: "KA0XXX" })] });
+      await loaded();
+      await user.click(button("Change callsign"));
+      await user.type(field("Callsign"), "ka0xxx");
+      await user.click(button("Save callsign"));
+
+      await user.click(await screen.findByRole("button", { name: "Change callsign" }));
+
+      expect(field("Callsign")).toHaveValue("");
+    });
+  });
+
+  describe("the QRZ credentials", () => {
+    it("blocks the fields and the save, and not Clear, while they are stored", async () => {
+      const save = held();
+      const { user, bodies } = openProfile(account({ qrzCredentialsSet: true }), { [`PUT ${QRZ}`]: [save.promise] });
+      await loaded();
+      await user.type(field("QRZ callsign"), " W1AW ");
+      await user.type(field("QRZ password"), "hunter2");
+
+      await user.click(button("Replace credentials"));
+
+      expect(bodies(`PUT ${QRZ}`)).toEqual([{ callsign: "W1AW", password: "hunter2" }]);
+      expect(field("QRZ callsign")).toBeDisabled();
+      expect(field("QRZ password")).toBeDisabled();
+      expect(button("Replace credentials")).toBeDisabled();
+      expect(button("Clear")).toBeEnabled();
+
+      await save.answer(noContent());
+      expect(field("QRZ callsign")).toBeEnabled();
+      expect(field("QRZ callsign")).toHaveValue("");
+      expect(field("QRZ password")).toHaveValue("");
+    });
+
+    it("blocks only Clear while they are cleared, and keeps what was typed", async () => {
+      const clear = held();
+      const { user } = openProfile(account({ qrzCredentialsSet: true }), { [`DELETE ${QRZ}`]: [clear.promise] });
+      await loaded();
+      await user.type(field("QRZ callsign"), "KA0XXX");
+      await user.type(field("QRZ password"), "hunter2");
+
+      await user.click(button("Clear"));
+
+      expect(button("Clear")).toBeDisabled();
+      expect(field("QRZ callsign")).toBeEnabled();
+      expect(field("QRZ password")).toBeEnabled();
+      expect(button("Replace credentials")).toBeEnabled();
+
+      await clear.answer(noContent());
+      expect(screen.queryByRole("button", { name: "Clear" })).not.toBeInTheDocument();
+      expect(field("QRZ callsign")).toHaveValue("KA0XXX");
+      expect(field("QRZ password")).toHaveValue("hunter2");
+    });
+
+    it("says so when a clear is refused, and still offers it", async () => {
+      const { user } = openProfile(account({ qrzCredentialsSet: true }), { [`DELETE ${QRZ}`]: [refusal(503)] });
+      await loaded();
+
+      await user.click(button("Clear"));
+
+      expect(await screen.findAllByRole("alert")).toHaveLength(1);
+      expect(button("Clear")).toBeEnabled();
+    });
+
+    it("leaves a profile save in place when it landed while they were being stored", async () => {
+      const store = held();
+      const { user } = openProfile(account(), {
+        [`PUT ${QRZ}`]: [store.promise],
+        [`PUT ${PROFILE}`]: [account({ displayName: "Maria P" })],
+      });
+      await loaded();
+      await user.type(field("QRZ password"), "hunter2");
+      await user.click(button("Save credentials"));
+      await user.click(button("Save profile"));
+      await waitFor(() => expect(band()).toHaveTextContent("Maria P"));
+
+      await store.answer(noContent());
+
+      expect(button("Clear")).toBeInTheDocument();
+      expect(band()).toHaveTextContent("Maria P");
+    });
+
+    it("follows the last answer when they are cleared, stored and cleared again", async () => {
+      const { user } = openProfile(account({ qrzCredentialsSet: true }), {
+        [`DELETE ${QRZ}`]: [noContent(), noContent()],
+        [`PUT ${QRZ}`]: [noContent()],
+      });
+      await loaded();
+
+      await user.click(button("Clear"));
+      await settle();
+      expect(screen.queryByRole("button", { name: "Clear" })).not.toBeInTheDocument();
+
+      await user.type(field("QRZ password"), "hunter2");
+      await user.click(button("Save credentials"));
+      await settle();
+      expect(button("Clear")).toBeInTheDocument();
+
+      await user.click(button("Clear"));
+      await settle();
+      expect(screen.queryByRole("button", { name: "Clear" })).not.toBeInTheDocument();
+    });
+  });
+
+  describe("the email change", () => {
+    it("blocks Send while sending, and keeps the typed address for another try", async () => {
+      const send = held();
+      const { user } = openProfile(account(), { [`POST ${EMAIL_CHANGE}`]: [send.promise] });
+      await loaded();
+      await user.type(field("New email"), "New@Example.com");
+
+      await user.click(button("Send confirmation link"));
+      expect(button("Send confirmation link")).toBeDisabled();
+
+      await send.answer(new Response(null, { status: 202 }));
+      expect(screen.queryByLabelText("New email", { exact: true })).not.toBeInTheDocument();
+      await user.click(button("Use a different address"));
+
+      expect(field("New email")).toHaveValue("New@Example.com");
+      expect(button("Send confirmation link")).toBeEnabled();
+    });
+  });
+
+  describe("the check-in history", () => {
+    it("is asked for after the account is, and before the account has answered", async () => {
+      vi.mocked(fetchRecentCheckIns).mockClear();
+      const me = held();
+      openProfile(me.promise);
+
+      expect(vi.mocked(fetchRecentCheckIns)).toHaveBeenCalledTimes(1);
+      const [accountAsked] = vi.mocked(fetch).mock.invocationCallOrder;
+      const [historyAsked] = vi.mocked(fetchRecentCheckIns).mock.invocationCallOrder;
+      expect(accountAsked).toBeLessThan(historyAsked);
+
+      await me.answer(account());
+      await loaded();
+      expect(vi.mocked(fetchRecentCheckIns)).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops the last paging refusal as soon as the next press begins", async () => {
+      vi.mocked(fetchRecentCheckIns)
+        .mockResolvedValueOnce({ items: [historyEntry()], nextCursor: "c1" })
+        .mockRejectedValueOnce(new ProblemError({ type: "/errors/internal", status: 500 }))
+        .mockReturnValueOnce(new Promise(() => {}));
+      const { user } = openProfile(account());
+      await user.click(await screen.findByRole("button", { name: "Load more" }));
+      await screen.findByRole("alert");
+
+      await user.click(button("Load more"));
+
+      expect(button("Load more")).toBeDisabled();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    });
+
+    it("leaves only the rows under its heading once the last page has loaded", async () => {
+      const page = held();
+      vi.mocked(fetchRecentCheckIns).mockReturnValueOnce(
+        page.promise.then(() => ({ items: [historyEntry()], nextCursor: null })),
+      );
+      openProfile(account());
+      await loaded();
+      const heading = screen.getByRole("heading", { name: "Recent check-ins" });
+      const below = (): Element[] => [...(heading.parentElement as HTMLElement).children].slice(1);
+      expect(below()).toHaveLength(1);
+      expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+
+      await page.answer(noContent());
+
+      expect(below()).toEqual([screen.getByRole("listitem").parentElement]);
+    });
+
+    it("walks on from the page before when Load more is pressed a second time", async () => {
+      vi.mocked(fetchRecentCheckIns).mockClear();
+      vi.mocked(fetchRecentCheckIns)
+        .mockResolvedValueOnce({ items: [historyEntry({ netTitle: "One" })], nextCursor: "c1" })
+        .mockResolvedValueOnce({ items: [historyEntry({ netTitle: "Two" })], nextCursor: "c2" })
+        .mockResolvedValueOnce({ items: [historyEntry({ netTitle: "Three" })], nextCursor: null });
+      const { user } = openProfile(account());
+      await user.click(await screen.findByRole("button", { name: "Load more" }));
+      await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(2));
+
+      await user.click(button("Load more"));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument());
+
+      expect(vi.mocked(fetchRecentCheckIns).mock.calls).toEqual([[], ["c1"], ["c2"]]);
+      const rows = screen.getAllByRole("listitem");
+      expect(rows).toHaveLength(3);
+      ["One", "Two", "Three"].forEach((title, index) => expect(rows[index]).toHaveTextContent(title));
+    });
+  });
+
+  describe("the deletion", () => {
+    it("goes back to its first step, with nothing sent, on Keep my account", async () => {
+      const { user, bodies } = openProfile(account());
+      await loaded();
+      await user.click(button("Delete account"));
+      expect(screen.queryByRole("button", { name: "Delete account" })).not.toBeInTheDocument();
+
+      await user.click(button("Keep my account"));
+
+      expect(button("Delete account")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Confirm deletion" })).not.toBeInTheDocument();
+      expect(bodies("DELETE /api/accounts/me")).toHaveLength(0);
+    });
+
+    it("signs the whole app out, in Profile's place, when it is done", async () => {
+      const { user, router } = openProfile(account(), { "DELETE /api/accounts/me": [noContent()] });
+      await loaded();
+      await waitFor(() => expect(stored()).toBe("Maria|W1AW"));
+      await user.click(button("Delete account"));
+      await user.click(button("Confirm deletion"));
+
+      await screen.findByTestId("sign-in");
+      expect(stored()).toBe("signed-out");
+      await goBack(router);
+      expect(screen.getByTestId("home")).toBeInTheDocument();
+    });
+
+    it("has no WCAG 2.1 AA violations while it waits for its confirmation", async () => {
+      const { user } = openProfile(account());
+      await loaded();
+      await user.click(button("Delete account"));
+      expect(button("Confirm deletion")).toBeInTheDocument();
+
+      await expectNoAxeViolations(document.body);
+    });
+  });
+
+  describe("who may see the page", () => {
+    it("sends a visitor whose account cannot be read to sign-in", async () => {
+      const { router } = openProfile(new TypeError("connection dropped"));
+
+      expect(await screen.findByTestId("sign-in")).toBeInTheDocument();
+      await goBack(router);
+      expect(screen.getByTestId("home")).toBeInTheDocument();
+    });
+
+    it("puts the consent gate in Profile's place for a visitor who has yet to consent", async () => {
+      const { router } = openProfile(account({ consentRequired: true }));
+
+      expect(await screen.findByTestId("consent")).toHaveTextContent("/profile");
+      await goBack(router);
+      expect(screen.getByTestId("home")).toBeInTheDocument();
+    });
+
+    // The redirect follows in an effect, so a page drawn for one frame is gone by the time a
+    // query could look. Mutation records keep it.
+    it("never draws the page's controls for a visitor who has yet to consent", async () => {
+      const everDrawn = async (consentRequired: boolean, arrived: string): Promise<boolean> => {
+        const answer = held();
+        const { container, unmount } = openProfile(answer.promise);
+        const added: Node[] = [];
+        const observer = new MutationObserver((records) => added.push(...records.flatMap((r) => [...r.addedNodes])));
+        observer.observe(container, { childList: true, subtree: true });
+        await answer.answer(account({ consentRequired }));
+        await waitFor(() => expect(container.querySelector(arrived)).not.toBeNull());
+        observer.disconnect();
+        unmount();
+        return added.some(
+          (node) => node instanceof Element && (node.matches("button, input") || node.querySelector("button, input") !== null),
+        );
+      };
+
+      expect(await everDrawn(false, "[data-identity-band]")).toBe(true);
+      expect(await everDrawn(true, '[data-testid="consent"]')).toBe(false);
+    });
+  });
+
+  describe("one section beside another", () => {
+    it("shows the last answer of each save when one section saves after another", async () => {
+      const { user } = openProfile(account(), {
+        [`PUT ${PROFILE}`]: [
+          account({ displayName: "Maria P" }),
+          account({ displayName: "Maria Q", callsign: "KA0XXX" }),
+        ],
+        [`PUT ${CALLSIGN}`]: [account({ displayName: "Maria P", callsign: "KA0XXX" })],
+      });
+      await loaded();
+
+      await user.click(button("Save profile"));
+      await settle();
+      expect(band()).toHaveTextContent("Maria P");
+
+      await user.click(button("Change callsign"));
+      await user.type(field("Callsign"), "ka0xxx");
+      await user.click(button("Save callsign"));
+      await settle();
+      expect(band()).toHaveTextContent("KA0XXX");
+      expect(stored()).toBe("Maria P|KA0XXX");
+
+      await user.click(button("Save profile"));
+      await settle();
+      expect(band()).toHaveTextContent("Maria Q");
+      expect(stored()).toBe("Maria Q|KA0XXX");
+    });
+
+    it.each([
+      [
+        "a profile save",
+        (user: User) => user.click(button("Save profile")),
+        () => expect(band()).toHaveTextContent("Maria P"),
+      ],
+      [
+        "a QRZ save",
+        async (user: User) => {
+          await user.type(field("QRZ password"), "hunter2");
+          await user.click(button("Save credentials"));
+        },
+        () => expect(button("Clear")).toBeInTheDocument(),
+      ],
+    ] as const)(
+      "keeps a failed image, an avatar refusal, a half-typed callsign and the deletion's second step when %s changes the account",
+      async (_what, save, landed) => {
+        const { user } = openProfile(account(), {
+          [`POST ${AVATAR}`]: [refusal(422)],
+          [`PUT ${PROFILE}`]: [account({ displayName: "Maria P" })],
+          [`PUT ${QRZ}`]: [noContent()],
+        });
+        await loaded();
+        fireEvent.error(screen.getByRole("img", { name: "Your avatar" }));
+        await user.click(button("Change avatar"));
+        await user.upload(picker(), image());
+        await screen.findByRole("alert");
+        await user.click(button("Change callsign"));
+        await user.type(field("Callsign"), "kd0");
+        await user.click(button("Delete account"));
+
+        await save(user);
+        await waitFor(landed);
+
+        expect(screen.queryByRole("img", { name: "Your avatar" })).not.toBeInTheDocument();
+        expect(picker()).toBeInTheDocument();
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
+        expect(band()).toContainElement(screen.getByRole("alert"));
+        expect(field("Callsign")).toHaveValue("kd0");
+        expect(button("Confirm deletion")).toBeInTheDocument();
+      },
+    );
+
+    it.each([
+      ["a profile save", { displayName: "Maria P", grid: "EM10aa" }, (user: User) => user.click(button("Save profile"))],
+      ["an avatar upload", { avatarUrl: "/avatars/2.png" }, (user: User) => user.upload(picker(), image())],
+      [
+        "a callsign save",
+        { callsign: "KA0XXX" },
+        async (user: User) => {
+          await user.click(button("Change callsign"));
+          await user.type(field("Callsign"), "ka0xxx");
+          await user.click(button("Save callsign"));
+        },
+      ],
+    ] as const)("loses nothing typed, open or refused elsewhere when %s changes the account", async (_what, change, save) => {
+      const answer = () => account({ qrzCredentialsSet: true, ...change });
+      const { user } = openProfile(account({ qrzCredentialsSet: true }), {
+        [`PUT ${PROFILE}`]: [answer()],
+        [`PUT ${CALLSIGN}`]: [answer()],
+        [`POST ${AVATAR}`]: [answer()],
+        [`DELETE ${QRZ}`]: [refusal(503)],
+      });
+      await loaded();
+      await user.click(button("Change avatar"));
+      await user.type(field("New email"), "new@example.com");
+      await user.type(field("QRZ callsign"), "KB0XXX");
+      await user.click(button("Clear"));
+      await screen.findByRole("alert");
+      await user.click(button("Delete account"));
+
+      await save(user);
+
+      const shown = Object.values(change)[0];
+      await waitFor(() => expect(band().outerHTML).toContain(shown));
+      expect(picker()).toBeInTheDocument();
+      expect(field("New email")).toHaveValue("new@example.com");
+      expect(field("QRZ callsign")).toHaveValue("KB0XXX");
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      expect(button("Confirm deletion")).toBeInTheDocument();
+    });
+
+    // React may draw two answers in one render. What the page then shows must not depend on which
+    // component holds which request, nor on which answer came first.
+    describe.each([
+      ["first", true],
+      ["last", false],
+    ])("when a profile save is answered %s, in the same render as another request's answer", (_when, saveFirst) => {
+      async function landTogether(request: string, response: Response, me: Response, press: (user: User) => Promise<void>, saved: Response) {
+        const save = held();
+        const other = held();
+        const { user } = openProfile(me, { [`PUT ${PROFILE}`]: [save.promise], [request]: [other.promise] });
+        await loaded();
+        await user.click(button("Save profile"));
+        await press(user);
+        const answers = [() => save.answer(saved), () => other.answer(response)];
+        await act(async () => {
+          for (const answer of saveFirst ? answers : answers.reverse()) {
+            await answer();
+          }
+        });
+        await settle();
+      }
+
+      it("stays signed out after a deletion", async () => {
+        await landTogether(
+          "DELETE /api/accounts/me",
+          noContent(),
+          account(),
+          async (user) => {
+            await user.click(button("Delete account"));
+            await user.click(button("Confirm deletion"));
+          },
+          account({ displayName: "Maria P" }),
+        );
+
+        expect(screen.getByTestId("sign-in")).toBeInTheDocument();
+        expect(stored()).toBe("signed-out");
+      });
+
+      it("offers Clear after the QRZ credentials were stored", async () => {
+        await landTogether(
+          `PUT ${QRZ}`,
+          noContent(),
+          account(),
+          (user) => user.click(button("Save credentials")),
+          account({ displayName: "Maria P" }),
+        );
+
+        expect(band()).toHaveTextContent("Maria P");
+        expect(button("Clear")).toBeInTheDocument();
+      });
+
+      it("offers no Clear after the QRZ credentials were cleared", async () => {
+        await landTogether(
+          `DELETE ${QRZ}`,
+          noContent(),
+          account({ qrzCredentialsSet: true }),
+          (user) => user.click(button("Clear")),
+          account({ displayName: "Maria P", qrzCredentialsSet: true }),
+        );
+
+        expect(band()).toHaveTextContent("Maria P");
+        expect(screen.queryByRole("button", { name: "Clear" })).not.toBeInTheDocument();
+      });
+
+      it("shows the profile save's account, not the callsign save's", async () => {
+        await landTogether(
+          `PUT ${CALLSIGN}`,
+          account({ callsign: "KA0XXX" }),
+          account(),
+          async (user) => {
+            await user.click(button("Change callsign"));
+            await user.type(field("Callsign"), "ka0xxx");
+            await user.click(button("Save callsign"));
+          },
+          account({ displayName: "Maria P", callsign: "KA0XXX" }),
+        );
+
+        expect(band()).toHaveTextContent("Maria P");
+        expect(stored()).toBe("Maria P|KA0XXX");
+      });
+    });
+  });
 });

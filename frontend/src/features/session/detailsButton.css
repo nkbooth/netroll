@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: RPL-1.5 */
+/* Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE. */
+
+/*
+ * The phone's Details button sits in the magic bar's form, right after Check
+ * in, so the next swipe reaches it; it is drawn at the end of the strip's undo
+ * line (DESIGN.md components.now-working-strip.details-button). Only CSS moves
+ * it, so the DOM and the reading order stay the bar's. Where anchor positioning
+ * is missing it stays in the bar, after Check in.
+ */
+.details-button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 var(--space-3);
+}
+
+@supports (anchor-name: --undo-line) {
+  [data-now-working-strip] [data-decision-status] {
+    anchor-name: --undo-line;
+  }
+
+  /* The line makes room for the button at its end, a row tall enough for it. */
+  main:has([data-details-button]) [data-now-working-strip] [data-decision-status] {
+    min-height: 44px;
+    padding-right: calc(44px + 6em);
+  }
+
+  .details-button {
+    position: fixed;
+    position-anchor: --undo-line;
+    top: anchor(top);
+    right: anchor(right);
+    z-index: 25;
+  }
+}

@@ -6,24 +6,24 @@
 //! `..`, so a new domain field fails to compile until a human places it. The
 //! compiler enforces the pattern; this file enforces that the pattern is there.
 
+use std::path::{Path, PathBuf};
+
 const EXPORT_RS: &str = include_str!("../../netroll-domain/src/export.rs");
 const FOLD_RS: &str = include_str!("../../netroll-domain/src/fold.rs");
 const DELIVERY_RS: &str = include_str!("../src/delivery.rs");
-/// `netroll-app/src/http/net_sessions.rs` — the HTTP handlers. NOT the adapter
-/// file of the same name; that one is `PG_NET_SESSIONS_RS`.
-const HTTP_NET_SESSIONS_RS: &str = include_str!("../src/http/net_sessions.rs");
-/// `netroll-adapters/src/pg/net_sessions.rs` — the Postgres session repo, and
-/// the home of `DefinitionSnapshot::from_definition`. NOT the HTTP file of the
-/// same name; that one is `HTTP_NET_SESSIONS_RS`.
-const PG_NET_SESSIONS_RS: &str = include_str!("../../netroll-adapters/src/pg/net_sessions.rs");
+/// `netroll-app/src/http/net_sessions/views.rs` — the session's wire bodies.
+const HTTP_VIEWS_RS: &str = include_str!("../src/http/net_sessions/views.rs");
+/// `netroll-app/src/use_cases/edit_check_in.rs` — who may change what in an edit.
+const EDIT_CHECK_IN_RS: &str = include_str!("../src/use_cases/edit_check_in.rs");
+/// `netroll-domain/src/ports/live.rs` — the home of
+/// `DefinitionSnapshot::from_definition`.
+const PORTS_LIVE_RS: &str = include_str!("../../netroll-domain/src/ports/live.rs");
 const NET_MOD_RS: &str = include_str!("../../netroll-domain/src/net/mod.rs");
 
 /// One registered source file: every exhaustive destructure of `struct_name`
 /// in its production half, and how many fields each of those sites withholds.
 struct Guarded {
-    /// Workspace-relative, and the label every assertion message names. The two
-    /// `net_sessions.rs` rows are DIFFERENT FILES in different crates; the path
-    /// is the only thing that tells them apart.
+    /// Workspace-relative, and the label every assertion message names.
     path: &'static str,
     source: &'static str,
     /// Which struct — and therefore which count this row answers to.
@@ -39,8 +39,8 @@ struct Guarded {
     /// a silently short parse cannot leave the every-field-named loop vacuous.
     /// A struct gaining a field reds here first, and only a human edit to this
     /// register greens it — the register is where counts live. Snapshot
-    /// 2026-09-07, run from `backend/crates/netroll-domain/src`: `RosterEntry`
-    /// 20 by
+    /// 2026-12-07 for `RosterEntry` (2026-09-07 for `NetDefinition`), run from
+    /// `backend/crates/netroll-domain/src`: `RosterEntry` 22 by
     /// `awk '/^pub struct RosterEntr[y] \{/,/^\}/' fold.rs | grep -c '^    pub '`,
     /// `NetDefinition` 17 by
     /// `awk '/^pub struct NetDefinitio[n] \{/,/^\}/' net/mod.rs | grep -c '^    pub '`.
@@ -85,7 +85,7 @@ const NET_DEFINITION_FIELDS_OPEN: &str = "pub struct NetDefinition {";
 /// projections). Also not covered: a paired field that crosses from carried to
 /// withheld (or back) at a site whose withheld COUNT stays the same — arity,
 /// not identity, is what the counts below check.
-const GUARDED: [Guarded; 4] = [
+const GUARDED: [Guarded; 5] = [
     Guarded {
         path: "netroll-domain/src/export.rs",
         source: EXPORT_RS,
@@ -93,13 +93,16 @@ const GUARDED: [Guarded; 4] = [
         pattern_open: ROSTER_ENTRY_PATTERN_OPEN,
         fields_source: FOLD_RS,
         fields_open: ROSTER_ENTRY_FIELDS_OPEN,
-        field_count: 20,
-        // `to_csv` (drops only the fold-internal three — the row id, the
-        // optimistic-concurrency version and the correction history), then
+        field_count: 22,
+        // `to_csv` (drops the fold-internal three — the row id, the
+        // optimistic-concurrency version and the correction history — and the
+        // stored logger callsign, as its `entering_operator` cell is resolved
+        // from `added_by`; it reads
+        // both outcome fields to derive `worked` and emit `outcomes`), then
         // `to_adif` (a spec-bounded tag set: a field lands only where ADIF 3.1.4
-        // names a tag for it, and it names none for relay, provenance or
-        // net-control run-state).
-        withheld: &[3, 11],
+        // names a tag for it, and it names none for relay, provenance,
+        // net-control run-state or roll-call outcomes).
+        withheld: &[4, 13],
     },
     Guarded {
         path: "netroll-app/src/delivery.rs",
@@ -108,33 +111,51 @@ const GUARDED: [Guarded; 4] = [
         pattern_open: ROSTER_ENTRY_PATTERN_OPEN,
         fields_source: FOLD_RS,
         fields_open: ROSTER_ENTRY_FIELDS_OPEN,
-        field_count: 20,
+        field_count: 22,
         // `build_webhook_payload` (the published webhook JSON — drops the same
-        // fold-internal three as the CSV), then `build_summary_email`'s body
-        // roster (a HUMAN summary: callsign, name and location, with the full
-        // record travelling in the attachments).
-        withheld: &[3, 17],
+        // four as the CSV, and reads both outcome fields to
+        // derive `worked` and emit `outcomes`), then `build_summary_email`'s
+        // body roster (a HUMAN summary: callsign, name and location, with the
+        // full record travelling in the attachments).
+        withheld: &[4, 19],
     },
     Guarded {
-        path: "netroll-app/src/http/net_sessions.rs",
-        source: HTTP_NET_SESSIONS_RS,
+        path: "netroll-app/src/http/net_sessions/views.rs",
+        source: HTTP_VIEWS_RS,
         struct_name: "RosterEntry",
         pattern_open: ROSTER_ENTRY_PATTERN_OPEN,
         fields_source: FOLD_RS,
         fields_open: ROSTER_ENTRY_FIELDS_OPEN,
-        field_count: 20,
+        field_count: 22,
         // `build_summary` (the owner body — withholds only the `added_seq` log
-        // cursor), then `build_public_view` (the redaction, where the
-        // default answer for a new field is NO), then `edit_check_in`'s two
-        // arms in order — the staff partial-body resolution and the self staying
-        // toggle, where a field the site fails to read is WIPED rather than
-        // merely omitted. Both arms read exactly the
-        // `CheckinUpdated` field set and withhold the envelope.
-        withheld: &[1, 11, 9, 9],
+        // cursor; the outcome history crosses so the browser derives `worked`
+        // from it as the server does), then
+        // `build_public_view` (the redaction, where the default answer for a new
+        // field is NO; `version` crossed on 2026-11-22 so the participant's own
+        // toggle can send the server's count back). The stored logger callsign
+        // crosses the owner body and is withheld everywhere else.
+        withheld: &[1, 12],
     },
     Guarded {
-        path: "netroll-adapters/src/pg/net_sessions.rs",
-        source: PG_NET_SESSIONS_RS,
+        path: "netroll-app/src/use_cases/edit_check_in.rs",
+        source: EDIT_CHECK_IN_RS,
+        struct_name: "RosterEntry",
+        pattern_open: ROSTER_ENTRY_PATTERN_OPEN,
+        fields_source: FOLD_RS,
+        fields_open: ROSTER_ENTRY_FIELDS_OPEN,
+        field_count: 22,
+        // `edit_check_in`'s three
+        // arms in order — the staff partial-body resolution, the Relay's Details
+        // sheet (it reads the callsign too, as it keeps the stored one, so it
+        // withholds one fewer), and the self staying toggle, where a field the
+        // site fails to read is WIPED rather than merely omitted. All three arms
+        // read exactly the `CheckinUpdated` field set and withhold the envelope,
+        // the fold-owned outcome fields and the stored logger callsign.
+        withheld: &[11, 10, 11],
+    },
+    Guarded {
+        path: "netroll-domain/src/ports/live.rs",
+        source: PORTS_LIVE_RS,
         struct_name: "NetDefinition",
         pattern_open: NET_DEFINITION_PATTERN_OPEN,
         fields_source: NET_MOD_RS,
@@ -156,7 +177,7 @@ const GUARDED: [Guarded; 4] = [
 /// is the normal case; this number changing is the loud one. A registered
 /// `NetDefinition` site does not move it either — this is a statement about
 /// `RosterEntry`, and the sum below is filtered to that struct so it stays one.
-const PROJECTION_SITE_COUNT: usize = 8;
+const PROJECTION_SITE_COUNT: usize = 9;
 
 /// Where a source's test module begins. Everything from here down is EXCLUDED
 /// from the scan: a test fixture builds and destructures `RosterEntry` freely
@@ -165,7 +186,10 @@ const PROJECTION_SITE_COUNT: usize = 8;
 /// `mod tests` turn all three assertions RED, one of them accusing the author of
 /// disarming a production guard. A guard that reds on a behaviourally
 /// meaningless edit is the guard the next person deletes.
-const TEST_MODULE_OPEN: &str = "#[cfg(test)]";
+///
+/// The `mod` is part of the token because the bare attribute also gates single
+/// items: `http/net_sessions/mod.rs` has it on a `use`, with production code below.
+const TEST_MODULE_OPEN: &str = "#[cfg(test)]\nmod ";
 
 fn production_source(source: &str) -> &str {
     match source.find(TEST_MODULE_OPEN) {
@@ -300,6 +324,66 @@ fn the_register_names_every_roster_entry_projection_site() {
             withheld.len(),
             "{path} holds a different number of `{struct_name}` destructures than the register says; \
              a site was added, removed, or disarmed"
+        );
+    }
+}
+
+/// The folder the HTTP session handlers live in, named as [`Guarded::path`] names it.
+const HTTP_NET_SESSIONS: &str = "netroll-app/src/http/net_sessions";
+
+/// Every Rust source under [`HTTP_NET_SESSIONS`], with its label. Read at run time
+/// so that a new file is covered without editing a list.
+fn http_net_sessions_sources() -> Vec<(String, String)> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates/ directory");
+    let mut sources = Vec::new();
+    let mut pending: Vec<PathBuf> = vec![crates.join(HTTP_NET_SESSIONS)];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read http/net_sessions/") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let label = path.strip_prefix(crates).expect("under crates/");
+                let source = std::fs::read_to_string(&path).expect("read source");
+                sources.push((label.to_string_lossy().into_owned(), source));
+            }
+        }
+    }
+    sources
+}
+
+#[test]
+fn no_unregistered_session_handler_file_projects_a_roster_entry() {
+    let sources = http_net_sessions_sources();
+    let registered: Vec<&str> = GUARDED
+        .iter()
+        .filter(|guarded| guarded.struct_name == "RosterEntry")
+        .map(|guarded| guarded.path)
+        .filter(|path| path.starts_with(HTTP_NET_SESSIONS))
+        .collect();
+    // A walk that finds nothing would make the loop below vacuous; one that labels
+    // files differently from the register would send a registered file into it.
+    assert!(
+        !registered.is_empty(),
+        "no session handler file is registered"
+    );
+    for path in &registered {
+        assert!(
+            sources.iter().any(|(label, _)| label == path),
+            "the walk of {HTTP_NET_SESSIONS} did not find {path}, which is registered"
+        );
+    }
+    for (label, source) in &sources {
+        if registered.contains(&label.as_str()) {
+            continue;
+        }
+        assert_eq!(
+            destructure_patterns(source, ROSTER_ENTRY_PATTERN_OPEN).len(),
+            0,
+            "{label} projects a `RosterEntry` but has no row in the register, so nothing checks \
+             that the site names every field; add it to `GUARDED`"
         );
     }
 }

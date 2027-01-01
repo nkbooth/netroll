@@ -7,9 +7,12 @@
 useDefault = true
 
 [allowlist]
-description = "Observed false positives: doc-comment prose describing the crypto scheme, not secrets."
+description = "Observed false positives: doc-comment prose and published protocol constants, not secrets."
 regexes = [
   # "AES-256-GCM-encrypted" in a doc comment trips the generic-api-key
   # high-entropy heuristic in the envelope-encryption docs.
   '''AES-256-GCM-encrypted''',
+  # RFC 6455's published sample Sec-WebSocket-Key ("the sample nonce"), used by
+  # a raw-handshake test; it trips the generic-api-key entropy heuristic.
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
 ]

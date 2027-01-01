@@ -9,7 +9,7 @@ import { tokens } from "../../ui/tokens/tokens";
  * the viewer's OWN roster row when it is the next station the NCS will work — the
  * newcomer's "get ready to transmit" cue. A solid cyan "You" chip + a
  * "You're next up" note in `--accent-ink`; the row-level 4px cyan left-bar and
- * cyan-9% wash are applied by `RosterEntry` (the same split `WorkingCursor` uses).
+ * cyan-9% wash are applied by `RosterEntry`.
  *
  * color + icon + label: the state is never cyan ALONE — a filled dot
  * icon and the "You" / "You're next up" text carry it too. Cyan (`--accent`/
@@ -35,10 +35,8 @@ const chipStyle: CSSProperties = {
   borderRadius: "var(--rounded-full)",
   background: "var(--accent)",
   color: "var(--accent-contrast)",
-  fontSize: tokens.typography.microCaps.fontSize,
-  fontWeight: tokens.typography.microCaps.fontWeight,
-  letterSpacing: tokens.typography.microCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
 };
 
 const noteStyle: CSSProperties = {

@@ -12,16 +12,7 @@ import {
   messageForProblemType,
 } from "../../errors/problemMessages";
 import { expectNoAxeViolations } from "../../test/axe";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
+import { jsonResponse } from "../../test/fetchStubs";
 
 function meResponse(consentRequired: boolean, version = "2026-07-15") {
   return jsonResponse(200, {

@@ -1,166 +1,52 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for the bounded admin surface
-//! and disabled-account enforcement: real router, real Postgres (testcontainers),
+//! and disabled-account enforcement: real router, real Postgres (a database of its own),
 //! capturing fake mailer. Asserts status codes, the closed capability surface,
 //! the recorded audit ROWS, and the disable/verify enforcement DECISIONS — never
 //! response prose (house TDD rule).
 
-use std::sync::{Arc, Mutex};
+mod support;
+
+use netroll_adapters::pg::accounts::AccountRepo;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use netroll_app::http::admin::PER_TYPE_SEARCH_LIMIT;
-use netroll_app::http::rate_limit::NET_CREATION_BURST;
-use netroll_app::http::{AppState, api_router};
+use netroll_app::http::rate_limit::{NET_CREATION_BURST, SessionStartRateLimiter};
 use netroll_domain::admin::{
     AdminCapability, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, PageCursor, encode_cursor,
     encode_cursor_for, filter_fingerprint,
 };
 use netroll_domain::deletion::DELETION_GRACE_MILLIS;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::{record_consent, reserve_callsign, sign_in_with_id};
+use support::app::{TestApp, test_app_configured};
+use support::http::send_json;
 use tower::ServiceExt;
 
 const ADMIN_EMAIL: &str = "admin@example.com";
 
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("a mail sent")
-            .1
-            .clone()
-    }
-}
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        n: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), n.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
 async fn admin_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into())
-        .with_admin_allowlist(vec![ADMIN_EMAIL.to_owned()]);
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build");
-    let response = router.oneshot(request).await.expect("route");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("json")
-    };
-    (status, json)
+    test_app_configured(|state| {
+        state
+            .with_admin_allowlist(vec![ADMIN_EMAIL.to_owned()])
+            // The truncation tests start more sessions on one account than the
+            // production burst allows; the start limit is not what they test.
+            .with_session_start_limiter_for_tests(Arc::new(
+                SessionStartRateLimiter::with_burst_for_tests(64),
+            ))
+    })
+    .await
 }
 
 /// GET returning status + `content-type` + the RAW body bytes.
 ///
 /// An extractor rejection's body is not necessarily JSON, so the media type has
-/// to be asserted BEFORE any parse is attempted — [`send`] would panic on a
+/// to be asserted BEFORE any parse is attempted — [`send_json`] would panic on a
 /// `text/plain` rejection body and hide which contract actually answered.
 async fn send_untyped(
     router: Router,
@@ -188,51 +74,6 @@ async fn send_untyped(
         content_type,
         String::from_utf8(bytes.to_vec()).expect("utf8 body"),
     )
-}
-
-/// Signs in via the magic-link flow and returns `(session cookie, account id)`.
-async fn sign_in(app: &TestApp, email: &str) -> (String, String) {
-    let (status, _) = send(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let body: Value = serde_json::from_slice(&bytes).expect("json");
-    let id = body["id"].as_str().expect("id").to_owned();
-    (cookie, id)
 }
 
 async fn audit_rows(pool: &PgPool, action: &str) -> Vec<(uuid::Uuid, Option<uuid::Uuid>)> {
@@ -370,7 +211,7 @@ const ADMIN_ENDPOINTS: [(&str, &str); 6] = [
 async fn an_unauthenticated_caller_gets_401_on_every_admin_endpoint() {
     let app = admin_app().await;
     for (method, uri) in ADMIN_ENDPOINTS {
-        let (status, _) = send(app.router(), method, uri, None, None).await;
+        let (status, _) = send_json(app.router(), method, uri, None, None).await;
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
@@ -382,9 +223,9 @@ async fn an_unauthenticated_caller_gets_401_on_every_admin_endpoint() {
 #[tokio::test]
 async fn a_signed_in_non_admin_gets_403_on_every_admin_endpoint() {
     let app = admin_app().await;
-    let (cookie, _) = sign_in(&app, "regular@example.com").await;
+    let (cookie, _) = sign_in_with_id(&app, "regular@example.com").await;
     for (method, uri) in ADMIN_ENDPOINTS {
-        let (status, problem) = send(app.router(), method, uri, None, Some(&cookie)).await;
+        let (status, problem) = send_json(app.router(), method, uri, None, Some(&cookie)).await;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
@@ -400,13 +241,13 @@ async fn there_is_no_god_mode_route_to_read_a_users_qrz_credentials() {
     // exposes a per-user secret — such a path simply does not exist (404), even
     // for an admin. The credential store stays admin-unreadable.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     for uri in [
         "/api/admin/accounts/00000000-0000-7000-8000-000000000000/qrz-credentials",
         "/api/admin/accounts/00000000-0000-7000-8000-000000000000/credentials",
         "/api/admin/accounts/00000000-0000-7000-8000-000000000000/secrets",
     ] {
-        let (status, _) = send(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
+        let (status, _) = send_json(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
@@ -422,7 +263,7 @@ async fn the_report_queue_pages_through_every_report_without_gap_or_repeat() {
     // Unpaginated, a large backlog would serialize the whole table on every
     // dashboard view. The cursor must still surface every report exactly once.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     // The middle pair shares a created_at, and with limit=2 that pair straddles
     // the first page boundary — exactly where a timestamp-only cursor would
     // skip one of them or serve one twice.
@@ -431,7 +272,7 @@ async fn the_report_queue_pages_through_every_report_without_gap_or_repeat() {
     let mut seen: Vec<String> = Vec::new();
     let mut uri = "/api/admin/abuse-reports?limit=2".to_owned();
     loop {
-        let (status, body) = send(app.router(), "GET", &uri, None, Some(&admin_cookie)).await;
+        let (status, body) = send_json(app.router(), "GET", &uri, None, Some(&admin_cookie)).await;
         assert_eq!(status, StatusCode::OK);
         let items = body["items"].as_array().expect("items array");
         assert!(items.len() <= 2, "a page never exceeds the requested limit");
@@ -463,13 +304,13 @@ async fn the_report_queue_pages_through_every_report_without_gap_or_repeat() {
 async fn an_unparseable_page_cursor_is_refused_rather_than_restarting_the_list() {
     // Silently restarting would turn a client bug into an endless first page.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
     for uri in [
         "/api/admin/abuse-reports?cursor=nonsense",
         "/api/admin/audit-log?cursor=nonsense",
     ] {
-        let (status, _) = send(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
+        let (status, _) = send_json(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
         assert_eq!(
             status,
             StatusCode::BAD_REQUEST,
@@ -486,8 +327,8 @@ async fn a_cursor_naming_an_unrepresentable_instant_is_refused_not_crashed_on() 
     // this server did not issue; letting it through would abort the handler and
     // answer a typed-in query string with a 500.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
-    let (non_admin, _) = sign_in(&app, "regular@example.com").await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (non_admin, _) = sign_in_with_id(&app, "regular@example.com").await;
     let unrepresentable = PageCursor {
         at_millis: 9_000_000_000_000_000,
         id: uuid::Uuid::parse_str("00000000-0000-7000-8000-0000000000ab").expect("uuid"),
@@ -502,7 +343,7 @@ async fn a_cursor_naming_an_unrepresentable_instant_is_refused_not_crashed_on() 
             encode_cursor_for(unrepresentable, filter_fingerprint(None, None, None))
         ),
     ] {
-        let (status, _) = send(app.router(), "GET", &uri, None, Some(&admin_cookie)).await;
+        let (status, _) = send_json(app.router(), "GET", &uri, None, Some(&admin_cookie)).await;
         assert_eq!(
             status,
             StatusCode::BAD_REQUEST,
@@ -510,13 +351,13 @@ async fn a_cursor_naming_an_unrepresentable_instant_is_refused_not_crashed_on() 
         );
         // The gate still runs FIRST: an out-of-range cursor must not answer 400
         // to a caller who should never learn the route exists at all.
-        let (status, _) = send(app.router(), "GET", &uri, None, None).await;
+        let (status, _) = send_json(app.router(), "GET", &uri, None, None).await;
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
             "{uri} without a session is still 401, not 400"
         );
-        let (status, _) = send(app.router(), "GET", &uri, None, Some(&non_admin)).await;
+        let (status, _) = send_json(app.router(), "GET", &uri, None, Some(&non_admin)).await;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
@@ -533,11 +374,11 @@ async fn an_oversized_page_limit_is_actually_truncated_to_the_maximum() {
     // "no clamp exists at all" produce byte-identical responses, so a smaller
     // seed cannot fail however broken the clamp is.
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let actor = uuid::Uuid::parse_str(&admin_id).expect("admin account id");
     seed_audit_rows(&app.pool, actor, MAX_PAGE_LIMIT + 1).await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/audit-log?limit=99999",
@@ -563,11 +404,11 @@ async fn a_table_larger_than_one_page_returns_at_most_the_default_page_size() {
     // With no ?limit= at all — the shape the dashboard actually sends — a table
     // bigger than one page still yields one page, not the table.
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let actor = uuid::Uuid::parse_str(&admin_id).expect("admin account id");
     seed_audit_rows(&app.pool, actor, MAX_PAGE_LIMIT + 1).await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/audit-log",
@@ -590,18 +431,18 @@ async fn paging_params_do_not_change_the_admin_gate() {
     // cannot answer 400 (and thereby confirm the route exists) to a caller who
     // should be seeing 401/403.
     let app = admin_app().await;
-    let (non_admin, _) = sign_in(&app, "regular@example.com").await;
+    let (non_admin, _) = sign_in_with_id(&app, "regular@example.com").await;
     for uri in [
         "/api/admin/abuse-reports?limit=5&cursor=nonsense",
         "/api/admin/audit-log?limit=5&cursor=nonsense",
     ] {
-        let (status, _) = send(app.router(), "GET", uri, None, None).await;
+        let (status, _) = send_json(app.router(), "GET", uri, None, None).await;
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
             "{uri} without a session is still 401"
         );
-        let (status, _) = send(app.router(), "GET", uri, None, Some(&non_admin)).await;
+        let (status, _) = send_json(app.router(), "GET", uri, None, Some(&non_admin)).await;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
@@ -630,7 +471,7 @@ async fn the_admin_route_table_is_still_exactly_six_routes() {
     // the same table and asserts 401, which an unrouted path could not
     // return — it would 404).
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     assert_eq!(
         ADMIN_ENDPOINTS.len(),
         AdminCapability::EVERY.len(),
@@ -644,7 +485,7 @@ async fn the_admin_route_table_is_still_exactly_six_routes() {
         "/api/admin/abuse-reports/all",
         "/api/admin/abuse-reports/count",
     ] {
-        let (status, _) = send(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
+        let (status, _) = send_json(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
@@ -657,25 +498,9 @@ async fn the_admin_route_table_is_still_exactly_six_routes() {
 
 /// Signs in and reserves a callsign — the lookup's callsign arm needs one.
 async fn sign_in_with_callsign(app: &TestApp, email: &str, callsign: &str) -> (String, String) {
-    let (cookie, id) = sign_in(app, email).await;
-    let (status, _) = send(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": netroll_domain::consent::CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = send(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let (cookie, id) = sign_in_with_id(app, email).await;
+    record_consent(app, &cookie).await;
+    reserve_callsign(app, &cookie, callsign).await;
     (cookie, id)
 }
 
@@ -688,8 +513,8 @@ async fn the_account_view_reports_admin_status_from_the_allowlist() {
     // non-admin can never be shown an entry the server would then 403.
     let app = admin_app().await;
 
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
-    let (status, body) = send(
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/accounts/me",
@@ -700,8 +525,8 @@ async fn the_account_view_reports_admin_status_from_the_allowlist() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["isAdmin"], json!(true));
 
-    let (plain_cookie, _) = sign_in(&app, "regular@example.com").await;
-    let (status, body) = send(
+    let (plain_cookie, _) = sign_in_with_id(&app, "regular@example.com").await;
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/accounts/me",
@@ -718,11 +543,11 @@ async fn the_account_view_reports_admin_status_from_the_allowlist() {
 #[tokio::test]
 async fn an_admin_can_view_and_resolve_reports_and_each_lands_an_audit_row() {
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let admin_uuid = uuid::Uuid::parse_str(&admin_id).expect("admin uuid");
 
     // A public report exists to action.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         "/api/abuse-reports",
@@ -737,7 +562,7 @@ async fn an_admin_can_view_and_resolve_reports_and_each_lands_an_audit_row() {
         .expect("report id");
 
     // View: 200 with the queue, and a ViewReports audit row for the admin.
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/abuse-reports",
@@ -759,7 +584,7 @@ async fn an_admin_can_view_and_resolve_reports_and_each_lands_an_audit_row() {
     );
 
     // Resolve: 204, and a ResolveReport audit row targeting the report.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/abuse-reports/{report_id}/resolve"),
@@ -778,7 +603,7 @@ async fn an_admin_can_view_and_resolve_reports_and_each_lands_an_audit_row() {
     );
 
     // The report leaves the unresolved queue.
-    let (_, body) = send(
+    let (_, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/abuse-reports",
@@ -796,8 +621,8 @@ async fn an_admin_can_view_and_resolve_reports_and_each_lands_an_audit_row() {
 #[tokio::test]
 async fn resolving_a_missing_report_is_404() {
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
-    let (status, problem) = send(
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (status, problem) = send_json(
         app.router(),
         "POST",
         "/api/admin/abuse-reports/00000000-0000-7000-8000-0000000000ff/resolve",
@@ -814,13 +639,13 @@ async fn resolving_a_missing_report_is_404() {
 #[tokio::test]
 async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores_it() {
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let admin_uuid = uuid::Uuid::parse_str(&admin_id).expect("admin uuid");
-    let (victim_cookie, victim_id) = sign_in(&app, "abuser@example.com").await;
+    let (victim_cookie, victim_id) = sign_in_with_id(&app, "abuser@example.com").await;
     let victim_uuid = uuid::Uuid::parse_str(&victim_id).expect("victim uuid");
 
     // The victim can act before being disabled.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/accounts/me",
@@ -834,7 +659,7 @@ async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores
     // the victim, carrying actor+action+target+timestamp+metadata
     // (PII/secret-free by construction).
     let before_disable = chrono::Utc::now();
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{victim_uuid}/disable"),
@@ -868,7 +693,7 @@ async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores
     );
 
     // The victim's session was revoked by the disable → its cookie no longer works.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/accounts/me",
@@ -884,7 +709,7 @@ async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores
 
     // A FRESH sign-in attempt is distinctly refused at the VERIFY step (403
     // account-disabled) — signing back in does NOT clear the disable.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -904,7 +729,7 @@ async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores
         .expect("token")
         .1
         .to_owned();
-    let (status, problem) = send(
+    let (status, problem) = send_json(
         app.router(),
         "POST",
         "/api/sessions",
@@ -920,7 +745,7 @@ async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores
     assert_eq!(problem["type"], "/errors/account-disabled");
 
     // Admin re-enables → the account can sign in fresh again.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{victim_uuid}/reenable"),
@@ -931,8 +756,8 @@ async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(audit_rows(&app.pool, "reenable-account").await.len(), 1);
 
-    let (new_cookie, _) = sign_in(&app, "abuser@example.com").await;
-    let (status, _) = send(
+    let (new_cookie, _) = sign_in_with_id(&app, "abuser@example.com").await;
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/accounts/me",
@@ -950,8 +775,8 @@ async fn disabling_an_account_blocks_it_lands_an_audit_row_and_reenable_restores
 #[tokio::test]
 async fn disabling_a_missing_account_is_404() {
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
-    let (status, problem) = send(
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (status, problem) = send_json(
         app.router(),
         "POST",
         "/api/admin/accounts/00000000-0000-7000-8000-0000000000ee/disable",
@@ -963,6 +788,144 @@ async fn disabling_a_missing_account_is_404() {
     assert_eq!(problem["type"], "/errors/account-not-found");
 }
 
+/// Every audit row of one action in the order written, as
+/// `(actor, target type, target, context session, context net, metadata)`.
+type WholeRow = (
+    uuid::Uuid,
+    Option<String>,
+    Option<uuid::Uuid>,
+    Option<uuid::Uuid>,
+    Option<uuid::Uuid>,
+    Option<Value>,
+);
+
+async fn whole_audit_rows(pool: &PgPool, action: &str) -> Vec<WholeRow> {
+    sqlx::query_as(
+        "SELECT actor_account_id, target_type, target_id, context_session_id,
+                context_definition_id, metadata
+           FROM audit_log WHERE action = $1 ORDER BY occurred_at, id",
+    )
+    .bind(action)
+    .fetch_all(pool)
+    .await
+    .expect("whole audit rows")
+}
+
+/// Repeats one admin POST and returns the rows both calls left.
+async fn rows_after_a_repeat(
+    app: &TestApp,
+    admin_cookie: &str,
+    uri: &str,
+    action: &str,
+) -> Vec<WholeRow> {
+    for attempt in ["first", "repeat"] {
+        let (status, _) = send_json(app.router(), "POST", uri, None, Some(admin_cookie)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{attempt} {uri}");
+    }
+    whole_audit_rows(&app.pool, action).await
+}
+
+/// The two rows a repeated admin action leaves: only `flag` tells them apart.
+fn first_and_repeat(
+    actor: uuid::Uuid,
+    target_type: &str,
+    target: uuid::Uuid,
+    flag: &str,
+) -> Vec<WholeRow> {
+    [true, false]
+        .map(|newly| {
+            (
+                actor,
+                Some(target_type.to_owned()),
+                Some(target),
+                None,
+                None,
+                Some(json!({ flag: newly })),
+            )
+        })
+        .to_vec()
+}
+
+#[tokio::test]
+async fn a_repeated_disable_and_a_repeated_reenable_each_record_that_nothing_changed() {
+    let app = admin_app().await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let admin = uuid::Uuid::parse_str(&admin_id).expect("admin uuid");
+    let (_, target_id) = sign_in_with_id(&app, "abuser@example.com").await;
+    let target = uuid::Uuid::parse_str(&target_id).expect("target uuid");
+
+    let disables = rows_after_a_repeat(
+        &app,
+        &admin_cookie,
+        &format!("/api/admin/accounts/{target}/disable"),
+        "disable-account",
+    )
+    .await;
+    assert_eq!(
+        disables,
+        first_and_repeat(admin, "account", target, "newlyDisabled")
+    );
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT disabled_reason FROM accounts WHERE id = $1")
+            .bind(target)
+            .fetch_one(&app.pool)
+            .await
+            .expect("the account");
+    assert_eq!(reason, None, "the admin gave no reason");
+
+    let reenables = rows_after_a_repeat(
+        &app,
+        &admin_cookie,
+        &format!("/api/admin/accounts/{target}/reenable"),
+        "reenable-account",
+    )
+    .await;
+    assert_eq!(
+        reenables,
+        first_and_repeat(admin, "account", target, "newlyReenabled")
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_resolve_records_that_nothing_changed() {
+    let app = admin_app().await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let admin = uuid::Uuid::parse_str(&admin_id).expect("admin uuid");
+    let report = seed_reports(&app.pool, &[1_700_000_000_000]).await[0];
+
+    let resolves = rows_after_a_repeat(
+        &app,
+        &admin_cookie,
+        &format!("/api/admin/abuse-reports/{report}/resolve"),
+        "resolve-report",
+    )
+    .await;
+    assert_eq!(
+        resolves,
+        first_and_repeat(admin, "abuse-report", report, "newlyResolved")
+    );
+}
+
+#[tokio::test]
+async fn reenabling_a_missing_account_is_404_and_records_nothing() {
+    let app = admin_app().await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (status, problem) = send_json(
+        app.router(),
+        "POST",
+        "/api/admin/accounts/00000000-0000-7000-8000-0000000000ee/reenable",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(problem["type"], "/errors/account-not-found");
+    assert_eq!(
+        whole_audit_rows(&app.pool, "reenable-account").await,
+        vec![]
+    );
+}
+
 #[tokio::test]
 async fn an_admin_cannot_disable_their_own_account() {
     // Admin status is a boot-configured email
@@ -972,9 +935,9 @@ async fn an_admin_cannot_disable_their_own_account() {
     // a single-admin instance. Refused up front, no row touched, no audit
     // row written.
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
-    let (status, problem) = send(
+    let (status, problem) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{admin_id}/disable"),
@@ -986,7 +949,7 @@ async fn an_admin_cannot_disable_their_own_account() {
     assert_eq!(problem["type"], "/errors/cannot-disable-self");
 
     // The admin's own session survives — self-disable never took effect.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/accounts/me",
@@ -1013,11 +976,11 @@ async fn a_disabled_account_past_its_independent_deletion_grace_window_is_neithe
     // as `/errors/account-disabled`, never resurrect as a brand-new account
     // via the same email.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
-    let (_victim_cookie, victim_id) = sign_in(&app, "grace-and-disabled@example.com").await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (_victim_cookie, victim_id) = sign_in_with_id(&app, "grace-and-disabled@example.com").await;
     let victim_uuid = uuid::Uuid::parse_str(&victim_id).expect("victim uuid");
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{victim_uuid}/disable"),
@@ -1034,8 +997,7 @@ async fn a_disabled_account_past_its_independent_deletion_grace_window_is_neithe
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_millis() as u64;
-    app.state
-        .accounts
+    AccountRepo::new(app.pool.clone())
         .soft_delete(victim_uuid, now - DELETION_GRACE_MILLIS - 1)
         .await
         .expect("backdated soft delete");
@@ -1043,7 +1005,7 @@ async fn a_disabled_account_past_its_independent_deletion_grace_window_is_neithe
     // A fresh sign-in attempt hits the finalize-on-access branch (the account
     // is `Finalizable`) but must still be refused as disabled — not silently
     // resurrected as a fresh account under the same email.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -1059,7 +1021,7 @@ async fn a_disabled_account_past_its_independent_deletion_grace_window_is_neithe
         .expect("token")
         .1
         .to_owned();
-    let (status, problem) = send(
+    let (status, problem) = send_json(
         app.router(),
         "POST",
         "/api/sessions",
@@ -1078,6 +1040,7 @@ async fn a_disabled_account_past_its_independent_deletion_grace_window_is_neithe
     // did not hard-delete it out from under the admin's disable.
     let survivor = app
         .state
+        .identity
         .accounts
         .find_by_id(victim_uuid)
         .await
@@ -1095,11 +1058,11 @@ async fn a_refused_sign_in_on_a_disabled_account_does_not_clear_its_pending_self
     // grace window silently cancelled by someone merely ATTEMPTING to sign
     // in, even though the attempt is correctly refused overall.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
-    let (_victim_cookie, victim_id) = sign_in(&app, "mid-grace-disabled@example.com").await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (_victim_cookie, victim_id) = sign_in_with_id(&app, "mid-grace-disabled@example.com").await;
     let victim_uuid = uuid::Uuid::parse_str(&victim_id).expect("victim uuid");
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{victim_uuid}/disable"),
@@ -1115,14 +1078,13 @@ async fn a_refused_sign_in_on_a_disabled_account_does_not_clear_its_pending_self
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_millis() as u64;
-    app.state
-        .accounts
+    AccountRepo::new(app.pool.clone())
         .soft_delete(victim_uuid, now)
         .await
         .expect("soft delete mid-grace");
 
     // A sign-in attempt is refused as disabled.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -1138,7 +1100,7 @@ async fn a_refused_sign_in_on_a_disabled_account_does_not_clear_its_pending_self
         .expect("token")
         .1
         .to_owned();
-    let (status, problem) = send(
+    let (status, problem) = send_json(
         app.router(),
         "POST",
         "/api/sessions",
@@ -1153,6 +1115,7 @@ async fn a_refused_sign_in_on_a_disabled_account_does_not_clear_its_pending_self
     // own pending self-deletion is untouched by someone else's refused login.
     let after = app
         .state
+        .identity
         .accounts
         .find_by_id(victim_uuid)
         .await
@@ -1173,14 +1136,14 @@ async fn a_malformed_filter_is_refused_rather_than_silently_widening_the_read() 
     // believes a restriction applied — the most dangerous default on this
     // surface.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
     for uri in [
         "/api/admin/audit-log?actor=not-a-uuid",
         "/api/admin/audit-log?object=not-a-uuid",
         "/api/admin/audit-log?action=not-a-real-verb",
     ] {
-        let (status, _) = send(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
+        let (status, _) = send_json(app.router(), "GET", uri, None, Some(&admin_cookie)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} is refused");
     }
 }
@@ -1197,7 +1160,7 @@ async fn the_hand_written_query_validations_keep_their_exact_slug_and_detail() {
     // these three paths, and losing it is exactly the over-correction this test
     // exists to catch.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
     for (uri, detail) in [
         (
@@ -1234,7 +1197,7 @@ async fn a_malformed_query_string_answers_in_problem_json_on_both_paged_admin_re
     // axum's own `text/plain` rejection, so a client paging the admin surface
     // had to parse two error formats.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
     for uri in [
         "/api/admin/abuse-reports?limit=abc",
@@ -1262,9 +1225,9 @@ async fn a_retired_action_verb_is_still_an_accepted_filter() {
     // the verb those rows would be unreachable through the only surface that
     // can read them.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/admin/audit-log?action=lookup-account",
@@ -1278,11 +1241,11 @@ async fn a_retired_action_verb_is_still_an_accepted_filter() {
 #[tokio::test]
 async fn filtering_by_actor_narrows_the_log_to_that_account() {
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     // A second account signs in, landing its own `signed-in` row.
-    sign_in(&app, "bystander@example.com").await;
+    sign_in_with_id(&app, "bystander@example.com").await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/audit-log?actor={admin_id}"),
@@ -1305,10 +1268,10 @@ async fn a_cursor_is_refused_when_replayed_under_different_filters() {
     // re-anchor and return a partial slice with no signal — indistinguishable
     // from "this is everything".
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     // Generate several rows so a first page yields a cursor.
     for _ in 0..4 {
-        send(
+        send_json(
             app.router(),
             "GET",
             "/api/admin/abuse-reports",
@@ -1318,7 +1281,7 @@ async fn a_cursor_is_refused_when_replayed_under_different_filters() {
         .await;
     }
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/audit-log?limit=2&actor={admin_id}"),
@@ -1330,7 +1293,7 @@ async fn a_cursor_is_refused_when_replayed_under_different_filters() {
     let cursor = body["nextCursor"].as_str().expect("a further page exists");
 
     // Same cursor, filters dropped → refused.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/audit-log?limit=2&cursor={cursor}"),
@@ -1341,7 +1304,7 @@ async fn a_cursor_is_refused_when_replayed_under_different_filters() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Same cursor, same filters → still works.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/audit-log?limit=2&actor={admin_id}&cursor={cursor}"),
@@ -1359,11 +1322,11 @@ async fn search_finds_an_account_by_a_callsign_prefix() {
     // The point of the whole feature: an admin who half-remembers a callsign
     // must still reach the id every action endpoint requires.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let (_, target_id) = sign_in_with_callsign(&app, "target@example.com", "W1ABC").await;
 
     for q in ["W1A", "w1a", "W1ABC"] {
-        let (status, body) = send(
+        let (status, body) = send_json(
             app.router(),
             "GET",
             &format!("/api/admin/search?q={q}"),
@@ -1386,7 +1349,7 @@ async fn search_finds_an_account_by_its_exact_email() {
     // The other half of the fence: an address must WORK when given in full,
     // otherwise "exact-match only" just means "email search is broken".
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let (_, target_id) = sign_in_with_callsign(&app, "target@example.com", "W1ABC").await;
 
     for q in [
@@ -1394,7 +1357,7 @@ async fn search_finds_an_account_by_its_exact_email() {
         "Target%40Example.COM",
         "%20target%40example.com%20",
     ] {
-        let (status, body) = send(
+        let (status, body) = send_json(
             app.router(),
             "GET",
             &format!("/api/admin/search?q={q}"),
@@ -1415,11 +1378,11 @@ async fn search_does_not_match_an_email_by_prefix() {
     // prefix-matched; an address must not be, or this becomes a harvesting
     // surface rather than a targeting one.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     sign_in_with_callsign(&app, "target@example.com", "W1ABC").await;
 
     for q in ["target", "target@", "tar"] {
-        let (status, body) = send(
+        let (status, body) = send_json(
             app.router(),
             "GET",
             &format!("/api/admin/search?q={q}"),
@@ -1441,10 +1404,10 @@ async fn search_resolves_a_bare_id_back_to_its_object() {
     // The reverse direction: a uuid copied out of the audit log must resolve to
     // a named object, or the log stays a wall of opaque ids.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let (_, target_id) = sign_in_with_callsign(&app, "target@example.com", "W1ABC").await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/search?q={target_id}"),
@@ -1463,11 +1426,11 @@ async fn search_resolves_a_bare_id_back_to_its_object() {
 async fn a_blank_or_oversized_search_term_is_refused() {
     // A blank term must never degenerate into "list every object".
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let too_long = "a".repeat(200);
 
     for q in ["", "%20%20", too_long.as_str()] {
-        let (status, _) = send(
+        let (status, _) = send_json(
             app.router(),
             "GET",
             &format!("/api/admin/search?q={q}"),
@@ -1484,10 +1447,10 @@ async fn a_search_lands_an_audit_row_carrying_no_term_and_no_match() {
     // The term may itself BE an email, and so may a match — only the shape of
     // the outcome is recorded.
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     sign_in_with_callsign(&app, "target@example.com", "W1ABC").await;
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/admin/search?q=W1ABC",
@@ -1511,10 +1474,10 @@ async fn a_search_lands_an_audit_row_carrying_no_term_and_no_match() {
 async fn search_reports_an_accounts_disabled_state() {
     // The dashboard picks Disable vs Re-enable from this field.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let (_, target_id) = sign_in_with_callsign(&app, "target@example.com", "W1ABC").await;
 
-    send(
+    send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{target_id}/disable"),
@@ -1523,7 +1486,7 @@ async fn search_reports_an_accounts_disabled_state() {
     )
     .await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/search?q=W1ABC",
@@ -1560,10 +1523,10 @@ async fn a_type_matching_more_than_the_cap_is_named_truncated_and_still_serves_t
     // the twenty-first exists — "no such account" and "not in the first twenty"
     // look identical.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     seed_accounts_with_callsign_prefix(&app.pool, "W1ZZ", PER_TYPE_SEARCH_LIMIT + 1).await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/search?q=W1ZZ",
@@ -1590,10 +1553,10 @@ async fn a_type_matching_exactly_the_cap_is_reported_complete() {
     // that tests `rows.len() == limit` would call it truncated and send the
     // admin looking for a twenty-first row that does not exist.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     seed_accounts_with_callsign_prefix(&app.pool, "W1ZZ", PER_TYPE_SEARCH_LIMIT).await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/search?q=W1ZZ",
@@ -1627,9 +1590,9 @@ async fn two_types_truncate_independently_and_each_is_named() {
     // below it (raised here), and the create route admits `NET_CREATION_BURST`
     // writes per account per window (so the nets are spread over as many
     // owners as the count needs).
-    let owners_cap = app.state.max_owners_per_net;
+    let owners_cap = app.state.nets.max_owners_per_net;
     app.state = app.state.with_resource_caps(nets, owners_cap);
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let owners_needed = nets.div_ceil(NET_CREATION_BURST as usize);
     let mut owner_cookies: Vec<String> = Vec::with_capacity(owners_needed);
     for o in 0..owners_needed {
@@ -1643,7 +1606,7 @@ async fn two_types_truncate_independently_and_each_is_named() {
         net_with_live_session(&app, owner, &format!("Zebra Net {n}")).await;
     }
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/search?q=Zebra",
@@ -1671,7 +1634,7 @@ async fn two_types_truncate_independently_and_each_is_named() {
     // Review fence: a type that was NOT searched never appears — complete or
     // truncated. Sessions are still over-full, but narrowing to nets must not
     // report them.
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/search?q=Zebra&type=net-definition",
@@ -1697,11 +1660,11 @@ async fn an_id_or_exact_email_search_never_claims_truncation() {
     // truncation. Pinned so neither arm can ever grow a push onto the type
     // list — the signal comes only from the three split reads.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let (_, target_id) = sign_in_with_callsign(&app, "target@example.com", "W1ABC").await;
 
     for q in [target_id.as_str(), "target%40example.com"] {
-        let (status, body) = send(
+        let (status, body) = send_json(
             app.router(),
             "GET",
             &format!("/api/admin/search?q={q}"),
@@ -1734,7 +1697,7 @@ async fn an_unrecognised_query_parameter_is_refused_on_every_filtered_admin_read
     // filter, a cache-buster, a typo'd paging param, and a typo'd narrowing
     // param. Asserts status, media type and slug — never the prose.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
     for uri in [
         "/api/admin/audit-log?actorr=00000000-0000-0000-0000-000000000001",
@@ -1759,12 +1722,12 @@ async fn a_misspelled_actor_filter_no_longer_answers_as_though_unfiltered() {
     // endpoint started refusing everything, so the correctly-spelled filter's
     // narrowing is asserted in the same test as the misspelled one's refusal.
     let app = admin_app().await;
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     // A second account signs in, landing its own `signed-in` row, so an
     // unfiltered log demonstrably spans more than one actor.
-    sign_in(&app, "bystander-12-3@example.com").await;
+    sign_in_with_id(&app, "bystander-12-3@example.com").await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/audit-log?actor={admin_id}"),
@@ -1784,7 +1747,7 @@ async fn a_misspelled_actor_filter_no_longer_answers_as_though_unfiltered() {
         "the spelled filter still narrows to that actor"
     );
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/audit-log?actorr={admin_id}"),
@@ -1813,9 +1776,9 @@ async fn the_search_type_narrowing_param_still_binds_under_strictness() {
     // a raw-identifier field is exactly the pairing that breaks silently: the
     // attribute would start refusing the very key the field declares.
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/search?q=nick&type=account",
@@ -1842,7 +1805,7 @@ async fn the_search_type_narrowing_param_still_binds_under_strictness() {
 /// A net titled `title` owned by `cookie`'s account, plus one live session on it.
 /// Returns `(definition_id, session_id)`.
 async fn net_with_live_session(app: &TestApp, cookie: &str, title: &str) -> (String, String) {
-    let (status, created) = send(
+    let (status, created) = send_json(
         app.router(),
         "POST",
         "/api/net-definitions",
@@ -1860,7 +1823,7 @@ async fn net_with_live_session(app: &TestApp, cookie: &str, title: &str) -> (Str
     assert_eq!(status, StatusCode::CREATED, "create net {title:?}");
     let definition_id = created["id"].as_str().expect("id").to_owned();
 
-    let (status, session) = send(
+    let (status, session) = send_json(
         app.router(),
         "POST",
         "/api/net-sessions",
@@ -1889,13 +1852,13 @@ fn hit_ids_of_type(body: &Value, object_type: &str) -> Vec<String> {
 /// `near_miss` the title an unescaped pattern would also reach.
 async fn assert_term_matches_only_the_literal(encoded_term: &str, target: &str, near_miss: &str) {
     let app = admin_app().await;
-    let (admin_cookie, _) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _) = sign_in_with_id(&app, ADMIN_EMAIL).await;
     let (owner_cookie, _) = sign_in_with_callsign(&app, "owner@example.com", "W1AW").await;
     let (target_definition, target_session) =
         net_with_live_session(&app, &owner_cookie, target).await;
     net_with_live_session(&app, &owner_cookie, near_miss).await;
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         &format!("/api/admin/search?q={encoded_term}"),

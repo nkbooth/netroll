@@ -7,35 +7,13 @@
 //! transaction.
 
 use netroll_domain::auth::EmailChangeToken;
+use netroll_domain::ports::identity::{ConfirmEmailChangeOutcome, EmailChangeStore};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::{millis_from_utc, utc_from_millis};
-
-/// Result of attempting to confirm (consume) an email-change token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmEmailChangeOutcome {
-    /// The account's email was swapped to `new_email`, re-verified, and all
-    /// of its sessions revoked.
-    Changed {
-        /// The account whose identifying email changed.
-        account_id: Uuid,
-        /// The address the account held immediately before this swap (read
-        /// inside the same transaction as the swap, so a sibling pending
-        /// token for the same account being confirmed concurrently can
-        /// never make this stale — the courtesy notice always names the
-        /// address truly replaced by THIS confirm).
-        old_email: String,
-        /// The address the account now identifies by.
-        new_email: String,
-    },
-    /// The target address is already held by another account — the whole
-    /// transaction rolled back (email unchanged, token still unconsumed).
-    EmailTaken,
-    /// The token was already consumed, expired at the injected `now`, or
-    /// never existed — nothing was written.
-    NotConsumable,
-}
 
 /// Postgres repository for `email_change_tokens`.
 #[derive(Clone)]
@@ -223,5 +201,45 @@ impl EmailChangeRepo {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+}
+
+impl EmailChangeStore for EmailChangeRepo {
+    fn issue<'a>(
+        &'a self,
+        account_id: Uuid,
+        new_email: &'a str,
+        token_hash: [u8; 32],
+        expires_at_millis: u64,
+    ) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            self.issue(account_id, new_email, token_hash, expires_at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn find(&self, token_hash: [u8; 32]) -> StorageFuture<'_, Option<EmailChangeToken>> {
+        Box::pin(async move { self.find(token_hash).await.map_err(storage_error) })
+    }
+
+    fn confirm(
+        &self,
+        token_hash: [u8; 32],
+        now_millis: u64,
+    ) -> StorageFuture<'_, ConfirmEmailChangeOutcome> {
+        Box::pin(async move {
+            self.confirm(token_hash, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn prune_expired(&self, now_millis: u64, retention_millis: u64) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.prune_expired(now_millis, retention_millis)
+                .await
+                .map_err(storage_error)
+        })
     }
 }
