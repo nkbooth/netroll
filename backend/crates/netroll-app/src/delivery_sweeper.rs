@@ -7,17 +7,18 @@
 //! finish stays `pending`, and every transition here is a guarded `UPDATE`.
 
 use std::collections::BTreeMap;
-
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
 
-use netroll_adapters::pg::delivery_jobs::{DeliveryJobRepo, TerminalState};
 use netroll_domain::ports::Clock;
+use netroll_domain::ports::delivery::{DeliveryJobStore, TerminalState};
+use netroll_domain::ports::storage::StorageError;
+use uuid::Uuid;
 
 use crate::delivery::{
     DeliveryDestinationKind, DeliveryService, LegTally, MAX_CONCURRENT_DELIVERIES,
 };
+use crate::maintenance::{run_isolated, spawn_maintenance_loop};
 
 /// How often the delivery sweep ticks. The presence monitor's cadence — the
 /// shortest of the four maintenance sweeps — because this is the only sweep a
@@ -141,9 +142,9 @@ impl SweptCounts {
 /// The policy lives HERE, in the app layer, and nowhere in the repo: the repo
 /// only knows how to list interrupted legs and how to move a row.
 pub async fn recover_interrupted_deliveries(
-    jobs: &DeliveryJobRepo,
+    jobs: &(dyn DeliveryJobStore + Send + Sync),
     now_millis: u64,
-) -> Result<RecoveredCounts, sqlx::Error> {
+) -> Result<RecoveredCounts, StorageError> {
     recover_with_scope(jobs, now_millis, RecoveryScope::ExpiredLeases).await
 }
 
@@ -168,10 +169,10 @@ pub enum RecoveryScope {
 /// One classification policy, two selections — the per-destination rules below
 /// must not fork between the boot pass and the tick pass.
 pub async fn recover_with_scope(
-    jobs: &DeliveryJobRepo,
+    jobs: &(dyn DeliveryJobStore + Send + Sync),
     now_millis: u64,
     scope: RecoveryScope,
-) -> Result<RecoveredCounts, sqlx::Error> {
+) -> Result<RecoveredCounts, StorageError> {
     let mut counts = RecoveredCounts::default();
     let interrupted = match scope {
         RecoveryScope::ExpiredLeases => {
@@ -286,10 +287,10 @@ pub async fn recover_with_scope(
 /// `errored`, the other sessions still run, and that session's legs stay
 /// claimed until the lease expires and the next recovery pass classifies them.
 pub async fn run_delivery_sweep_tick(
-    jobs: &DeliveryJobRepo,
+    jobs: &(dyn DeliveryJobStore + Send + Sync),
     delivery: &DeliveryService,
     now_millis: u64,
-) -> Result<SweptCounts, sqlx::Error> {
+) -> Result<SweptCounts, StorageError> {
     let mut counts = SweptCounts {
         recovered: recover_interrupted_deliveries(jobs, now_millis).await?,
         ..SweptCounts::default()
@@ -299,7 +300,14 @@ pub async fn run_delivery_sweep_tick(
     // is claimed, so a claim taken before the permit puts the wait for a permit
     // inside the lease — and a lease that lapses while its legs are still
     // queued is read by recovery as an interrupted attempt.
-    let mut permits = delivery.reserve_delivery_permits(MAX_CONCURRENT_DELIVERIES);
+    // Once shutdown starts nothing is claimed: a claim now would start an
+    // attempt the drain may have to cut. Recovery and the prune above and below
+    // still run; neither puts an attempt in flight.
+    let mut permits = if delivery.is_shutting_down() {
+        Vec::new()
+    } else {
+        delivery.reserve_delivery_permits(MAX_CONCURRENT_DELIVERIES)
+    };
     let limit = permits.len();
 
     // By SESSION, not by leg. A permit buys one session's delivery and the fold
@@ -338,18 +346,15 @@ pub async fn run_delivery_sweep_tick(
     for run in runs {
         match run.await {
             Ok(Ok(tally)) => counts.settled.add(tally),
-            // Static lines only. A storage error or a panicked executor
-            // both leave the legs claimed, which recovery reads correctly once
-            // the lease has passed.
-            Ok(Err(_)) => {
+            // A storage error or a panicked executor both leave the legs
+            // claimed, which recovery reads correctly once the lease has passed.
+            Ok(Err(error)) => {
                 counts.errored += 1;
-                tracing::error!(
-                    "a delivery sweep executor hit a storage error; its legs stay owed"
-                );
+                crate::fault::log_loop_failure(crate::delivery::EXECUTOR_LOOP, &error);
             }
-            Err(_) => {
+            Err(error) => {
                 counts.errored += 1;
-                tracing::error!("a delivery sweep executor did not finish; its legs stay owed");
+                crate::fault::log_loop_join_failure(crate::delivery::EXECUTOR_LOOP, &error);
             }
         }
     }
@@ -360,37 +365,45 @@ pub async fn run_delivery_sweep_tick(
     Ok(counts)
 }
 
+/// The `loop` field of this sweep's failure line.
+const LOOP: &str = "delivery-sweep";
+
 /// Spawns the background delivery sweep loop, mirroring
 /// [`crate::retention::spawn_retention_pruner`]. Each tick runs one
 /// [`run_delivery_sweep_tick`] against the injected clock.
 ///
-/// A failed TICK logs a STATIC line and the loop CONTINUES — the one boundary
+/// A failed TICK logs its loop and class and the loop CONTINUES — the one boundary
 /// where a swallowed-and-logged error is correct, and correct here for the same
 /// reason `retention.rs` states: killing the loop over a database blip would
 /// stop delivery forever, which is the failure the durable row exists to fix. A
-/// failed LEG never takes this path; it moves its row instead. The line is
-/// static because a `sqlx::Error`'s text can embed row values, and
-/// `net_delivery_jobs.target` holds email addresses.
+/// failed LEG never takes this path; it moves its row instead. The line holds
+/// no database text, which could embed a row value: `StorageError` has none, and
+/// `net_delivery_jobs.target` holds email addresses. A tick that panics is
+/// logged with its loop name and class `panicked`, and the loop goes on; legs
+/// it had claimed but not yet handed to an executor are recovered once their
+/// lease passes.
 ///
-/// Deliberately no shutdown handle, unlike the four maintenance sweeps whose
-/// "a missed tick is invisible" justification doesn't apply here — a lost
-/// delivery is a summary a club never received. A shutdown handle is still the
-/// wrong answer, though: it can't cover SIGKILL, OOM or a dead node. The
-/// durable row covers all three, clean shutdown included — a killed attempt is
-/// durably still owed and recovered at the next boot. This sweep also does not
-/// coordinate across replicas (the claim is `FOR UPDATE SKIP LOCKED`, which is
-/// multi-replica-safe, but the boot recovery pass is not) and does not batch
-/// beyond one claim per tick.
+/// The loop itself is abandoned at exit, like the four maintenance sweeps: the
+/// durable row, not the loop, is what survives SIGKILL, OOM or a dead node, and
+/// a killed attempt is recovered at the next boot. A clean stop does better than
+/// that for the attempts themselves: they run on the shutdown tracker and the
+/// drain waits for them, because an interrupted Discord POST is recorded and
+/// never re-posted, so cutting one loses that net's announcement. Once shutdown
+/// starts a tick claims nothing, so the drain starts no new attempt.
+///
+/// This sweep does not coordinate across replicas (the claim is `FOR UPDATE SKIP
+/// LOCKED`, which is multi-replica-safe, but the boot recovery pass is not) and
+/// does not batch beyond one claim per tick.
 pub fn spawn_delivery_sweeper(
-    jobs: DeliveryJobRepo,
+    jobs: Arc<dyn DeliveryJobStore + Send + Sync>,
     delivery: DeliveryService,
     clock: Arc<dyn Clock + Send + Sync>,
 ) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(DELIVERY_SWEEP_TICK);
-        loop {
-            ticker.tick().await;
-            match run_delivery_sweep_tick(&jobs, &delivery, clock.now_epoch_millis()).await {
+    spawn_maintenance_loop(DELIVERY_SWEEP_TICK, move || {
+        let (jobs, delivery, clock) = (jobs.clone(), delivery.clone(), clock.clone());
+        run_isolated(LOOP, async move {
+            match run_delivery_sweep_tick(jobs.as_ref(), &delivery, clock.now_epoch_millis()).await
+            {
                 // Counts only. A quiet instance logs nothing rather than a
                 // no-op line every 30 seconds.
                 Ok(counts) if !counts.is_quiet() => {
@@ -409,11 +422,9 @@ pub fn spawn_delivery_sweeper(
                     );
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    tracing::error!("delivery sweep failed; retrying next tick");
-                }
+                Err(error) => crate::fault::log_loop_failure(LOOP, &error),
             }
-        }
+        })
     });
 }
 

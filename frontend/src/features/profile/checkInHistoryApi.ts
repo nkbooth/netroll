@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 /**
- * Fetch wrapper for the signed-in account's own check-in history. Cookie
- * authenticated like the other account endpoints; failures
- * arrive as problem+json.
- *
- * This is the profile *widget's* read, not the personal-data export: a keyset
- * page of six stable fields per row rather than the whole account as one
- * download. It carries only check-ins the account made ITSELF — a check-in an
- * operator logged for you from the radio has no account link in the record and
- * is not returned.
+ * The signed-in account's own check-in history: the profile *widget's* read, not the personal-data
+ * export. It carries only check-ins the account made ITSELF. One an operator logged for you from
+ * the radio has no account link in the record and is not returned.
  */
 
-import { throwProblem } from "../auth/authApi";
+import { requestJson } from "../../api/client";
 
 /** One entry in the signed-in account's own check-in history. */
 export interface CheckInHistoryEntry {
@@ -78,11 +72,5 @@ export async function fetchRecentCheckIns(
   if (cursor !== undefined) {
     search.set("cursor", cursor);
   }
-  const response = await fetch(`/api/accounts/me/check-ins?${search}`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as CheckInHistoryPage;
+  return requestJson(`/api/accounts/me/check-ins?${search}`);
 }

@@ -116,6 +116,9 @@ pub enum ProfileError {
     /// Avatar URL contains internal whitespace.
     #[error("avatar URL must not contain spaces")]
     WhitespaceInUrl,
+    /// Avatar URL names an uploaded file that belongs to another account.
+    #[error("avatar URL must be your own uploaded image")]
+    AvatarNotOwned,
 }
 
 /// Parses and canonicalizes a Maidenhead grid locator.
@@ -264,7 +267,7 @@ fn collapse_blank_line_runs(input: &str) -> String {
 /// text) where refusing every control character is correct. This one guards
 /// prose captured in a multi-line textarea — a check-in note
 /// (`CheckInDetailModal.tsx`/`NetNotePanel.tsx`) or a net
-/// definition's description (`NetDefinitionFormPage.tsx`) —
+/// definition's description (`DefinitionFields.tsx`) —
 /// where refusing `\n` refuses the very content the field exists to capture.
 ///
 /// Normalizing on the way in (rather than at the HTTP layer) is load-bearing
@@ -329,7 +332,9 @@ const MAX_AVATAR_URL_CHARS: usize = 512;
 /// the client currently holds — rejecting our own path would make "save
 /// display name" fail for every account with an uploaded avatar. Only the
 /// exact one-file-under-the-prefix shape is accepted, so this cannot be used
-/// to point an account at an arbitrary local path.
+/// to point an account at an arbitrary local path. Whether the stored file is
+/// the CALLER's is not decided here — this parser knows no account — so the
+/// profile handler checks ownership on the value this returns.
 ///
 /// Deliberately NOT the `url` crate: this value only ever lands in an
 /// `<img src>` React attribute, so a scheme prefix + character checks are

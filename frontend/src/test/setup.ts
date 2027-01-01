@@ -8,6 +8,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
 
+import { resetAccountStoreForTests } from "../features/auth/accountStore";
+
 // Node 22+ defines its own `localStorage`/`sessionStorage` globals, left
 // `undefined` unless the process is started with --localstorage-file. Vitest's
 // jsdom environment copies window properties onto the global ONLY for names not
@@ -45,6 +47,9 @@ if (typeof window !== "undefined" && !window.matchMedia) {
     }) as unknown as MediaQueryList;
 }
 
+// The account store is module state that several pages read; one test's
+// published account must never show a banner in the next.
 afterEach(() => {
   cleanup();
+  resetAccountStoreForTests();
 });

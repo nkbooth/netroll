@@ -6,120 +6,19 @@
 //!
 //! The stored snapshot is read back from Postgres, never from a response body.
 
-use std::sync::Arc;
-use std::sync::Mutex;
+mod support;
 
 use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use axum::http::{StatusCode, header};
+use netroll_domain::ports::live::NewCheckIn;
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::sign_in_consent_callsign;
+use support::app::{TestApp, test_app};
+use support::http::send_raw;
+use support::nets::start_session;
 
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
+/// [`send_raw`] with the media type added at `__contentType`, for the assertions
+/// on an error's shape: a problem body must carry the RFC 9457 type.
 async fn send_json(
     router: Router,
     method: &str,
@@ -127,102 +26,15 @@ async fn send_json(
     body: Option<Value>,
     cookie: Option<&str>,
 ) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let content_type = response
-        .headers()
+    let (status, headers, mut json) = send_raw(router, method, uri, body, cookie).await;
+    let content_type = headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let mut json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    // Surface the content-type to error-shape assertions without a second
-    // request: problem+json bodies must carry the RFC 9457 media type.
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
     if let Value::Object(ref mut map) = json {
-        map.insert("__contentType".into(), Value::String(content_type));
+        map.insert("__contentType".into(), content_type.into());
     }
     (status, json)
-}
-
-/// Signs in a fresh email, records consent, and reserves a callsign — the full
-/// gate an owner needs to create a net and start a session.
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
 }
 
 fn full_definition_json() -> Value {
@@ -319,9 +131,9 @@ async fn self_check_in_via(
     callsign: &str,
     via: Option<netroll_domain::net::connection::Via>,
 ) {
-    use netroll_adapters::pg::net_sessions::AddCheckInOutcome;
     use netroll_domain::callsign::parse_callsign;
     use netroll_domain::check_in::{CheckInSource, StayingStatus};
+    use netroll_domain::ports::live::AddCheckInOutcome;
 
     let account: uuid::Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE email = $1")
         .bind(email)
@@ -330,23 +142,25 @@ async fn self_check_in_via(
         .expect("account id");
     let outcome = app
         .state
-        .net_sessions
-        .add_check_in(
-            uuid::Uuid::parse_str(session_id).expect("uuid"),
-            &parse_callsign(callsign).expect("valid callsign"),
-            uuid::Uuid::now_v7(),
-            None,
-            None,
-            StayingStatus::InAndOut,
-            None,
-            None,
-            None,
-            CheckInSource::SelfService,
-            via.as_ref(),
-            None,
-            Some(account),
-            app.state.clock.now_epoch_millis(),
-        )
+        .live
+        .session_writes
+        .add_check_in(NewCheckIn {
+            session_id: uuid::Uuid::parse_str(session_id).expect("uuid"),
+            callsign: &parse_callsign(callsign).expect("valid callsign"),
+            check_in_id: uuid::Uuid::now_v7(),
+            client_event_id: None,
+            signal_report: None,
+            staying: StayingStatus::InAndOut,
+            name: None,
+            location: None,
+            grid: None,
+            source: CheckInSource::SelfService,
+            via: via.as_ref(),
+            relayed_by: None,
+            added_by_callsign: None,
+            actor_id: Some(account),
+            at_millis: app.state.runtime.clock.now_epoch_millis(),
+        })
         .await
         .expect("self check-in");
     assert!(matches!(outcome, AddCheckInOutcome::Added(_)));
@@ -354,9 +168,9 @@ async fn self_check_in_via(
 
 /// The same, for a check-in that records NO way in.
 async fn self_check_in(app: &TestApp, session_id: &str, email: &str, callsign: &str) {
-    use netroll_adapters::pg::net_sessions::AddCheckInOutcome;
     use netroll_domain::callsign::parse_callsign;
     use netroll_domain::check_in::{CheckInSource, StayingStatus};
+    use netroll_domain::ports::live::AddCheckInOutcome;
 
     let account: uuid::Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE email = $1")
         .bind(email)
@@ -365,23 +179,25 @@ async fn self_check_in(app: &TestApp, session_id: &str, email: &str, callsign: &
         .expect("account id");
     let outcome = app
         .state
-        .net_sessions
-        .add_check_in(
-            uuid::Uuid::parse_str(session_id).expect("uuid"),
-            &parse_callsign(callsign).expect("valid callsign"),
-            uuid::Uuid::now_v7(),
-            None,
-            None,
-            StayingStatus::InAndOut,
-            None,
-            None,
-            None,
-            CheckInSource::SelfService,
-            None,
-            None,
-            Some(account),
-            now_millis(),
-        )
+        .live
+        .session_writes
+        .add_check_in(NewCheckIn {
+            session_id: uuid::Uuid::parse_str(session_id).expect("uuid"),
+            callsign: &parse_callsign(callsign).expect("valid callsign"),
+            check_in_id: uuid::Uuid::now_v7(),
+            client_event_id: None,
+            signal_report: None,
+            staying: StayingStatus::InAndOut,
+            name: None,
+            location: None,
+            grid: None,
+            source: CheckInSource::SelfService,
+            via: None,
+            relayed_by: None,
+            added_by_callsign: None,
+            actor_id: Some(account),
+            at_millis: now_millis(),
+        })
         .await
         .expect("add check-in");
     assert!(
@@ -402,21 +218,6 @@ async fn stored_snapshot(app: &TestApp, session_id: &str) -> Value {
         .fetch_one(&app.pool)
         .await
         .expect("stored snapshot")
-}
-
-/// Starts a session on `definition_id`. No frequency is sent —
-/// an internet-only net has none to give.
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "start session: {body}");
-    body["id"].as_str().expect("session id").to_owned()
 }
 
 // --- The snapshot carries the set, by value ----------

@@ -3,7 +3,7 @@ title: "Live updates"
 description: "How NetRoll keeps every viewer of a session in sync — the append-only event log, the WebSocket snapshot-plus-delta stream, reconnect and resume, and the connection statuses."
 docType: "concept"
 audience: ["operator", "participant", "contributor"]
-lastVerified: "2026-07-31"
+lastVerified: "2027-01-01"
 ---
 
 # Live updates
@@ -37,7 +37,8 @@ A client connecting fresh receives a **snapshot** — the folded state plus the 
 then live **deltas** in `seq` order. A client reconnecting sends the last `seq` it saw and gets
 exactly the events after it, then rejoins the live stream. No gaps, no duplicates.
 
-Applying the same event twice never duplicates a roster entry, so a retried write is safe.
+Applying the same event twice never duplicates a roster entry, and the server adds a check-in once
+per client event id. Typing a callsign again is a new check-in, so look at the roster first.
 
 ## Key terms
 
@@ -57,16 +58,39 @@ The connection pill always shows a colour, an icon, and a label together — nev
 | Status | What it means |
 |--------|---------------|
 | Live | Connected and current. |
-| Catching up | Reconnected, replaying the events missed. The banner reads "Reconnecting — catching up…". |
-| Out of sync | Lost the server. The banner reads "Lost the server — showing last known roster" and offers a resync. |
-| Net paused | Not a connection problem. Net control's heartbeat stopped; see [session lifecycle](session-lifecycle.md). |
+| Catching up | The connection dropped. The page is reconnecting and fetching the events it missed. The banner reads "Reconnecting — catching up…". |
+| Out of sync | Lost the server. The banner reads "Lost the server. Showing the last known roster." and offers **Resync**. |
+| Paused | Not a connection problem. Net control's heartbeat stopped; see [session lifecycle](session-lifecycle.md). |
 
 If you have reduced motion enabled, the live-dot pulse is disabled and status changes apply
 instantly — the colour, icon, and label still switch.
 
+When the server restarts, for an upgrade for example, it closes every live connection with a "going
+away" code before it stops. Your page shows **Catching up** and reconnects to the server that
+replaces it, with nothing missed. A net that was live shows **Paused** after the restart, because
+the new server has not heard from net control yet. It resumes by itself within about 30 seconds of
+net control's console reconnecting. If the new server is not answering within about fifteen to
+thirty seconds, the page stops retrying and shows **Out of sync**; press **Resync** once it is back.
+
+## What a screen reader hears
+
+Two things interrupt whatever a screen reader is saying, on the console of anyone who can log
+check-ins:
+
+- **Another operator changed a station to Emergency**: "W1ABC now Emergency." Several at once are
+  said in one sentence. A change made under your own account, from any console, is not said.
+- **The connection went out of sync**: "Lost the server. Showing the last known roster." The
+  participant page says this too.
+
+Changes that arrive within a second are said together, and two alerts are a few seconds apart,
+so none is cut off. A lost connection that comes back before its alert is due is not said at
+all. **Catching up** and **Live again** are said politely, when the reader is next
+quiet. None of this follows the **Roster announcements** setting in the **Session** menu, which
+governs only what is said about the roster itself.
+
 ## Why you see your own entry before anyone else does
 
-The client that made a change tags it with a client event id and shows it immediately as
+The client that added a check-in tags it with a client event id and shows it immediately as
 *pending*. When the server echoes that id back in the authoritative event, the pending entry
 reconciles into the confirmed one.
 
@@ -75,16 +99,16 @@ write, so the roster everyone else is reading is always the roster the server ag
 
 ## Limits and considerations
 
-**Postgres is the ordering authority, not the cache.** The pub/sub layer only notifies
-connected servers that an event landed. If it's unavailable, truth is still recorded in
-Postgres and clients recover through the resume path — correctness never depends on the cache.
+**Postgres is the ordering authority.** The server tells connected pages about each event from
+memory, after the event is committed. A page that misses one reads it again from Postgres, so
+nothing depends on the live message arriving.
 
-**The propagation target is about two seconds.** Measured server-commit to client-receipt at the
-WebSocket layer, at the 95th percentile, under expected load. It excludes how long your device
-takes to paint.
+**The propagation target is about two seconds.** Measured from the server's commit to its
+WebSocket send, at the 95th percentile. It excludes the network and how long your device takes to
+paint.
 
-**Read access needs no account.** An account-less client gets the same stream, read-only, with
-no write capability.
+**Read access needs no account.** An account-less client gets its own read-only stream of the
+same events, without operator-only details such as signal reports and staff notes.
 
 ## Related tasks
 

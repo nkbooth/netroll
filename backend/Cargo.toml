@@ -12,6 +12,9 @@ members = [
 axum = "0.8"
 # `~` tracks a tokio LTS line (see tokio README); 1.47 left LTS, 1.53 is supported to 2027-09.
 tokio = { version = "~1.53", features = ["full"] }
+# `CancellationToken` and `TaskTracker` for the graceful drain: the tokio project's own
+# primitives, whose close-then-wait semantics are exactly a drain's.
+tokio-util = { version = "0.7", features = ["rt"] }
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "macros", "uuid", "chrono", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,17 +27,29 @@ sha2 = "0.10"
 # domain crate.
 hmac = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+# Derives the iteration over closed enums (`EnumIter`), so a list of every
+# variant is generated from the enum rather than restated by hand. Pure proc
+# macro plus a no-I/O runtime trait, so legal in the domain crate.
+strum = { version = "0.28", features = ["derive"] }
 # Embedded IANA timezone database: the workspace `chrono` ships without tz data,
 # and DST-correct local recurrence needs it. No I/O, so legal in the domain crate.
 chrono-tz = "0.10"
 lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder"] }
 # `set-header` carries the app's own Content-Security-Policy onto its HTML
-# responses.
-tower-http = { version = "0.6", features = ["fs", "set-header"] }
+# responses, and `X-Content-Type-Options` and `Referrer-Policy` onto every
+# response its router produces; `catch-panic` turns a panicking handler into a
+# problem+json 500.
+tower-http = { version = "0.6", features = ["fs", "set-header", "catch-panic"] }
 tower = "0.5"
 axum-extra = { version = "0.12", features = ["cookie"] }
 governor = "0.10"
 tower_governor = "0.8"
+# CIDR parsing and membership for the `TRUSTED_PROXIES` ranges. Already in the
+# lock through reqwest.
+ipnet = "2"
+# The `Forwarded` parser tower_governor itself uses, so unset `TRUSTED_PROXIES`
+# keeps the governors' old reading of that header.
+forwarded-header-value = "0.1"
 rand = "0.9"
 base64 = "0.22"
 # CIDR membership and the stable IPv6 classification (ULA, link-local, …) that

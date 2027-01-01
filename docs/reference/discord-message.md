@@ -182,8 +182,8 @@ because a Discord announcement is worth sending promptly — a per-channel rate 
 under a second, so a multi-second wait means a global limit where waiting is unlikely to help, and
 the delivery task is holding resources while it sleeps.
 
-**One case is deliberately not retried.** If NetRoll restarts while a POST to Discord is in
-flight, it cannot know whether the announcement landed: Discord's webhook API offers no
+**One case is deliberately not retried.** If NetRoll dies while a POST to Discord is in
+flight (a crash, a kill, or a clean stop whose 8-second drain ran out first), it cannot know whether the announcement landed: Discord's webhook API offers no
 idempotency key, and confirming a post would mean reading channel history with a bot token this
 instance does not have. Re-posting would risk a duplicate announcement in the channel, which is
 worse than a missing one, so an announcement interrupted mid-POST is recorded as failed and not

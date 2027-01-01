@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.email\n                 FROM accounts a\n                WHERE a.email_verified_at IS NOT NULL\n                  AND a.deleted_at IS NULL\n                  AND a.disabled_at IS NULL\n                  AND a.id IN (\n                      SELECT o.account_id\n                        FROM net_definition_owners o\n                       WHERE o.net_definition_id = $1\n                      UNION\n                      SELECT r.account_id\n                        FROM net_session_roles r\n                        JOIN net_sessions s ON s.id = r.net_session_id\n                       WHERE s.definition_id = $1\n                         AND r.role IN ('net-control', 'logger', 'relay')\n                  )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "accounts",
+            "name": "email"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "eb6203ca4961f97de757cadcdc24caa30f0e81246efca55cb834c0bb237533fc"
+}

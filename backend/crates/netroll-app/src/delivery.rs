@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! On-close delivery: the summary email, the signed webhook and the Discord
-//! announcement a closed session owes, run for legs `NetSessionRepo::close`
+//! announcement a closed session owes, run for legs `NetSessionStore::close`
 //! already made durable. Spawning is a latency optimisation, never the
 //! durability mechanism — an unrun or half-run leg is recovered by
 //! [`crate::delivery_sweeper`].
@@ -11,23 +11,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use askama::Template;
-use netroll_adapters::pg::accounts::AccountRepo;
-use netroll_adapters::pg::delivery_configs::{DeliveryConfig, DeliveryConfigRepo};
-use netroll_adapters::pg::delivery_jobs::{
-    DESTINATION_DISCORD, DESTINATION_EMAIL, DESTINATION_WEBHOOK, DeliveryJob, DeliveryJobRepo,
-    TerminalState,
-};
-use netroll_adapters::pg::net_sessions::{NetSessionRepo, NetSessionRow};
-use netroll_adapters::pg::session_events::SessionEventLog;
+use netroll_adapters::pg::session_events::{OutcomeHistoryItemWire, outcome_history_wire};
+use netroll_domain::auth::normalize_email;
 use netroll_domain::check_in::CheckInSource;
 use netroll_domain::egress::{Egress, EgressError, EgressMethod, EgressRequest};
 use netroll_domain::export;
-use netroll_domain::fold::{RosterEntry, SessionState, replay};
-use netroll_domain::net::delivery::sign_webhook;
+use netroll_domain::fold::{
+    RosterEntry, SessionState, outcomes_by_round, replay, worked_in_any_round,
+};
+use netroll_domain::net::delivery::{refused_recipients, sign_webhook};
 use netroll_domain::net::wire::{
     NetConnectionWire, ViaDisplay, ViaWire, connection_label, connection_name, resolve_via,
     via_label, via_of,
 };
+use netroll_domain::ports::delivery::{
+    DESTINATION_DISCORD, DESTINATION_EMAIL, DESTINATION_WEBHOOK, DeliveryJob, DeliveryJobStore,
+    TerminalState,
+};
+use netroll_domain::ports::identity::AccountStore;
+use netroll_domain::ports::live::{NetSessionRow, NetSessionStore, SessionEventStore};
+use netroll_domain::ports::nets::{DeliveryConfig, DeliveryConfigStore};
+use netroll_domain::ports::storage::StorageError;
 use netroll_domain::ports::{Clock, MailAttachment, MailError, Mailer, NetSummaryMail};
 use serde::Serialize;
 use uuid::Uuid;
@@ -36,6 +40,7 @@ use crate::delivery_sweeper::{
     DELIVERY_LEASE_MILLIS, DELIVERY_RETRY_MAX_MILLIS, MAX_JOB_ATTEMPTS, retry_delay_millis,
 };
 use crate::http::rfc3339;
+use crate::rate_limit::MagicLinkAggregateLimiter;
 
 /// Attempts within ONE claim of a leg — the inner retry ladder, for a blip
 /// inside a single run. Exhausting it reschedules the durable row on the outer
@@ -82,8 +87,9 @@ struct WebhookNet {
 /// The field set matches the CSV header plus `viaLabel`, asserted by
 /// `the_webhook_roster_entry_key_set_matches_the_csv_header_field_for_field`.
 /// Four renderings differ deliberately: camelCase against `snake_case`, an
-/// omitted key against an empty cell, real JSON scalars against stringified
-/// ones, and a STRUCTURED `via` with its label beside it against the CSV's
+/// omitted key against an empty cell, real JSON values against stringified
+/// ones (`outcomes` is an array of objects, not the CSV's `1:worked` string),
+/// and a STRUCTURED `via` with its label beside it against the CSV's
 /// label alone.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +114,12 @@ struct WebhookRosterEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     traffic: Option<i64>,
     worked: bool,
+    /// Each round's outcome, oldest first, the round in progress at close
+    /// included: the same item shape as the owner snapshot's `outcomeHistory`,
+    /// so a round's outcome reads alike on every surface. Omitted for a station
+    /// never called in any round.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outcomes: Vec<OutcomeHistoryItemWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
     /// The PUBLIC note. The webhook is the net's own outbound record, so it
@@ -281,7 +293,7 @@ fn is_delivery_off(config: &DeliveryConfig) -> bool {
 ///
 /// Both have already finished by the time this runs; the only question is which
 /// errors REACH the caller. Discarding one with `let (_, webhook_result, _) =
-/// tokio::join!(…)` drops the Discord leg's `sqlx::Error`, and a storage fault
+/// tokio::join!(…)` drops the Discord leg's `StorageError`, and a storage fault
 /// there then looks indistinguishable from a delivery that was never
 /// configured.
 ///
@@ -291,9 +303,9 @@ fn is_delivery_off(config: &DeliveryConfig) -> bool {
 /// error arm in [`DeliveryService::deliver_discord`], which once did not, and
 /// then the fault was recorded nowhere at all.
 fn combine_leg_storage_results(
-    webhook: Result<(), sqlx::Error>,
-    discord: Result<(), sqlx::Error>,
-) -> Result<(), sqlx::Error> {
+    webhook: Result<(), StorageError>,
+    discord: Result<(), StorageError>,
+) -> Result<(), StorageError> {
     webhook.and(discord)
 }
 
@@ -337,11 +349,18 @@ fn build_webhook_payload(
                 staying,
                 precedence,
                 traffic,
-                worked,
+                // Together they derive `worked` (any round) and `outcomes`
+                // (every round), each through its one shared rule, as the CSV's
+                // two cells do: the webhook's key set follows the CSV header's.
+                outcome,
+                outcome_history,
                 notes,
                 public_note,
                 via,
                 relayed_by,
+                // Not a receiver key: `entering_operator` is resolved from `added_by`,
+                // as the CSV column it mirrors is.
+                added_by_callsign: _,
                 added_at,
                 // READ, not emitted: it selects the set `viaLabel` resolves
                 // against. A log cursor is not a receiver fact.
@@ -372,7 +391,12 @@ fn build_webhook_payload(
                 staying: staying.as_str().to_owned(),
                 precedence: precedence.as_str().to_owned(),
                 traffic: traffic.map(|t| t.get() as i64),
-                worked: *worked,
+                worked: worked_in_any_round(*outcome, outcome_history),
+                outcomes: outcome_history_wire(&outcomes_by_round(
+                    *outcome,
+                    outcome_history,
+                    folded.current_round(),
+                )),
                 notes: notes.as_ref().map(|n| n.as_str().to_owned()),
                 public_note: public_note.as_ref().map(|n| n.as_str().to_owned()),
                 // BOTH halves, through the one resolver: a `NotRecorded` `via`
@@ -949,7 +973,12 @@ fn build_summary_email(
             public_note: _,
             via: _,
             relayed_by: _,
-            worked: _,
+            // An operator, not a line in a human summary.
+            added_by_callsign: _,
+            // Not read, as `worked` never was: the summary lists who checked in,
+            // and the outcomes travel in the CSV attachment.
+            outcome: _,
+            outcome_history: _,
             version: _,
             corrections: _,
         } = entry;
@@ -1040,11 +1069,14 @@ pub(crate) enum LegOutcome {
     /// Sent: a 2xx, or the mailer returned `Ok`.
     Succeeded,
     /// Refused for good: a permanent status or `EgressError`, a webhook URL
-    /// with no stored secret, or a payload that failed to serialize.
+    /// with no stored secret, a payload that failed to serialize, or a summary
+    /// recipient whose first claim found the instance's summary-mail budget
+    /// spent.
     Permanent,
     /// The inner ladder was spent on transient failures. Still owed. Every
-    /// mail failure is this: `MailError` carries no classification, so a port
-    /// that cannot tell a 550 from a timeout is read honestly as "try later".
+    /// failed mail SEND is this: `MailError` carries no classification, so a
+    /// port that cannot tell a 550 from a timeout is read honestly as "try
+    /// later". A budget refusal is not a send and is [`LegOutcome::Permanent`].
     Transient,
     /// Transient, and the destination named how long to stay away.
     ///
@@ -1101,16 +1133,20 @@ impl LegTally {
     }
 }
 
+/// The `loop` field of a failed delivery run's line: the close-time task and
+/// the sweep's per-session executor both run legs, so they share it.
+pub(crate) const EXECUTOR_LOOP: &str = "delivery-executor";
+
 /// The on-close deliverer. Cheap to clone, built via
-/// [`crate::http::AppState::delivery_service`] and shared by both close paths.
+/// [`crate::state::AppState::delivery_service`] and shared by both close paths.
 #[derive(Clone)]
 pub struct DeliveryService {
-    net_sessions: NetSessionRepo,
-    session_events: SessionEventLog,
-    delivery_configs: DeliveryConfigRepo,
+    net_sessions: Arc<dyn NetSessionStore + Send + Sync>,
+    session_events: Arc<dyn SessionEventStore + Send + Sync>,
+    delivery_configs: Arc<dyn DeliveryConfigStore + Send + Sync>,
     /// The durable legs this deliverer claims and settles.
-    delivery_jobs: DeliveryJobRepo,
-    accounts: AccountRepo,
+    delivery_jobs: Arc<dyn DeliveryJobStore + Send + Sync>,
+    accounts: Arc<dyn AccountStore + Send + Sync>,
     mailer: Arc<dyn Mailer + Send + Sync>,
     egress: Arc<dyn Egress + Send + Sync>,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -1122,6 +1158,12 @@ pub struct DeliveryService {
     /// including the per-request ones, so the bound is process-wide rather than
     /// reset per close.
     concurrency: Arc<tokio::sync::Semaphore>,
+    /// The instance-wide summary-mail budget, one cell per recipient per close. Shared
+    /// across every clone for the same reason as `concurrency`.
+    summary_mail_budget: Arc<MagicLinkAggregateLimiter>,
+    /// The process's shutdown handle: attempts run on its tracker so the drain
+    /// waits for them, and once it is cancelled nothing new is claimed.
+    shutdown: crate::shutdown::Shutdown,
 }
 
 impl DeliveryService {
@@ -1129,16 +1171,18 @@ impl DeliveryService {
     /// passed in rather than created here, so it is never accidentally reset.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        net_sessions: NetSessionRepo,
-        session_events: SessionEventLog,
-        delivery_configs: DeliveryConfigRepo,
-        delivery_jobs: DeliveryJobRepo,
-        accounts: AccountRepo,
+        net_sessions: Arc<dyn NetSessionStore + Send + Sync>,
+        session_events: Arc<dyn SessionEventStore + Send + Sync>,
+        delivery_configs: Arc<dyn DeliveryConfigStore + Send + Sync>,
+        delivery_jobs: Arc<dyn DeliveryJobStore + Send + Sync>,
+        accounts: Arc<dyn AccountStore + Send + Sync>,
         mailer: Arc<dyn Mailer + Send + Sync>,
         egress: Arc<dyn Egress + Send + Sync>,
         clock: Arc<dyn Clock + Send + Sync>,
         public_base_url: String,
         concurrency: Arc<tokio::sync::Semaphore>,
+        summary_mail_budget: Arc<MagicLinkAggregateLimiter>,
+        shutdown: crate::shutdown::Shutdown,
     ) -> Self {
         Self {
             net_sessions,
@@ -1151,13 +1195,21 @@ impl DeliveryService {
             clock,
             public_base_url,
             concurrency,
+            summary_mail_budget,
+            shutdown,
         }
+    }
+
+    /// Whether the process is shutting down, after which no leg is claimed:
+    /// whatever is unclaimed stays owed to the next process.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
     }
 
     /// Fire-and-forget: spawns the delivery and returns immediately.
     /// Production call sites DROP the handle, so a hung target can never stall
     /// the close response or the sweep tick; tests may await it to observe
-    /// completion. The task owns its errors, logging a static line, because
+    /// completion. The task owns its errors, logging their class, because
     /// there is no caller to propagate to.
     ///
     /// A latency optimisation, not the durability mechanism: it runs legs
@@ -1166,17 +1218,24 @@ impl DeliveryService {
     /// even when the pool is saturated, and BEFORE the claim, because a lease
     /// starts at the claim and a leg waiting for a permit past its own lease
     /// reads to the sweeper as an interrupted attempt.
+    ///
+    /// Runs on the shutdown tracker, so a started attempt finishes inside the
+    /// drain; one still waiting for its permit when shutdown starts returns
+    /// without claiming.
     pub fn spawn_for_closed_session(&self, session_id: Uuid) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
-        tokio::spawn(async move {
-            let _permit = this
-                .concurrency
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("delivery concurrency semaphore is never closed");
+        self.shutdown.spawn(async move {
+            // Biased so a permit freed in the same instant as the cancel never
+            // wins: that would start a new claim inside the drain.
+            let _permit = tokio::select! {
+                biased;
+                () = this.shutdown.cancelled() => return,
+                permit = this.concurrency.clone().acquire_owned() => {
+                    permit.expect("delivery concurrency semaphore is never closed")
+                }
+            };
             let now = this.clock.now_epoch_millis();
-            let result: Result<(), sqlx::Error> = async {
+            let result: Result<(), StorageError> = async {
                 let legs = this
                     .delivery_jobs
                     .claim_session(session_id, now, DELIVERY_LEASE_MILLIS)
@@ -1191,11 +1250,15 @@ impl DeliveryService {
                     .map(|_| ())
             }
             .await;
-            if result.is_err() {
-                // Static line — a sqlx error's text can embed row values.
+            if let Err(error) = result {
+                // Not a tick, so the line names the session whose summary is
+                // owed; the class and code only, never the error's text.
                 tracing::error!(
+                    "loop" = EXECUTOR_LOOP,
+                    class = error.class().as_str(),
+                    sqlstate = error.sqlstate(),
                     net_session_id = %session_id,
-                    "on-close delivery aborted on a storage error; its legs stay owed"
+                    "close-time delivery failed; the sweep picks its legs up"
                 );
             }
         })
@@ -1203,15 +1266,16 @@ impl DeliveryService {
 
     /// Runs already-claimed legs of ONE session on its own task — the sweeper's
     /// per-session runner, which reserves the permit before it claims.
+    /// On the shutdown tracker, so the drain waits for the attempt it started.
     pub(crate) fn spawn_claimed(
         &self,
         session_id: Uuid,
         legs: Vec<DeliveryJob>,
         now_millis: u64,
         permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> tokio::task::JoinHandle<Result<LegTally, sqlx::Error>> {
+    ) -> tokio::task::JoinHandle<Result<LegTally, StorageError>> {
         let this = self.clone();
-        tokio::spawn(async move {
+        self.shutdown.spawn(async move {
             // The permit is ALREADY HELD, taken by the caller before it
             // claimed. Acquiring it here instead puts the wait inside the
             // lease's own clock: a burst could hold every permit while a
@@ -1240,6 +1304,37 @@ impl DeliveryService {
         permits
     }
 
+    /// The definition's stored addresses that still belong to its staff, as
+    /// stored, so each can be matched against a leg's target.
+    ///
+    /// Staff is decided on the normalized address, the way a save decides it:
+    /// a list written by anything but a save may hold a capital or a space,
+    /// and neither may carry an outsider past the gate.
+    async fn current_staff_emails(
+        &self,
+        session_id: Uuid,
+        definition_id: Uuid,
+    ) -> Result<Vec<String>, StorageError> {
+        let stored_emails = self.delivery_configs.delivery_emails(definition_id).await?;
+        let eligible = self
+            .delivery_configs
+            .eligible_recipients(definition_id)
+            .await?;
+        let no_longer_staff = refused_recipients(&stored_emails, &eligible);
+        if !no_longer_staff.is_empty() {
+            tracing::info!(
+                net_session_id = %session_id,
+                net_definition_id = %definition_id,
+                skipped = no_longer_staff.len(),
+                "on-close summary recipients no longer staff of the net; skipped"
+            );
+        }
+        Ok(stored_emails
+            .into_iter()
+            .filter(|email| !no_longer_staff.contains(&normalize_email(email)))
+            .collect())
+    }
+
     /// Delivers the CLAIMED legs of ONE session and settles their rows: one row
     /// load, one config load, ONE fold, one entering-operator resolve, then the
     /// legs concurrently, so per-target latency isolation survives.
@@ -1248,7 +1343,7 @@ impl DeliveryService {
     /// transition is stamped against — a caller input, never a clock read. The
     /// sends take real time; that is what the lease is for.
     ///
-    /// A `sqlx::Error` on the initial loads is returned for the caller to log,
+    /// A `StorageError` on the initial loads is returned for the caller to log,
     /// leaving the legs claimed until the lease expires. The one storage error
     /// handled here is a log that can never be folded: EVERY leg is skipped, not
     /// just the claimed ones, so no later tick hits the same wall.
@@ -1257,10 +1352,10 @@ impl DeliveryService {
         session_id: Uuid,
         legs: &[DeliveryJob],
         now_millis: u64,
-    ) -> Result<LegTally, sqlx::Error> {
+    ) -> Result<LegTally, StorageError> {
         let loaded = match self.load_for_delivery(session_id).await {
             Ok(loaded) => loaded,
-            Err(err) if netroll_adapters::pg::is_unreplayable_log(&err) => {
+            Err(err) if err.is_unreplayable() => {
                 // Not retryable and not a fault: the log predates its
                 // connection list and fails identically every time. Reached,
                 // not hypothetical — the presence monitor auto-closes abandoned
@@ -1344,7 +1439,20 @@ impl DeliveryService {
         // its own target: the owner's CURRENT list decides what is armed, not
         // the snapshot this executor opened with. Hoisted out of the join so a
         // storage failure propagates rather than folding into a leg outcome.
-        let current_emails = self.delivery_configs.delivery_emails(definition_id).await?;
+        //
+        // The list is cut to the net's staff as they stand now, once per claim:
+        // an address whose account was removed, disabled or moved since the
+        // save takes the same `Skipped` arm as one the owner cleared, before
+        // `deliver_email` could draw on the summary budget for it.
+        //
+        // Both reads are for the email legs alone. A claim without one, such
+        // as a webhook retry, makes neither, so it logs no skip it did not
+        // make and cannot fail on a read it has no use for.
+        let current_emails = if email_legs.is_empty() {
+            Vec::new()
+        } else {
+            self.current_staff_emails(session_id, definition_id).await?
+        };
         let email_fut = async {
             let mut outcomes: Vec<(&DeliveryJob, LegOutcome)> =
                 Vec::with_capacity(email_legs.len());
@@ -1368,8 +1476,14 @@ impl DeliveryService {
                             // An address removed between the plan and the send
                             // is a cleared target: the owner's current list wins.
                             let outcome = if emails.contains(&leg.target) {
-                                self.deliver_email(session_id, definition_id, &leg.target, mail)
-                                    .await
+                                self.deliver_email(
+                                    session_id,
+                                    definition_id,
+                                    &leg.target,
+                                    leg.attempts,
+                                    mail,
+                                )
+                                .await
                             } else {
                                 LegOutcome::Skipped
                             };
@@ -1422,14 +1536,14 @@ impl DeliveryService {
         // A leg that hit a STORAGE error stays claimed — its lease expires and
         // recovery classifies it — while the others still settle. See
         // [`combine_leg_storage_results`] for the shape that dropped one.
-        let mut webhook_storage: Result<(), sqlx::Error> = Ok(());
+        let mut webhook_storage: Result<(), StorageError> = Ok(());
         if let Some((leg, result)) = webhook_result {
             match result {
                 Ok(outcome) => tally.add(self.settle_leg(leg, outcome, now_millis).await?),
                 Err(err) => webhook_storage = Err(err),
             }
         }
-        let mut discord_storage: Result<(), sqlx::Error> = Ok(());
+        let mut discord_storage: Result<(), StorageError> = Ok(());
         if let Some((leg, result)) = discord_result {
             match result {
                 Ok(outcome) => tally.add(self.settle_leg(leg, outcome, now_millis).await?),
@@ -1445,7 +1559,7 @@ impl DeliveryService {
     async fn load_for_delivery(
         &self,
         session_id: Uuid,
-    ) -> Result<Option<(NetSessionRow, SessionState)>, sqlx::Error> {
+    ) -> Result<Option<(NetSessionRow, SessionState)>, StorageError> {
         let Some(row) = self.net_sessions.find(session_id).await? else {
             return Ok(None);
         };
@@ -1463,7 +1577,7 @@ impl DeliveryService {
         leg: &DeliveryJob,
         outcome: LegOutcome,
         now_millis: u64,
-    ) -> Result<LegTally, sqlx::Error> {
+    ) -> Result<LegTally, StorageError> {
         let mut tally = LegTally::default();
         // Fenced by the claim it belongs to: a run whose send outlived its
         // lease must not settle over a NEWER claim, and a settle that moved
@@ -1540,7 +1654,7 @@ impl DeliveryService {
     async fn resolve_entering_operators(
         &self,
         folded: &SessionState,
-    ) -> Result<BTreeMap<Uuid, String>, sqlx::Error> {
+    ) -> Result<BTreeMap<Uuid, String>, StorageError> {
         let mut distinct: Vec<Uuid> = Vec::new();
         for entry in &folded.roster {
             if entry.source == CheckInSource::Staff
@@ -1566,13 +1680,37 @@ impl DeliveryService {
     /// duplicate it can recognise — common MUA behaviour, not a guarantee.
     /// Exhausting the bound reports [`LegOutcome::Transient`]: `MailError`
     /// carries no classification, so every failure reads as "try later".
+    /// On a leg's first claim (`attempts` of 1) a spent summary-mail budget
+    /// reports [`LegOutcome::Permanent`] before any attempt; a later claim
+    /// draws nothing.
     async fn deliver_email(
         &self,
         session_id: Uuid,
         definition_id: Uuid,
         address: &str,
+        attempts: i32,
         mail: &NetSummaryMail,
     ) -> LegOutcome {
+        // One cell per recipient per close, drawn on the leg's first claim. The
+        // retries below and every later claim resend the same message, so they
+        // draw nothing: otherwise a relay outage would spend the budget on mail
+        // that never left, and then fail recipients who were only owed a retry.
+        // The claim count stands in for "already admitted" because nothing
+        // stores an admission, so a leg whose first claim died before this
+        // point is sent unmetered: at most once per leg. A first-claim refusal
+        // is final rather than rescheduled, so a campaign that keeps the budget
+        // spent cannot turn into a growing retry queue.
+        let first_claim = attempts <= 1;
+        if first_claim && self.summary_mail_budget.check().is_err() {
+            // Ids only, never the address.
+            tracing::error!(
+                net_session_id = %session_id,
+                net_definition_id = %definition_id,
+                "on-close summary email refused: the instance's summary mail budget is spent; \
+                 this recipient misses this summary"
+            );
+            return LegOutcome::Permanent;
+        }
         for attempt in 0..MAX_ATTEMPTS {
             match self.mailer.send_net_summary(address, mail).await {
                 Ok(()) => return LegOutcome::Succeeded,
@@ -1606,7 +1744,7 @@ impl DeliveryService {
         row: &NetSessionRow,
         folded: &SessionState,
         entering_ops: &BTreeMap<Uuid, String>,
-    ) -> Result<LegOutcome, sqlx::Error> {
+    ) -> Result<LegOutcome, StorageError> {
         let Some((url, secret)) = self.delivery_configs.webhook_target(definition_id).await? else {
             // Cleared between the top-level snapshot and this fresh read.
             return Ok(LegOutcome::Skipped);
@@ -1722,7 +1860,7 @@ impl DeliveryService {
         row: &NetSessionRow,
         folded: &SessionState,
         now_millis: u64,
-    ) -> Result<LegOutcome, sqlx::Error> {
+    ) -> Result<LegOutcome, StorageError> {
         let url = match self.delivery_configs.discord_target(definition_id).await {
             Ok(Some(url)) => url,
             // Cleared between the executor's snapshot and this fresh read.
@@ -1839,14 +1977,14 @@ impl DeliveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netroll_adapters::pg::net_sessions::DefinitionSnapshot;
     use netroll_domain::callsign::parse_callsign;
     use netroll_domain::check_in::{
         Precedence, StayingStatus, parse_location, parse_name, parse_note, parse_signal_report,
         parse_traffic_count,
     };
-    use netroll_domain::fold::{ControlState, RosterEntry, SessionLifecycle};
+    use netroll_domain::fold::{ControlState, RosterEntry, SessionLifecycle, StationOutcome};
     use netroll_domain::net::connection::Via;
+    use netroll_domain::ports::live::DefinitionSnapshot;
     use netroll_domain::profile::parse_grid;
     use serde_json::Value;
 
@@ -1928,11 +2066,13 @@ mod tests {
             traffic: None,
             notes: None,
             public_note: None,
-            worked: false,
+            outcome: None,
+            outcome_history: Vec::new(),
             version: 1,
             via: None,
             corrections: Vec::new(),
             relayed_by: None,
+            added_by_callsign: None,
         }
     }
 
@@ -2020,7 +2160,7 @@ mod tests {
     // a reader to trust it. Widening this list without widening the published
     // contract is the failure mode the pin exists to catch; the four
     // renderings that legitimately differ are named on `WebhookRosterEntry`.
-    const WEBHOOK_ROSTER_ENTRY_FIELDS: [&str; 17] = [
+    const WEBHOOK_ROSTER_ENTRY_FIELDS: [&str; 18] = [
         "callsign",
         "name",
         "location",
@@ -2032,6 +2172,7 @@ mod tests {
         "precedence",
         "traffic",
         "worked",
+        "outcomes",
         // The staff note and the public note. The webhook is the net's own
         // outbound record, so it carries both.
         "notes",
@@ -2068,7 +2209,11 @@ mod tests {
         entry.staying = StayingStatus::StayingForComments;
         entry.precedence = Precedence::Priority;
         entry.traffic = parse_traffic_count(Some(2)).unwrap();
-        entry.worked = true;
+        entry.outcome = Some(StationOutcome::Worked);
+        // Non-empty for the same reason `via` must be set: an empty `outcomes`
+        // is omitted from the wire and the key-set pin would stop covering it.
+        // Round 1 is history, so this entry belongs in `closed_in_round_two`.
+        entry.outcome_history = vec![(1, StationOutcome::NoAnswer { attempts: 1 })];
         entry.notes = parse_note("Two pieces for Hartford").unwrap();
         entry.public_note = parse_note("Relaying for W1BBB").unwrap();
         entry.via = Some(Via::Unlisted("a phone patch".to_owned()));
@@ -2078,11 +2223,79 @@ mod tests {
         entry
     }
 
+    // A closed session whose roll call reached round 2, so an entry's round-1
+    // history and its current outcome are both consistent with the fold.
+    fn closed_in_round_two(roster: Vec<RosterEntry>) -> SessionState {
+        SessionState {
+            rounds_started: 1,
+            ..closed_state(roster)
+        }
+    }
+
+    #[test]
+    fn webhook_roster_entry_lists_each_rounds_outcome_oldest_first() {
+        let mut entry = roster_entry(1, "W1AW", CheckInSource::Staff, None);
+        entry.outcome_history = vec![
+            (1, StationOutcome::NoAnswer { attempts: 2 }),
+            (2, StationOutcome::Worked),
+        ];
+        entry.outcome = Some(StationOutcome::NoAnswer { attempts: 1 });
+        let folded = SessionState {
+            rounds_started: 2,
+            ..closed_state(vec![entry])
+        };
+        let payload = build_webhook_payload(
+            Uuid::from_u128(10),
+            &row(snapshot("Net", "20m", "ssb")),
+            &folded,
+            &BTreeMap::new(),
+        );
+        let json = serde_json::to_value(&payload).expect("serialize");
+        assert_eq!(
+            json["roster"][0]["outcomes"],
+            serde_json::json!([
+                { "round": 1, "outcome": "no-answer", "attempts": 2 },
+                { "round": 2, "outcome": "worked", "attempts": 0 },
+                { "round": 3, "outcome": "no-answer", "attempts": 1 },
+            ])
+        );
+        assert_eq!(json["roster"][0]["worked"], true);
+    }
+
+    #[test]
+    fn webhook_roster_entry_omits_the_outcomes_key_for_a_station_never_called() {
+        let folded = SessionState {
+            rounds_started: 1,
+            ..closed_state(vec![roster_entry(2, "N1CCK", CheckInSource::Staff, None)])
+        };
+        let payload = build_webhook_payload(
+            Uuid::from_u128(10),
+            &row(snapshot("Net", "20m", "ssb")),
+            &folded,
+            &BTreeMap::new(),
+        );
+        let json = serde_json::to_value(&payload).expect("serialize");
+        // ANCHOR FIRST, as the grid test does: prove the entry exists and
+        // carries its always-present keys before asserting an absence.
+        let entry = json["roster"][0]
+            .as_object()
+            .expect("a roster entry object to assert the absence against");
+        assert_eq!(entry.get("callsign").and_then(Value::as_str), Some("N1CCK"));
+        assert!(
+            entry.contains_key("worked") && entry.contains_key("checkedInAt"),
+            "the entry serialized its always-present keys, so absence below means absence"
+        );
+        assert!(
+            !entry.contains_key("outcomes"),
+            "a station never called omits the key, byte-identical to an older payload"
+        );
+    }
+
     /// One CSV record split on RFC-4180 rules: a comma inside a quoted field is
     /// data, not a separator. Splitting the output on a bare `,` is correct only
     /// by accident of today's column names; this stays correct when one gains a
     /// comma.
-    fn split_csv_record(record: &str) -> Vec<String> {
+    pub(super) fn split_csv_record(record: &str) -> Vec<String> {
         let mut fields = vec![String::new()];
         let mut quoted = false;
         let mut chars = record.chars().peekable();
@@ -2138,7 +2351,7 @@ mod tests {
         let payload = build_webhook_payload(
             Uuid::from_u128(10),
             &row(snapshot("Net", "20m", "ssb")),
-            &closed_state(vec![fully_populated_entry(operator)]),
+            &closed_in_round_two(vec![fully_populated_entry(operator)]),
             &ops,
         );
         let json = serde_json::to_value(&payload).expect("serialize");
@@ -2194,7 +2407,7 @@ mod tests {
         let payload = build_webhook_payload(
             Uuid::from_u128(10),
             &row(snapshot("Net", "20m", "ssb")),
-            &closed_state(vec![fully_populated_entry(operator)]),
+            &closed_in_round_two(vec![fully_populated_entry(operator)]),
             &ops,
         );
 
@@ -2430,8 +2643,8 @@ mod tests {
 #[cfg(test)]
 mod discord_tests {
     use super::*;
-    use netroll_adapters::pg::net_sessions::DefinitionSnapshot;
     use netroll_domain::fold::{ControlState, SessionLifecycle};
+    use netroll_domain::ports::live::DefinitionSnapshot;
     use serde_json::Value;
 
     const BASE_URL: &str = "https://netroll.example.radio";
@@ -2499,11 +2712,13 @@ mod discord_tests {
                         traffic: None,
                         notes: None,
                         public_note: None,
-                        worked: false,
+                        outcome: None,
+                        outcome_history: Vec::new(),
                         version: 1,
                         via: None,
                         corrections: Vec::new(),
                         relayed_by: None,
+                        added_by_callsign: None,
                     }
                 })
                 .collect(),
@@ -2874,22 +3089,24 @@ mod discord_tests {
 
     #[test]
     fn a_storage_error_in_either_fallible_leg_reaches_the_caller() {
+        use netroll_domain::ports::storage::StorageFault;
+
         // `tokio::join!` already runs the legs to completion, but returning ONE
         // leg's Result discards the other's storage error, so it never reaches
         // the wrapper's log and a real fault looks like "not configured".
         assert!(combine_leg_storage_results(Ok(()), Ok(())).is_ok());
         assert!(
-            combine_leg_storage_results(Ok(()), Err(sqlx::Error::RowNotFound)).is_err(),
+            combine_leg_storage_results(Ok(()), Err(StorageFault::NotFound.into())).is_err(),
             "the DISCORD leg's storage error must not be swallowed"
         );
         assert!(
-            combine_leg_storage_results(Err(sqlx::Error::RowNotFound), Ok(())).is_err(),
+            combine_leg_storage_results(Err(StorageFault::NotFound.into()), Ok(())).is_err(),
             "nor the webhook leg's"
         );
         assert!(
             combine_leg_storage_results(
-                Err(sqlx::Error::RowNotFound),
-                Err(sqlx::Error::PoolClosed)
+                Err(StorageFault::NotFound.into()),
+                Err(StorageFault::PoolClosed.into())
             )
             .is_err()
         );
@@ -2957,7 +3174,7 @@ mod via_delivery_tests {
     //! WHICH way in each check-in came on, through the delivery
     //! surfaces — and the one place a fallback is allowed.
 
-    use super::tests::{closed_state, roster_entry, row, snapshot};
+    use super::tests::{closed_state, roster_entry, row, snapshot, split_csv_record};
     use super::*;
     use netroll_domain::check_in::CheckInSource;
     use netroll_domain::fold::RosterEntry;
@@ -3079,9 +3296,15 @@ mod via_delivery_tests {
         );
 
         let csv = export::to_csv(&folded, &BTreeMap::new(), snapshot);
-        let cell = csv.lines().nth(1).expect("a data row").split(',').nth(13);
+        let mut records = csv.lines().map(split_csv_record);
+        let header = records.next().expect("a header row");
+        let cells = records.next().expect("a data row");
+        let via_at = header
+            .iter()
+            .position(|column| column == "via")
+            .expect("via is a column");
         assert_eq!(
-            cell,
+            cells.get(via_at).map(String::as_str),
             Some(""),
             "and the CSV cell for the same entry is empty"
         );

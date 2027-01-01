@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 /**
- * Fetch wrappers for the bounded admin API and the admin dashboard. Every
- * call is session-cookied and additionally admin-gated
- * server-side: a non-admin gets `/errors/forbidden` from all of them.
- *
- * Wire types mirror the Rust views in `backend/.../http/admin.rs` one-for-one.
- * Failures arrive as RFC 9457 problem+json and surface as `ProblemError`.
+ * The admin API and dashboard reads. Every call is admin-gated server-side: a non-admin gets
+ * `/errors/forbidden` from all of them. Wire types mirror the Rust views in
+ * `backend/.../http/admin.rs` one-for-one.
  */
 
-import { throwProblem } from "../auth/authApi";
+import { requestJson, requestNothing } from "../../api/client";
 
 /** One unresolved abuse report (the Rust `AbuseReportView`). */
 export interface AbuseReport {
@@ -102,22 +99,12 @@ function adminUrl(path: string, params: Record<string, string | undefined>) {
 
 /** GETs an admin endpoint, throwing the problem slug on any failure. */
 async function readAdmin<T>(url: string): Promise<T> {
-  const response = await fetch(url, { credentials: "same-origin" });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as T;
+  return requestJson(url);
 }
 
 /** POSTs a body-less admin action, throwing the problem slug on any failure. */
 async function postAdmin(url: string): Promise<void> {
-  const response = await fetch(url, {
-    method: "POST",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(url, { method: "POST" });
 }
 
 /**

@@ -5,39 +5,28 @@
 //! disable/reenable with session revoke. Assert the recorded ROWS and
 //! decisions, never message prose.
 
-use netroll_adapters::pg::abuse_reports::{AbuseReportRepo, ResolveOutcome};
-use netroll_adapters::pg::accounts::{AccountRepo, DisableOutcome, ReenableOutcome};
-use netroll_adapters::pg::audit_log::{AuditEntry, AuditLogRepo};
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
+use netroll_adapters::pg::abuse_reports::AbuseReportRepo;
+use netroll_adapters::pg::accounts::AccountRepo;
+use netroll_adapters::pg::audit_log::AuditLogRepo;
 use netroll_adapters::pg::sessions::SessionRepo;
 use netroll_domain::admin::PageCursor;
+use netroll_domain::audit::AuditEntry;
+use netroll_domain::ports::identity::{DisableOutcome, ReenableOutcome};
+use netroll_domain::ports::moderation::ResolveOutcome;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-    (container, pool)
+    (database, pool)
 }
 
 async fn seed_account(pool: &PgPool, email: &str) -> Uuid {
@@ -65,7 +54,7 @@ async fn live_session_count(pool: &PgPool, account_id: Uuid) -> i64 {
 
 #[tokio::test]
 async fn a_recorded_report_round_trips_and_resolve_clears_it_from_the_queue() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let reports = AbuseReportRepo::new(pool.clone());
     let admin = seed_account(&pool, "admin@example.com").await;
 
@@ -117,7 +106,7 @@ async fn a_recorded_report_round_trips_and_resolve_clears_it_from_the_queue() {
 
 #[tokio::test]
 async fn resolving_a_missing_report_is_row_not_found() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let reports = AbuseReportRepo::new(pool.clone());
     let admin = seed_account(&pool, "admin@example.com").await;
     let missing = reports.resolve(Uuid::now_v7(), admin, 1_000).await;
@@ -126,7 +115,7 @@ async fn resolving_a_missing_report_is_row_not_found() {
 
 #[tokio::test]
 async fn a_report_records_without_optional_contact_or_context() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let reports = AbuseReportRepo::new(pool.clone());
     reports
         .record("anonymous report", None, None, 5_000)
@@ -146,7 +135,7 @@ async fn a_report_records_without_optional_contact_or_context() {
 
 #[tokio::test]
 async fn an_appended_entry_stores_exactly_actor_action_target_and_time() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "admin@example.com").await;
     let target = Uuid::now_v7();
@@ -187,7 +176,7 @@ async fn an_appended_entry_stores_exactly_actor_action_target_and_time() {
 
 #[tokio::test]
 async fn since_windows_the_audit_log_by_time() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "admin@example.com").await;
     let entry = |action: &str| AuditEntry {
@@ -222,7 +211,7 @@ async fn since_page_is_bounded_and_pages_the_whole_window() {
     // The windowed read must be bounded like every other admin read, AND the
     // bound must not cost completeness: walking the cursor has to reach every
     // in-window row exactly once and never reach outside the window.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "admin@example.com").await;
 
@@ -273,7 +262,7 @@ async fn since_page_is_bounded_and_pages_the_whole_window() {
 async fn a_paged_read_serves_at_most_its_limit_and_says_more_remain() {
     // The bound is only honest if the caller can tell, from the returned value
     // alone, that it was truncated. `next` is that signal.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let reports = AbuseReportRepo::new(pool.clone());
     let actor = seed_account(&pool, "admin@example.com").await;
@@ -309,7 +298,7 @@ async fn a_paged_read_serves_at_most_its_limit_and_says_more_remain() {
 
 #[tokio::test]
 async fn disabling_revokes_live_sessions_and_blocks_the_account_until_reenabled() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let accounts = AccountRepo::new(pool.clone());
     let sessions = SessionRepo::new(pool.clone());
     let account = seed_account(&pool, "abuser@example.com").await;
@@ -363,7 +352,7 @@ async fn disabling_revokes_live_sessions_and_blocks_the_account_until_reenabled(
 
 #[tokio::test]
 async fn disable_does_not_set_deleted_at_and_a_reenabled_account_is_not_pending() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let accounts = AccountRepo::new(pool.clone());
     let account = seed_account(&pool, "sep@example.com").await;
 
@@ -385,7 +374,7 @@ async fn disable_does_not_set_deleted_at_and_a_reenabled_account_is_not_pending(
 
 #[tokio::test]
 async fn disabling_or_reenabling_a_missing_account_is_row_not_found() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let accounts = AccountRepo::new(pool.clone());
     assert!(matches!(
         accounts.disable(Uuid::now_v7(), 1_000, None).await,
@@ -403,7 +392,7 @@ async fn disabling_or_reenabling_a_missing_account_is_row_not_found() {
 async fn paging_the_report_queue_walks_every_row_exactly_once() {
     // The queue is oldest-first, so a page boundary that skipped or repeated a
     // row would hide a report from review or make it look like two.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let reports = AbuseReportRepo::new(pool.clone());
 
     // Two reports share a millisecond: the id tiebreak is what keeps the keyset
@@ -452,7 +441,7 @@ async fn paging_the_report_queue_walks_every_row_exactly_once() {
 async fn the_final_report_page_reports_no_further_cursor() {
     // A cursor on the last page would make the dashboard offer a "load more"
     // that returns nothing.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let reports = AbuseReportRepo::new(pool.clone());
     reports
         .record("only report", None, None, 1_000)
@@ -470,7 +459,7 @@ async fn the_final_report_page_reports_no_further_cursor() {
 #[tokio::test]
 async fn a_resolved_report_never_appears_in_a_page() {
     // Paging must apply the same unresolved filter as the unpaged read.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let reports = AbuseReportRepo::new(pool.clone());
     let admin = seed_account(&pool, "admin@example.com").await;
     let first = reports
@@ -501,7 +490,7 @@ async fn paging_the_audit_log_walks_every_row_exactly_once_newest_first() {
     // later 3_000 row and page 2 must resume at the earlier one. A
     // timestamp-only cursor (`occurred_at < $1`) excludes every 3_000 row there
     // and drops it, so this seed is what makes the `id` tiebreak observable.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "admin@example.com").await;
 
@@ -586,7 +575,7 @@ async fn append_ctx(
 
 #[tokio::test]
 async fn filtering_by_actor_returns_only_that_actors_rows() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let alice = seed_account(&pool, "alice@example.com").await;
     let bob = seed_account(&pool, "bob@example.com").await;
@@ -605,7 +594,7 @@ async fn filtering_by_actor_returns_only_that_actors_rows() {
 
 #[tokio::test]
 async fn filtering_by_object_reaches_a_row_through_its_target() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let admin = seed_account(&pool, "admin@example.com").await;
     let victim = seed_account(&pool, "victim@example.com").await;
@@ -638,7 +627,7 @@ async fn filtering_by_a_session_reaches_a_role_grant_whose_target_is_the_account
     // session — so a naive `target_id = $1` filter answers "what happened in
     // this session?" by silently omitting every role change. The context column
     // is what closes that hole.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let granter = seed_account(&pool, "ncs@example.com").await;
     let grantee = seed_account(&pool, "logger@example.com").await;
@@ -682,7 +671,7 @@ async fn filtering_by_a_session_reaches_a_role_grant_whose_target_is_the_account
 async fn filtering_by_a_net_reaches_events_of_its_sessions() {
     // "Who acted on this net?" must not require the admin to already know every
     // session id under it.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "owner@example.com").await;
     let definition = Uuid::now_v7();
@@ -735,7 +724,7 @@ async fn a_row_matching_both_union_branches_is_returned_once() {
     // `net-created` has target_id == context_definition_id, so it satisfies both
     // UNION ALL branches. Without the `IS DISTINCT FROM` dedup guard it would be
     // listed twice and inflate every count an admin reads.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "owner@example.com").await;
     let definition = Uuid::now_v7();
@@ -762,7 +751,7 @@ async fn a_row_matching_both_union_branches_is_returned_once() {
 async fn filters_compose_and_page_without_gap_or_repeat() {
     // The cursor must stay total under a filter: a page boundary that dropped or
     // repeated a row would misreport an investigation.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "owner@example.com").await;
     let other = seed_account(&pool, "other@example.com").await;
@@ -823,7 +812,7 @@ async fn filters_compose_and_page_without_gap_or_repeat() {
 async fn an_unfiltered_call_matches_the_plain_paged_read() {
     // The filtered query with all filters absent must be a drop-in for
     // `list_page` — otherwise the review surface's default view changes shape.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "admin@example.com").await;
     for at in [1_000_u64, 2_000, 3_000] {
@@ -848,7 +837,7 @@ async fn audit_timestamps_carry_no_sub_millisecond_component() {
     // because `append` writes `utc_from_millis`. If anything ever wrote
     // microsecond precision, the cursor would truncate down and silently drop
     // every row inside the truncated interval at a page boundary. Pin it.
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let audit = AuditLogRepo::new(pool.clone());
     let actor = seed_account(&pool, "admin@example.com").await;
     append_ctx(

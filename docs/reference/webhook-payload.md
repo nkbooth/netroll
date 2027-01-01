@@ -3,7 +3,7 @@ title: "Webhook payload"
 description: "The on-close webhook contract — request headers, the HMAC signature, the JSON payload fields, and a full worked example."
 docType: "reference"
 audience: ["operator", "contributor"]
-lastVerified: "2026-09-04"
+lastVerified: "2026-10-17"
 ---
 
 # Webhook payload
@@ -59,7 +59,7 @@ Keys are camelCase. Optional fields are **omitted entirely** when absent — the
 | `closedAt` | timestamp | No | Omitted if the close instant is unknown. |
 | `durationSeconds` | integer | No | Whole seconds between `startedAt` and `closedAt`. Omitted unless both are present. Never negative. |
 | `participantCount` | integer | Yes | Roster length. |
-| `roster` | array | Yes | One object per station, in the session's final roster order. That is check-in order unless net control reordered the roster or ran the worked-sink ordering mode, in which case it is the order the session ended in. Each entry's `checkedInAt` still recovers check-in order. Empty for a session with no check-ins. |
+| `roster` | array | Yes | One object per station, in the session's final roster order. That is check-in order unless net control arranged it or reordered it by precedence. Worked-sink does not change it. A session recorded under worked-sink before 2026-10-18 ends in the order it recorded. Each entry's `checkedInAt` still recovers check-in order. Empty for a session with no check-ins. |
 
 ### Connection fields
 
@@ -104,7 +104,8 @@ EchoLink connection, `node` is `null` on an HF one. Key on `kind`, not on which 
 | `staying` | enum | Yes | `staying-for-comments` or `in-and-out`. |
 | `precedence` | enum | Yes | `routine`, `priority`, or `emergency`. |
 | `traffic` | integer | No | Traffic pieces held. Omitted when none. |
-| `worked` | boolean | Yes | Whether net control has worked this station. |
+| `worked` | boolean | Yes | Whether net control worked this station in any round of the roll call. |
+| `outcomes` | array | No | **The station's outcome in each round it was called**, ordered by round, including the round in progress when the session closed. Each item is `{"round": …, "outcome": …, "attempts": …}`: `round` is an integer from 1, `outcome` is `worked` or `no-answer`, and `attempts` is how many times the station was called without an answer that round (`0` on `worked`). A round the station was not called in has no item, so round numbers can skip. Omitted when the station was never called in any round. `worked` is `true` exactly when some item is `worked`. |
 | `notes` | string | No | The **staff** note on the entry — free text, private to the logging team on every NetRoll surface. The key is unchanged; only its meaning narrowed when the field split. |
 | `publicNote` | string | No | The **public** note on the entry — free text shown to everyone watching the live page. Additive; omitted when none. |
 | `via` | object | No | **Which way in this station arrived on.** A `kind`-discriminated object, never two nullable keys: `{"kind":"connection","connectionId":"…"}` names one of the `connections` above by its stable id, and `{"kind":"unlisted","text":"…"}` carries the operator's own words for a way the net does not list. Omitted when nobody recorded one — which is a **different fact** from "arrived on the net's first connection", and NetRoll never substitutes one for the other. |
@@ -138,6 +139,12 @@ announcement and no version bump of this contract.
 > is byte-identical to one sent before the field existed. Nothing was removed and
 > nothing changed shape. Note that it is a **separate fact** from `via`, which
 > continues to record only how the traffic travelled.
+
+> **Added 2026-10-17:** each roster entry may now carry `outcomes` — the
+> station's outcome in each round of the roll call. It is omitted for a station
+> never called, so that station's entry is byte-identical to one sent before the
+> field existed. Nothing was removed and nothing changed shape; `worked` still
+> answers whether the station was worked in any round.
 
 > **Changed 2026-09-04:** the **value** of `viaLabel` changed for a station
 > worked before a mid-session frequency move. No key was added or removed and
@@ -262,6 +269,7 @@ body:
       "staying": "staying-for-comments",
       "precedence": "routine",
       "worked": true,
+      "outcomes": [{ "round": 1, "outcome": "worked", "attempts": 0 }],
       "checkedInAt": "2026-08-09T18:01:12+00:00"
     },
     {
@@ -276,6 +284,10 @@ body:
       "precedence": "priority",
       "traffic": 2,
       "worked": true,
+      "outcomes": [
+        { "round": 1, "outcome": "no-answer", "attempts": 1 },
+        { "round": 2, "outcome": "worked", "attempts": 0 }
+      ],
       "notes": "Two pieces for Hartford",
       "publicNote": "Relaying for W1BBB",
       "via": { "kind": "connection", "connectionId": "0192f4a1-0000-7000-8000-00000000c001" },
@@ -296,8 +308,9 @@ body:
 }
 ```
 
-The first entry is self-service, so it carries no `enteringOperator`. The third shows the
-minimal shape: every optional field absent.
+The first entry is self-service, so it carries no `enteringOperator`. The second did not answer
+in round 1 and was worked in round 2. The third shows the minimal shape: every optional field
+absent, including `outcomes`, because net control never called it.
 
 The signature above is illustrative. Verify by recomputing the HMAC over the body you received.
 

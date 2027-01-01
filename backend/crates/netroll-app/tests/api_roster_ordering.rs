@@ -2,284 +2,18 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for the precedence-set edit path and the NCS
 //! roster-reorder command: real router, real Postgres
-//! (testcontainers), capturing fake mailer. Asserts status codes, problem+json
+//! (a database of its own), capturing fake mailer. Asserts status codes, problem+json
 //! `type` slugs, and folded roster order/precedence — never message prose
 //! (house TDD rule).
 
-use std::sync::Arc;
-use std::sync::Mutex;
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
-
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let cookie = sign_in_consent(app, email).await;
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
-async fn sign_in_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    cookie
-}
-
-fn full_definition_json() -> Value {
-    json!({
-        "title": "Sunday Traffic Net",
-        "connections": [
-            { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-        ],
-        "netCategory": "traffic",
-        "netType": "open"
-    })
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(full_definition_json()),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("definition id").to_owned()
-}
-
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("session id").to_owned()
-}
-
-async fn grant(app: &TestApp, cookie: &str, session_id: &str, callsign: &str, role: &str) {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        &format!("/api/net-sessions/{session_id}/roles"),
-        Some(json!({ "callsign": callsign, "role": role })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "grant {role} should succeed");
-}
-
-/// Adds a callsign-only check-in and returns its `checkInId`.
-async fn add_check_in(app: &TestApp, cookie: &str, session_id: &str, callsign: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        &format!("/api/net-sessions/{session_id}/check-ins"),
-        Some(json!({ "callsign": callsign })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["roster"]
-        .as_array()
-        .expect("roster")
-        .iter()
-        .find(|e| e["callsign"] == callsign)
-        .expect("the added row")["checkInId"]
-        .as_str()
-        .expect("checkInId")
-        .to_owned()
-}
+use support::accounts::{sign_in_consent, sign_in_consent_callsign};
+use support::app::{TestApp, test_app};
+use support::http::send_json;
+use support::nets::{add_check_in, create_net, grant, start_session};
 
 fn roster_order(summary: &Value) -> Vec<String> {
     summary["roster"]
@@ -288,6 +22,19 @@ fn roster_order(summary: &Value) -> Vec<String> {
         .iter()
         .map(|e| e["callsign"].as_str().expect("callsign").to_owned())
         .collect()
+}
+
+async fn public_snapshot(app: &TestApp, session_id: &str) -> Value {
+    let (status, public) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}/live"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    public
 }
 
 // --- Precedence via the edit path -------------------------------------------
@@ -656,7 +403,7 @@ async fn the_public_snapshot_after_a_reorder_shows_the_new_order_and_the_precede
     );
     // STILL TRUE: four fields moved onto the public roster
     // entry, and every roster-entry field outside `PublicRosterEntry`'s carried
-    // key set (enumerated in its doc, `http/net_sessions.rs`) did not — those
+    // key set (enumerated in its doc, `http/net_sessions/views.rs`) did not — those
     // are `build_public_view`'s `_`-bound destructure arms, and how many there
     // are is asserted by
     // `roster_projection_sites.rs`'s `GUARDED` register rather than stated here
@@ -742,9 +489,10 @@ async fn the_ncs_enables_worked_sink_and_the_folded_summary_reports_it() {
 }
 
 #[tokio::test]
-async fn a_worked_station_sinks_in_the_shared_order_without_a_second_command() {
-    // The mode is PERSISTENT. Working A then B then C sinks each station as
-    // it happens, with no further operator action.
+async fn a_worked_station_sinks_in_the_public_view_without_a_second_command() {
+    // The mode is PERSISTENT: working A then B then C sinks each station in the
+    // public view as it happens, while the owner snapshot keeps the base order
+    // the console's reducer folds.
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let (session_id, ids) = seed_mixed_precedence(&app, &owner).await;
@@ -755,14 +503,21 @@ async fn a_worked_station_sinks_in_the_shared_order_without_a_second_command() {
     assert_eq!(status, StatusCode::OK);
     let (status, summary) = set_worked(&app, &owner, &session_id, Some(&ids[1])).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(roster_order(&summary), vec!["W1BBB", "W1CCC", "W1AAA"]);
+    assert_eq!(roster_order(&summary), vec!["W1AAA", "W1BBB", "W1CCC"]);
+    assert_eq!(
+        roster_order(&public_snapshot(&app, &session_id).await),
+        vec!["W1BBB", "W1CCC", "W1AAA"]
+    );
 
-    // Working C sinks B too. The worked group keeps the relative order it HELD,
-    // which after the first sink is B-above-A — the stable partition preserves
-    // whatever it is handed rather than imposing a worked-at ordering.
+    // Working C sinks B too. The worked group keeps base order (A above B): the
+    // view partitions the base, never a worked-at ordering.
     let (status, summary) = set_worked(&app, &owner, &session_id, Some(&ids[2])).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(roster_order(&summary), vec!["W1CCC", "W1BBB", "W1AAA"]);
+    assert_eq!(roster_order(&summary), vec!["W1AAA", "W1BBB", "W1CCC"]);
+    assert_eq!(
+        roster_order(&public_snapshot(&app, &session_id).await),
+        vec!["W1CCC", "W1AAA", "W1BBB"]
+    );
 }
 
 #[tokio::test]
@@ -791,12 +546,16 @@ async fn the_mode_survives_the_operator_who_set_it_and_binds_the_next_one() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(seen_by_ncs["rosterOrderMode"], "worked-sink");
 
-    // And their worked-station calls sink, with no mode command of their own.
+    // And their worked-station calls sink in the view, with no mode command of
+    // their own.
     let (status, _) = set_worked(&app, &ncs, &session_id, Some(&ids[0])).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, summary) = set_worked(&app, &ncs, &session_id, Some(&ids[1])).await;
+    let (status, _) = set_worked(&app, &ncs, &session_id, Some(&ids[1])).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(roster_order(&summary), vec!["W1BBB", "W1CCC", "W1AAA"]);
+    assert_eq!(
+        roster_order(&public_snapshot(&app, &session_id).await),
+        vec!["W1BBB", "W1CCC", "W1AAA"]
+    );
 }
 
 #[tokio::test]
@@ -899,8 +658,8 @@ async fn an_unknown_roster_order_mode_is_400() {
 
 #[tokio::test]
 async fn a_check_in_arriving_under_worked_sink_lands_above_the_worked_block() {
-    // The most frequent trigger: the fold appends a new check-in at the END,
-    // which is BELOW the worked block — the command boundary must re-sink it.
+    // The most frequent trigger: a new check-in joins the END of the base
+    // order, and the view lists it above the worked block.
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let (session_id, ids) = seed_mixed_precedence(&app, &owner).await;
@@ -923,15 +682,20 @@ async fn a_check_in_arriving_under_worked_sink_lands_above_the_worked_block() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         roster_order(&summary),
+        vec!["W1AAA", "W1BBB", "W1CCC", "W1DDD"]
+    );
+    assert_eq!(
+        roster_order(&public_snapshot(&app, &session_id).await),
         vec!["W1BBB", "W1CCC", "W1DDD", "W1AAA"]
     );
 }
 
 #[tokio::test]
 async fn the_public_snapshot_after_a_sink_shows_the_new_order_and_the_precedence() {
-    // The order is SHARED — an account-less viewer sees exactly
-    // the order the operator console does. That assertion is UNTOUCHED below.
-    // The precedence labels cross with the order they produced.
+    // The public snapshot serves the worked-sink view, because the public wire
+    // carries no outcome to compute it from; the owner snapshot keeps the base
+    // order, and the console applies the view itself. The precedence labels
+    // cross with the order they produced.
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let (session_id, ids) = seed_mixed_precedence(&app, &owner).await;
@@ -951,7 +715,7 @@ async fn the_public_snapshot_after_a_sink_shows_the_new_order_and_the_precedence
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(roster_order(&public), roster_order(&staff));
+    assert_eq!(roster_order(&staff), vec!["W1AAA", "W1BBB", "W1CCC"]);
     assert_eq!(roster_order(&public), vec!["W1BBB", "W1CCC", "W1AAA"]);
     for entry in public["roster"].as_array().expect("roster") {
         let obj = entry.as_object().expect("entry object");
@@ -964,8 +728,7 @@ async fn the_public_snapshot_after_a_sink_shows_the_new_order_and_the_precedence
         assert!(!obj.contains_key("notes"), "still no STAFF note");
     }
     // This assertion used to pin that the public view gains no ordering-mode
-    // field. The public page's your-turn selector now
-    // needs to know which ordering is in force, and the mode names an order the
+    // field. It now carries the ordering in force, which names an order the
     // viewer can already see — the roster above arrived in it.
     assert_eq!(
         public["rosterOrderMode"], "worked-sink",

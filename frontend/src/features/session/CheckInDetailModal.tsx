@@ -8,32 +8,44 @@ import type { StoreApi } from "zustand/vanilla";
 import { messageForProblem } from "../../errors/problemMessages";
 import { ProblemError } from "../auth/authApi";
 import type { Problem } from "../auth/authApi";
+import { canViewerDo } from "./capabilities";
 import type { ViewerRole } from "./capabilities";
+import type { CorrectableField } from "./magicBarActions";
 import { ModerationControls } from "./ModerationControls";
 import {
   acquireLock as acquireLockApi,
+  getSession as getSessionApi,
   releaseLock as releaseLockApi,
   removeCheckIn as removeCheckInApi,
   updateCheckIn as updateCheckInApi,
 } from "./sessionApi";
+import type { EditCheckInOptions } from "./sessionApi";
 import { reportShapeForMode } from "./signalReport";
 import { ViaPicker, sendableVia } from "./ViaPicker";
 import type { ViaWire } from "../nets/connectionPresentation";
 import type { DisplayRosterEntry, SessionStore } from "./sessionStore";
 import type { Precedence, StayingStatus } from "./sessionWire";
 import { tokens } from "../../ui/tokens/tokens";
+import type { ChannelLine } from "./alertQueue";
+import { LiveChannelRegion } from "./LiveChannelRegion";
 
 /**
  * The check-in detail modal — the exception-path edit
  * surface for correcting a logged check-in. Opening it acquires the soft-lock
  * (broadcasting "X is editing…" to other consoles); a client heartbeat renews
  * the lease while open; Save commits the full editable field set with the
- * optimistic-concurrency `expectedVersion`; Cancel/Esc/unload release the lease
+ * optimistic-concurrency `expectedVersion` pinned to the version the form was
+ * seeded from, re-basing untouched fields when the row changes under it (a
+ * late callbook fill, another operator's edit) and after a refused save;
+ * Cancel/Esc/unload release the lease
  * best-effort. Max 580px, 14px radius, surface-2 header, theme-split backdrop,
  * focus-trapped, Esc-dismissable, one level deep. All network
  * collaborators and the heartbeat scheduler are injectable for deterministic
  * unit tests.
  */
+
+/** The read-only line naming the operator who logged a staff-entered check-in. */
+export const LOGGED_BY_LABEL = "Logged by";
 
 /** The heartbeat cadence — well inside the ~15s server TTL so an open modal
  * never lets its lease lapse. */
@@ -52,6 +64,7 @@ export interface CheckInDetailModalDeps {
   releaseLock?: typeof releaseLockApi;
   updateCheckIn?: typeof updateCheckInApi;
   removeCheckIn?: typeof removeCheckInApi;
+  getSession?: typeof getSessionApi;
   scheduleHeartbeat?: ScheduleHeartbeat;
 }
 
@@ -68,7 +81,11 @@ export interface CheckInDetailModalProps {
   readonly viewerRole?: ViewerRole | null;
   /** Closes the modal (the parent drops it from the tree). */
   readonly onClose: () => void;
+  /** The field to open at (the magic bar's Correct a field…); absent, the callsign. */
+  readonly initialField?: CorrectableField;
   readonly deps?: CheckInDetailModalDeps;
+  /** The page's alert line: while open, this dialog carries channel 4, not the page it hides. */
+  readonly alertLine?: ChannelLine;
 }
 
 const backdropStyle: CSSProperties = {
@@ -84,14 +101,26 @@ const backdropStyle: CSSProperties = {
   zIndex: 1000,
 };
 
+// Bounded by the backdrop's padded box, with only the fields scrolling, so on a
+// viewport shorter than the dialog the footer and moderation stay reachable.
 const dialogStyle: CSSProperties = {
   width: "100%",
   maxWidth: "580px",
+  maxHeight: "100%",
+  display: "flex",
+  flexDirection: "column",
   background: "var(--surface)",
   color: "var(--text)",
   borderRadius: "var(--rounded-modal)",
   border: "1px solid var(--border)",
   overflow: "hidden",
+};
+
+const formStyle: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  flex: "1 1 auto",
+  minHeight: 0,
 };
 
 const headerStyle: CSSProperties = {
@@ -128,6 +157,16 @@ const bodyStyleTwoColumn: CSSProperties = {
   gridTemplateColumns: "repeat(2, 1fr)",
   gap: "var(--space-3)",
   padding: "var(--space-4)",
+  flex: "1 1 auto",
+  minHeight: 0,
+  overflowY: "auto",
+};
+
+const loggedByStyle: CSSProperties = {
+  gridColumn: "1 / -1",
+  margin: 0,
+  fontSize: tokens.typography.meta.fontSize,
+  color: "var(--text-muted)",
 };
 
 const bodyStyleOneColumn: CSSProperties = {
@@ -142,17 +181,15 @@ const fieldStyle: CSSProperties = {
 };
 
 const labelStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
+  fontSize: tokens.typography.label.fontSize,
   color: "var(--text-muted)",
-  textTransform: "uppercase",
-  letterSpacing: "0.04em",
 };
 
 const inputStyle: CSSProperties = {
   padding: "var(--space-1) var(--space-2)",
   background: "var(--surface-2)",
   color: "var(--text)",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--control-border)",
   borderRadius: "var(--rounded-md)",
   font: "inherit",
 };
@@ -197,7 +234,7 @@ const errorStyle: CSSProperties = { color: "var(--sync-text)", margin: 0, gridCo
 
 const toggleGroupStyle: CSSProperties = {
   display: "inline-flex",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--control-border)",
   borderRadius: "var(--rounded-md)",
   overflow: "hidden",
 };
@@ -209,16 +246,55 @@ function segmentStyle(selected: boolean): CSSProperties {
     color: selected ? "var(--on-accent)" : "var(--text)",
     border: "none",
     font: "inherit",
-    fontSize: tokens.typography.labelCaps.fontSize,
+    fontSize: tokens.typography.label.fontSize,
     fontWeight: 700,
     cursor: "pointer",
   };
 }
 
+// The trap's stops are the Tab order's: a roving group's unselected chips carry
+// `tabindex="-1"` and are reached by its arrow keys, not by Tab.
 const FOCUSABLE =
-  'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 /** The check-in detail modal component. */
+/** The row fields the form edits, under the form's own field names. */
+type EditableRow = Pick<
+  DisplayRosterEntry,
+  | "callsign"
+  | "name"
+  | "location"
+  | "grid"
+  | "signalReport"
+  | "staying"
+  | "precedence"
+  | "traffic"
+  | "notes"
+  | "publicNote"
+  | "via"
+  | "relayedBy"
+>;
+
+// Comparable per field, so a re-base can tell which server values moved.
+const editableValues = (row: EditableRow): Readonly<Record<string, string>> => ({
+  callsign: row.callsign,
+  name: row.name ?? "",
+  location: row.location ?? "",
+  grid: row.grid ?? "",
+  report: row.signalReport ?? "",
+  staying: row.staying,
+  precedence: row.precedence,
+  traffic: row.traffic === null ? "" : String(row.traffic),
+  notes: row.notes ?? "",
+  publicNote: row.publicNote ?? "",
+  via: JSON.stringify(row.via),
+  relayedBy: row.relayedBy ?? "",
+});
+
+// The refusal a live re-base raises itself: the same edit conflict a refused
+// save reports, because the next save would otherwise pass over it.
+const ROW_CHANGED_UNDER_EDIT: Problem = { type: "/errors/stale-version", status: 409 };
+
 export function CheckInDetailModal({
   sessionId,
   entry,
@@ -226,15 +302,21 @@ export function CheckInDetailModal({
   mode,
   viewerRole = null,
   onClose,
+  initialField,
+  alertLine,
   deps = {},
 }: CheckInDetailModalProps): ReactElement {
   const acquireLock = deps.acquireLock ?? acquireLockApi;
   const releaseLock = deps.releaseLock ?? releaseLockApi;
   const updateCheckIn = deps.updateCheckIn ?? updateCheckInApi;
   const removeCheckIn = deps.removeCheckIn ?? removeCheckInApi;
+  const getSession = deps.getSession ?? getSessionApi;
   const scheduleHeartbeat = deps.scheduleHeartbeat ?? defaultScheduleHeartbeat;
 
   const checkInId = entry.key;
+  // A Relay logs check-ins but does not edit them: from the phone's Details it
+  // gets the sheet, the three fields the phone bar cannot take at check-in.
+  const sheet = canViewerDo(viewerRole, "log-check-in") && !canViewerDo(viewerRole, "edit-check-in");
   const [callsign, setCallsign] = useState(entry.callsign);
   const [name, setName] = useState(entry.name ?? "");
   const [location, setLocation] = useState(entry.location ?? "");
@@ -262,6 +344,25 @@ export function CheckInDetailModal({
   // rewrite a value this operator never looked at.
   const [relayedBy, setRelayedBy] = useState(entry.relayedBy ?? "");
   const [relayedByDirty, setRelayedByDirty] = useState(false);
+  // The version this form was seeded from, which Save sends as
+  // `expectedVersion`. NOT the live prop: the parent rebuilds `entry` on every
+  // fold, so a late callbook fill would move the prop's version under a form
+  // seeded before the fill, the server's check would pass, and the empty
+  // boxes would wipe what the fill wrote. The base moves only when the form
+  // re-bases below.
+  const [baseVersion, setBaseVersion] = useState(entry.version);
+  // The server's values at that base, to tell a fold that moved a field the
+  // operator typed into from one that only re-seeds untouched fields.
+  const baseValues = useRef(editableValues(entry));
+  // The fields the operator has typed into. A re-base leaves them alone, even
+  // when the server now holds the same text: typed is typed.
+  const dirty = useRef<Set<string>>(new Set());
+  const touch = (field: string): void => {
+    dirty.current.add(field);
+  };
+  // Set when a refused save re-based the form, so the alert can say the
+  // untouched fields were refreshed rather than only that the entry changed.
+  const [rebasedAfterConflict, setRebasedAfterConflict] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<Problem | undefined | null>(null);
   // Set when a `lock-held` 409 is seen — on the initial acquire OR a later
@@ -269,10 +370,23 @@ export function CheckInDetailModal({
   // Disables Save/Remove so the operator isn't left filling out a form that
   // can only ever be refused.
   const [lockHeld, setLockHeld] = useState(false);
+  // Whether the problem on show is one a lock acquire raised: a later successful
+  // renewal clears only that one, never a save's or a remove's that replaced it.
+  const lockRaisedProblemRef = useRef(false);
+  const showProblem = useCallback((next: Problem | undefined | null): void => {
+    lockRaisedProblemRef.current = false;
+    setProblem(next);
+  }, []);
   const reportShape = reportShapeForMode(mode);
   // Resolved at RENDER against the session's own connections, never from the
   // row's frozen label — a mid-net QSY re-labels what the operator is editing.
   const connections = useStore(store, (state) => state.session.connections);
+  // The form's own row as the store folds it. Read from the store rather than
+  // the prop so a live delta and a refetch after a refused save re-base
+  // through the one path; a change to any other row is invisible here.
+  const liveRow = useStore(store, (state) =>
+    state.session.roster.find((row) => row.checkInId === checkInId),
+  );
   const columns = useModalColumns();
   const dialogRef = useRef<HTMLDivElement>(null);
   const firstFieldRef = useRef<HTMLInputElement>(null);
@@ -311,19 +425,31 @@ export function CheckInDetailModal({
       if (!active) {
         return;
       }
+      lockRaisedProblemRef.current = true;
       setProblem(error instanceof ProblemError ? error.problem : undefined);
       if (error instanceof ProblemError && error.problem.type === "/errors/lock-held") {
         setLockHeld(true);
       }
     };
-    void acquireLock(sessionId, checkInId).catch(onAcquireFailure);
+    // Holding the lease again ends any hold, and the alert a lock acquire raised.
+    const onAcquired = (): void => {
+      if (!active) {
+        return;
+      }
+      setLockHeld(false);
+      if (lockRaisedProblemRef.current) {
+        lockRaisedProblemRef.current = false;
+        setProblem(null);
+      }
+    };
+    void acquireLock(sessionId, checkInId).then(onAcquired, onAcquireFailure);
     const cancel = scheduleHeartbeat(() => {
       // A renewal can fail too — e.g. a throttled tab misses enough
       // heartbeats that another operator's acquire wins the lapsed lease.
       // Surface it the same way as the initial failure rather than swallowing
       // it silently, so the operator isn't left editing a form that can only
       // be refused on Save.
-      void acquireLock(sessionId, checkInId).catch(onAcquireFailure);
+      void acquireLock(sessionId, checkInId).then(onAcquired, onAcquireFailure);
     }, HEARTBEAT_MS);
     window.addEventListener("pagehide", release);
     return () => {
@@ -334,10 +460,57 @@ export function CheckInDetailModal({
     };
   }, [acquireLock, scheduleHeartbeat, sessionId, checkInId, release]);
 
-  // Autofocus the first field on open.
+  // Autofocus the requested field on open, else the first.
   useEffect(() => {
-    firstFieldRef.current?.focus();
+    const requested =
+      initialField === undefined
+        ? null
+        : (dialogRef.current?.querySelector<HTMLElement>(`[data-field="${initialField}"]`) ?? null);
+    // The sheet has no callsign field: its first stop in reading order is Way in's.
+    const sheetFirst = dialogRef.current?.querySelector<HTMLElement>(FOCUSABLE) ?? null;
+    (requested ?? firstFieldRef.current ?? sheetFirst)?.focus();
+    // Only the field asked for at open counts; a later prop change is not a reopen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Re-base when the row changed under the open form: every field the
+  // operator has not typed into re-seeds from the row, and the base moves to
+  // its version. Not announced: a late fill is never read out. The version is
+  // the trigger because every change to a row's editable fields bumps it.
+  useEffect(() => {
+    if (liveRow === undefined || liveRow.version === baseVersion) {
+      return;
+    }
+    const untouched = (field: string): boolean =>
+      field === "via"
+        ? !viaDirty
+        : field === "relayedBy"
+          ? !relayedByDirty
+          : !dirty.current.has(field);
+    const before = baseValues.current;
+    const after = editableValues(liveRow);
+    const collided = Object.keys(after).some(
+      (field) => !untouched(field) && after[field] !== before[field],
+    );
+    if (untouched("callsign")) setCallsign(liveRow.callsign);
+    if (untouched("name")) setName(liveRow.name ?? "");
+    if (untouched("location")) setLocation(liveRow.location ?? "");
+    if (untouched("grid")) setGrid(liveRow.grid ?? "");
+    if (untouched("report")) setReport(liveRow.signalReport ?? "");
+    if (untouched("staying")) setStaying(liveRow.staying);
+    if (untouched("precedence")) setPrecedence(liveRow.precedence);
+    if (untouched("traffic")) setTraffic(liveRow.traffic === null ? "" : String(liveRow.traffic));
+    if (untouched("notes")) setNotes(liveRow.notes ?? "");
+    if (untouched("publicNote")) setPublicNote(liveRow.publicNote ?? "");
+    if (untouched("via")) setVia(liveRow.via);
+    if (untouched("relayedBy")) setRelayedBy(liveRow.relayedBy ?? "");
+    baseValues.current = after;
+    setBaseVersion(liveRow.version);
+    if (collided) {
+      showProblem(ROW_CHANGED_UNDER_EDIT);
+      setRebasedAfterConflict(true);
+    }
+  }, [liveRow, baseVersion, viaDirty, relayedByDirty, showProblem]);
 
   const close = useCallback(() => {
     // Explicit best-effort release on close/Esc/Cancel; the unmount
@@ -382,15 +555,26 @@ export function CheckInDetailModal({
     return trimmed === "" ? null : trimmed;
   };
 
+  // The server refuses any other field with a value from a Relay, and keeps the
+  // callsign it holds; the tri-state keys follow the full body's rule.
+  const sheetBody = (): EditCheckInOptions => ({
+    callsign: callsign.trim(),
+    staying,
+    ...(viaDirty ? { via: sendableVia(via, connections) ?? null } : {}),
+    ...(relayedByDirty ? { relayedBy: trimmedOrNull(relayedBy) } : {}),
+    expectedVersion: baseVersion,
+  });
+
   const onSave = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
     if (busy || lockHeld) {
       return;
     }
     setBusy(true);
-    setProblem(null);
+    showProblem(null);
+    setRebasedAfterConflict(false);
     try {
-      const summary = await updateCheckIn(sessionId, checkInId, {
+      const summary = await updateCheckIn(sessionId, checkInId, sheet ? sheetBody() : {
         callsign: callsign.trim(),
         // An emptied name/location clears server-side; send "" (not undefined)
         // so PUT-replace drops the prior value rather than skipping the key.
@@ -418,22 +602,37 @@ export function CheckInDetailModal({
         // explicit `null` — this is the exception-path surface where a mis-entry
         // gets REMOVED, so a clear must reach the server as a clear.
         ...(relayedByDirty ? { relayedBy: trimmedOrNull(relayedBy) } : {}),
-        expectedVersion: entry.version,
+        expectedVersion: baseVersion,
       });
-      // The store re-seed always applies (it is the authoritative summary,
-      // and `seedFromSnapshot` mutates the external Zustand store, not this
-      // component's own state). But if the row was removed by another client
-      // while this Save was in flight, LiveSessionPage has already unmounted
-      // the modal (its `editingEntry` lookup dropped out) — only `close()`
-      // when we are still mounted, so a stale unmount doesn't double-fire
-      // `onClose`/`release`.
+      // The store seed applies unless the socket has already folded past this
+      // summary (then the fold holds the save's effect), and it mutates the
+      // external Zustand store, not this component's own state. But if the
+      // row was removed by another client while this Save was in flight,
+      // LiveSessionPage has already unmounted the modal (its `editingEntry`
+      // lookup dropped out) — only `close()` when we are still mounted, so a
+      // stale unmount doesn't double-fire `onClose`/`release`.
       store.getState().seedFromSnapshot(summary);
       if (mountedRef.current) {
         close();
       }
     } catch (error: unknown) {
+      // A refused save means the row moved: refetch the folded summary and
+      // reseed the store, which re-bases the untouched fields through the
+      // effect above. The operator reviews and saves again; nothing resends
+      // on its own.
+      if (error instanceof ProblemError && error.problem.type === "/errors/stale-version") {
+        // A failed refetch is reported as the refusal alone: claiming the
+        // fields were refreshed would be false.
+        const summary = await getSession(sessionId).catch(() => null);
+        if (summary !== null) {
+          store.getState().seedFromSnapshot(summary);
+          if (mountedRef.current) {
+            setRebasedAfterConflict(true);
+          }
+        }
+      }
       if (mountedRef.current) {
-        setProblem(error instanceof ProblemError ? error.problem : undefined);
+        showProblem(error instanceof ProblemError ? error.problem : undefined);
       }
     } finally {
       if (mountedRef.current) {
@@ -447,7 +646,8 @@ export function CheckInDetailModal({
       return;
     }
     setBusy(true);
-    setProblem(null);
+    showProblem(null);
+    setRebasedAfterConflict(false);
     try {
       const summary = await removeCheckIn(sessionId, checkInId, entry.version);
       store.getState().seedFromSnapshot(summary);
@@ -456,7 +656,7 @@ export function CheckInDetailModal({
       }
     } catch (error: unknown) {
       if (mountedRef.current) {
-        setProblem(error instanceof ProblemError ? error.problem : undefined);
+        showProblem(error instanceof ProblemError ? error.problem : undefined);
       }
     } finally {
       if (mountedRef.current) {
@@ -484,24 +684,39 @@ export function CheckInDetailModal({
         style={dialogStyle}
         onKeyDown={onKeyDown}
       >
+        {alertLine !== undefined && <LiveChannelRegion channel={4} line={alertLine} />}
         <div id="checkin-modal-title" style={headerStyle}>
           Edit check-in
         </div>
-        <form onSubmit={(event) => void onSave(event)}>
+        <form style={formStyle} onSubmit={(event) => void onSave(event)}>
           <div
             style={columns === "one" ? bodyStyleOneColumn : bodyStyleTwoColumn}
             data-columns={columns}
             data-testid="checkin-modal-body"
           >
+            {entry.source === "staff" && typeof entry.addedByCallsign === "string" && (
+              <p style={loggedByStyle} data-logged-by>
+                <span>{LOGGED_BY_LABEL}</span>{" "}
+                <span className="mono" style={{ color: "var(--text)" }}>
+                  {entry.addedByCallsign}
+                </span>
+              </p>
+            )}
+            {!sheet && (
+              <>
             <label style={fieldStyle}>
               <span style={labelStyle}>Callsign</span>
               <input
                 ref={firstFieldRef}
+                data-field="callsign"
                 type="text"
                 autoComplete="off"
                 autoCapitalize="characters"
                 value={callsign}
-                onChange={(event) => setCallsign(event.target.value)}
+                onChange={(event) => {
+                  touch("callsign");
+                  setCallsign(event.target.value);
+                }}
                 style={inputStyle}
               />
             </label>
@@ -510,8 +725,12 @@ export function CheckInDetailModal({
               <input
                 type="text"
                 autoComplete="off"
+                data-field="name"
                 value={name}
-                onChange={(event) => setName(event.target.value)}
+                onChange={(event) => {
+                  touch("name");
+                  setName(event.target.value);
+                }}
                 style={inputStyle}
               />
             </label>
@@ -520,8 +739,12 @@ export function CheckInDetailModal({
               <input
                 type="text"
                 autoComplete="off"
+                data-field="location"
                 value={location}
-                onChange={(event) => setLocation(event.target.value)}
+                onChange={(event) => {
+                  touch("location");
+                  setLocation(event.target.value);
+                }}
                 style={inputStyle}
               />
             </label>
@@ -531,20 +754,26 @@ export function CheckInDetailModal({
                 type="text"
                 autoComplete="off"
                 autoCapitalize="characters"
+                data-field="grid"
                 value={grid}
-                onChange={(event) => setGrid(event.target.value)}
+                onChange={(event) => {
+                  touch("grid");
+                  setGrid(event.target.value);
+                }}
                 style={inputStyle}
               />
             </label>
+              </>
+            )}
             {/* WHICH way in this station came in on, now
                 EDITABLE through the ordinary PUT — no new
                 correction event and no change to the event catalogue
-                (architecture ruling #4). The same control the quick-add
+                (architecture ruling #4). The same control the magic bar
                 captures with, so the label function and the free-text bound
                 cannot drift between capture and correction. Mounted always,
                 including for an entry nobody recorded a way in for: this is the
                 exception-path surface where that omission gets fixed. */}
-            <div style={fieldStyle} data-via>
+            <div style={fieldStyle} data-via data-field="via">
               <ViaPicker
                 label="Came in on"
                 unsetLabel="Not recorded"
@@ -569,6 +798,7 @@ export function CheckInDetailModal({
                 autoComplete="off"
                 autoCapitalize="characters"
                 placeholder="Callsign of the relaying station"
+                data-field="relayed-by"
                 value={relayedBy}
                 onChange={(event) => {
                   setRelayedBy(event.target.value);
@@ -577,6 +807,7 @@ export function CheckInDetailModal({
                 style={inputStyle}
               />
             </label>
+            {!sheet && (
             <label style={fieldStyle}>
               <span style={labelStyle}>{reportShape.label}</span>
               <input
@@ -584,19 +815,27 @@ export function CheckInDetailModal({
                 autoComplete="off"
                 aria-label={reportShape.ariaHint}
                 placeholder={reportShape.placeholder}
+                data-field="report"
                 value={report}
-                onChange={(event) => setReport(event.target.value)}
+                onChange={(event) => {
+                  touch("report");
+                  setReport(event.target.value);
+                }}
                 style={inputStyle}
               />
             </label>
-            <div role="radiogroup" aria-label="Staying status" style={fieldStyle}>
+            )}
+            <div role="radiogroup" aria-label="Staying status" style={fieldStyle} data-field="staying">
               <span style={labelStyle}>Staying</span>
               <div style={toggleGroupStyle}>
                 <button
                   type="button"
                   role="radio"
                   aria-checked={staying === "staying-for-comments"}
-                  onClick={() => setStaying("staying-for-comments")}
+                  onClick={() => {
+                    touch("staying");
+                    setStaying("staying-for-comments");
+                  }}
                   style={segmentStyle(staying === "staying-for-comments")}
                 >
                   Staying
@@ -605,14 +844,19 @@ export function CheckInDetailModal({
                   type="button"
                   role="radio"
                   aria-checked={staying === "in-and-out"}
-                  onClick={() => setStaying("in-and-out")}
+                  onClick={() => {
+                    touch("staying");
+                    setStaying("in-and-out");
+                  }}
                   style={segmentStyle(staying === "in-and-out")}
                 >
                   In &amp; out
                 </button>
               </div>
             </div>
-            <div role="radiogroup" aria-label="Precedence" style={fieldStyle}>
+            {!sheet && (
+              <>
+            <div role="radiogroup" aria-label="Precedence" style={fieldStyle} data-field="precedence">
               <span style={labelStyle}>Precedence</span>
               <div style={toggleGroupStyle}>
                 {(["routine", "priority", "emergency"] as const).map((value) => (
@@ -621,7 +865,10 @@ export function CheckInDetailModal({
                     type="button"
                     role="radio"
                     aria-checked={precedence === value}
-                    onClick={() => setPrecedence(value)}
+                    onClick={() => {
+                      touch("precedence");
+                      setPrecedence(value);
+                    }}
                     style={segmentStyle(precedence === value)}
                   >
                     {value === "routine"
@@ -642,8 +889,12 @@ export function CheckInDetailModal({
                 max={999}
                 autoComplete="off"
                 aria-label="Traffic count"
+                data-field="traffic"
                 value={traffic}
-                onChange={(event) => setTraffic(event.target.value)}
+                onChange={(event) => {
+                  touch("traffic");
+                  setTraffic(event.target.value);
+                }}
                 style={inputStyle}
               />
             </label>
@@ -661,8 +912,12 @@ export function CheckInDetailModal({
               <span style={labelStyle}>Staff note (operators only)</span>
               <textarea
                 autoComplete="off"
+                data-field="notes"
                 value={notes}
-                onChange={(event) => setNotes(event.target.value)}
+                onChange={(event) => {
+                  touch("notes");
+                  setNotes(event.target.value);
+                }}
                 style={{ ...inputStyle, minHeight: "3em", resize: "vertical" }}
               />
             </label>
@@ -670,26 +925,36 @@ export function CheckInDetailModal({
               <span style={labelStyle}>Public note (everyone watching)</span>
               <textarea
                 autoComplete="off"
+                data-field="public-note"
                 value={publicNote}
-                onChange={(event) => setPublicNote(event.target.value)}
+                onChange={(event) => {
+                  touch("publicNote");
+                  setPublicNote(event.target.value);
+                }}
                 style={{ ...inputStyle, minHeight: "3em", resize: "vertical" }}
               />
             </label>
+              </>
+            )}
             {problem !== null && (
               <p role="alert" style={errorStyle}>
                 {messageForProblem(problem)}
+                {rebasedAfterConflict && " Fields you had not changed now show the latest."}
               </p>
             )}
           </div>
           <div style={footerStyle}>
-            <button
-              type="button"
-              style={removeStyle}
-              disabled={busy || lockHeld}
-              onClick={() => void onRemove()}
-            >
-              Remove
-            </button>
+            {/* A Relay may not remove a check-in; the server would refuse it. */}
+            {!sheet && (
+              <button
+                type="button"
+                style={removeStyle}
+                disabled={busy || lockHeld}
+                onClick={() => void onRemove()}
+              >
+                Remove
+              </button>
+            )}
             <button type="button" style={ghostStyle} disabled={busy} onClick={close}>
               Cancel
             </button>

@@ -86,7 +86,7 @@ export function useSessionStream(
           setPhase({ status: "signed-out" });
           return;
         }
-        store.getState().seedFromSnapshot(snapshotSummary);
+        store.getState().resetFromSnapshot(snapshotSummary);
         // Wire the real HTTP catch-up client — without this the controller's
         // default `fetchEventsSince` silently resolves `[]`, and the drop ->
         // catching-up -> HTTP catch-up -> fold -> fresh WS choreography never

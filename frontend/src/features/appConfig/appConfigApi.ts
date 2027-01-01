@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 /**
- * Public instance settings (`GET /api/app-config`): which optional
- * integrations this operator opted into.
- *
- * Read at RUNTIME rather than baked in as `VITE_*` constants because the
- * published container image is built once and run by self-hosters who cannot
- * rebuild the SPA — build-time values would make these unreachable for anyone
- * but the hero instance.
+ * Which optional integrations this operator opted into. Read at RUNTIME, not baked in as `VITE_*`
+ * constants, because the published image is built once and run by self-hosters who cannot rebuild
+ * the SPA: build-time values would reach nobody but the hero instance.
  */
+
+import { requestJsonOrNull } from "../../api/client";
 
 /** The instance settings, with `null` meaning "this integration is off". */
 export interface AppConfig {
@@ -34,11 +32,10 @@ const ALL_OFF: AppConfig = {
  */
 export async function fetchAppConfig(): Promise<AppConfig> {
   try {
-    const response = await fetch("/api/app-config");
-    if (!response.ok) {
+    const body = await requestJsonOrNull<Partial<AppConfig>>("/api/app-config", "refused");
+    if (body === null) {
       return ALL_OFF;
     }
-    const body = (await response.json()) as Partial<AppConfig>;
     return {
       plausibleDomain: body.plausibleDomain ?? null,
       plausibleScriptHost: body.plausibleScriptHost ?? null,

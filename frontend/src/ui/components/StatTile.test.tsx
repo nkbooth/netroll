@@ -14,10 +14,10 @@ describe("StatTile", () => {
     expect(screen.getByText("Check-ins")).toBeInTheDocument();
   });
 
-  it("renders the label in uppercase presentation", () => {
+  it("renders the label without any case transform", () => {
     render(<StatTile value="3" label="Traffic passed" />);
 
-    expect(screen.getByText("Traffic passed")).toHaveStyle({
+    expect(screen.getByText("Traffic passed")).not.toHaveStyle({
       textTransform: "uppercase",
     });
   });

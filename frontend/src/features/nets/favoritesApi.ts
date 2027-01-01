@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 /**
- * Fetch wrapper for favorites / "My Nets". Cookie-authenticated
- * like the other account endpoints; failures arrive as RFC 9457 problem+json
- * and surface as `ProblemError` (reusing `authApi`'s `throwProblem`).
- *
- * The list read is keyset-paginated: `getMyNets` serves one
- * page for the My Nets tab. The two surfaces that ask "is THIS net favorited?"
- * — a question page 1 cannot answer — ask `fetchFavoriteMembership` about the
- * nets actually on screen instead of walking the whole collection.
+ * Favorites, the "My Nets" list. The list read is keyset-paginated, so page 1 cannot answer "is THIS
+ * net favorited?"; a surface that asks sends the nets on screen to `fetchFavoriteMembership`
+ * instead of walking the whole collection.
  */
 
-import { throwProblem } from "../auth/authApi";
+import { requestJson, requestNothing } from "../../api/client";
 import type { NetConnection } from "./netsApi";
 
 /** One favorited net (backend `FavoriteNetBody`): the PRIVATE, account-scoped
@@ -61,40 +56,21 @@ const MEMBERSHIP_BATCH_SIZE = 200;
  * 204; a problem response (`/errors/net-definition-not-found`,
  * `/errors/rate-limited`) throws `ProblemError`. */
 export async function favoriteNet(netId: string): Promise<void> {
-  const response = await fetch(`/api/favorites/${netId}`, {
-    method: "PUT",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(`/api/favorites/${netId}`, { method: "PUT" });
 }
 
 /** Unfavorites a net for the signed-in account (idempotent DELETE). Resolves
  * on 204; a problem response throws `ProblemError`. */
 export async function unfavoriteNet(netId: string): Promise<void> {
-  const response = await fetch(`/api/favorites/${netId}`, {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing(`/api/favorites/${netId}`, { method: "DELETE" });
 }
 
 /** One page of `GET /api/favorites` under `search`. */
 async function fetchFavoritesPage(search: URLSearchParams): Promise<FavoritesPage> {
   const query = search.toString();
-  const response = await fetch(query === "" ? "/api/favorites" : `/api/favorites?${query}`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  const body = (await response.json()) as {
-    items?: unknown;
-    nextCursor?: string | null;
-  };
+  const body = await requestJson<{ items?: unknown; nextCursor?: string | null }>(
+    query === "" ? "/api/favorites" : `/api/favorites?${query}`,
+  );
   // Our own server always sends both keys (`nextCursor` is `null` on the last
   // page), so a missing one is a contract break. It surfaces here rather than
   // being smoothed: `?? null` would read every page as the last one, and an
@@ -132,13 +108,7 @@ export async function getMyNets(cursor?: string): Promise<FavoritesPage> {
  * account has favorited. */
 async function fetchMembershipBatch(ids: readonly string[]): Promise<string[]> {
   const search = new URLSearchParams({ ids: ids.join(",") });
-  const response = await fetch(`/api/favorites/membership?${search.toString()}`, {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  const body = (await response.json()) as { favorited?: unknown };
+  const body = await requestJson<{ favorited?: unknown }>(`/api/favorites/membership?${search.toString()}`);
   // A dropped `favorited` key would read as "none favorited" for every net
   // asked about; the server is strict about the question for the same reason,
   // so the answer is held to the same standard here.

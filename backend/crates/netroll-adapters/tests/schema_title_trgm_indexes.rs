@@ -5,7 +5,9 @@
 //! filter and the admin net search, and one on the frozen `net_sessions`
 //! snapshot title. Asserts the catalog, never any query text.
 
-use std::str::FromStr;
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netroll_adapters::pg::admin_search::AdminSearchRepo;
@@ -13,35 +15,19 @@ use netroll_adapters::pg::discovery::DiscoveryRepo;
 use netroll_domain::net::discovery::{DiscoveryFilters, DiscoveryQuery};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-/// A fresh migrated database: the container, a pool, and the URL a second pool
-/// can be opened on.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool, String) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// A fresh migrated database: its handle, a pool, and the options a second
+/// pool can be opened with.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool, PgConnectOptions) {
+    let database = support_postgres::migrated_database().await;
 
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
     let pool = PgPoolOptions::new()
-        .connect(&url)
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool, url)
+    let options = database.connect_options();
+    (database, pool, options)
 }
 
 /// A second pool over the SAME database whose ONE session has sequential scans
@@ -56,10 +42,8 @@ async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool, String) {
 /// to the statistics collector when it finishes a LATER command, so the poll
 /// below must run on the very connection that ran the query, or the counters
 /// sit unreported in an idle backend for as long as the test waits.
-async fn no_seqscan_pool(url: &str) -> PgPool {
-    let options = PgConnectOptions::from_str(url)
-        .expect("parse database url")
-        .options([("enable_seqscan", "off")]);
+async fn no_seqscan_pool(options: &PgConnectOptions) -> PgPool {
+    let options = options.clone().options([("enable_seqscan", "off")]);
     PgPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -69,10 +53,9 @@ async fn no_seqscan_pool(url: &str) -> PgPool {
 
 /// Whether `pg_stat_user_indexes.idx_scan` for `index` becomes positive within
 /// a few seconds, read through the SAME single-connection pool that issued the
-/// query. Polled rather than read once: the statistics collector publishes
-/// counters asynchronously — at least half a second behind on the PG 11 the
-/// test containers run — and each poll is itself the later command that makes
-/// the backend report what it counted.
+/// query. Polled rather than read once: the server publishes counters
+/// asynchronously, and each poll is itself the later command that makes the
+/// backend report what it counted.
 async fn index_was_scanned(pool: &PgPool, index: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -109,7 +92,7 @@ const TRIGRAM_INDEXES: [(&str, &str); 2] = [
 
 #[tokio::test]
 async fn both_title_trigram_gin_indexes_exist_after_migrations() {
-    let (_container, pool, _) = migrated_pool().await;
+    let (_database, pool, _) = migrated_pool().await;
 
     for (index, table) in TRIGRAM_INDEXES {
         let definition: Option<String> = sqlx::query_scalar(
@@ -140,8 +123,8 @@ async fn both_title_trigram_gin_indexes_exist_after_migrations() {
 
 #[tokio::test]
 async fn both_admin_title_searches_are_served_by_their_trigram_index() {
-    let (_container, _pool, url) = migrated_pool().await;
-    let scan_pool = no_seqscan_pool(&url).await;
+    let (_database, _pool, options) = migrated_pool().await;
+    let scan_pool = no_seqscan_pool(&options).await;
     let repo = AdminSearchRepo::new(scan_pool.clone());
 
     repo.net_definitions_by_title("ragchew", 20)
@@ -165,8 +148,8 @@ async fn both_admin_title_searches_are_served_by_their_trigram_index() {
 
 #[tokio::test]
 async fn the_discovery_name_filter_is_served_by_the_title_trigram_index() {
-    let (_container, _pool, url) = migrated_pool().await;
-    let scan_pool = no_seqscan_pool(&url).await;
+    let (_database, _pool, options) = migrated_pool().await;
+    let scan_pool = no_seqscan_pool(&options).await;
     let repo = DiscoveryRepo::new(scan_pool.clone());
     let query = DiscoveryQuery {
         filters: DiscoveryFilters {

@@ -6,22 +6,13 @@
 //! rebuildable from `session_events`. Keyed per definition, so a callsign
 //! remembered on one never surfaces for another — a privacy boundary.
 
+use netroll_domain::ports::live::{RememberedStation, RosterMemoryStore};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::utc_from_millis;
-
-/// The remembered station identity for a `(definition_id, callsign)` — name and
-/// location ONLY. Both `Option` because a callsign may have been
-/// logged with only one, or neither, of the two. No operational field is ever
-/// carried here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RememberedStation {
-    /// The remembered operator name, or `None` if never supplied.
-    pub name: Option<String>,
-    /// The remembered free-text location, or `None` if never supplied.
-    pub location: Option<String>,
-}
 
 /// Whether [`upsert_roster_memory_in_tx`] MERGE-preserves a previously
 /// remembered non-null `name`/`location` when the incoming value is absent, or
@@ -175,5 +166,19 @@ impl RosterMemoryRepo {
             name: r.name,
             location: r.location,
         }))
+    }
+}
+
+impl RosterMemoryStore for RosterMemoryRepo {
+    fn lookup<'a>(
+        &'a self,
+        definition_id: Uuid,
+        callsign: &'a str,
+    ) -> StorageFuture<'a, Option<RememberedStation>> {
+        Box::pin(async move {
+            self.lookup(definition_id, callsign)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

@@ -15,12 +15,15 @@ import { startSession } from "./sessionApi";
  *
  * There is no frequency field: the session freezes the definition's
  * whole connection list, so there is nothing left for the operator to type here.
- * Retuning one of those connections mid-run is `FrequencyControl`.
+ * Retuning one of those connections mid-run is Change frequency…, in the magic
+ * bar, the Session menu or a frequency pill.
  */
 
+// The deep accent, as every filled button: `--on-accent` on the bright
+// `--accent` measures under 2:1 in the dark theme.
 const buttonStyle: CSSProperties = {
   padding: "var(--space-1) var(--space-4)",
-  background: "var(--accent)",
+  background: "var(--accent-deep)",
   color: "var(--on-accent)",
   border: "none",
   borderRadius: "var(--rounded-md)",

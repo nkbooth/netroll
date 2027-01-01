@@ -23,9 +23,19 @@
 # Policy"). Two CSP headers on one response do not merge: the browser enforces
 # both, and what results is their INTERSECTION — the most restrictive reading of
 # the two — so a policy set here would silently break the app the first time it
-# disagreed with the app's. Transport headers belong to the proxy; content
-# headers belong to the app. Do not strip or rewrite the app's headers either
-# (no `-Content-Security-Policy`, no `>` on a header the app sends).
+# disagreed with the app's.
+#
+# Nor does it set X-Content-Type-Options or Referrer-Policy: the app sends both
+# on every response its router produces. An image too old to send them needs
+# these two lines in the `header` block below; remove them once you upgrade:
+#
+#	>X-Content-Type-Options "nosniff"
+#	>Referrer-Policy "strict-origin-when-cross-origin"
+#
+# Do not strip or rewrite a header the app does send (no
+# `-Content-Security-Policy`, no `>` on it).
+#
+# HSTS is set here because this proxy terminates TLS and the app does not.
 #
 # HSTS deliberately omits `preload`. Preload is submitted at the apex domain and
 # would bind every subdomain you have, not just the one served here.
@@ -34,13 +44,10 @@ netroll.example.com {
 	# The ACME contact: where renewal-failure notices go.
 	tls you@example.com
 
-	# Transport-level headers the app does not set for itself. `>` sets rather
-	# than adds, so an upstream that ever emits one of these gets one copy, not
-	# two.
+	# Headers the app does not set for itself. `>` sets rather than adds, so an
+	# upstream that ever emits one of these gets one copy, not two.
 	header {
 		>Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		>X-Content-Type-Options "nosniff"
-		>Referrer-Policy "strict-origin-when-cross-origin"
 		>Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=()"
 		# The app's CSP already says `frame-ancestors 'none'`; this is the same
 		# rule for browsers that predate it, and is additive-safe beside a CSP.
@@ -57,16 +64,19 @@ netroll.example.com {
 	# The upstream: the host running the compose stack, and the host port it
 	# publishes (8080 in the quickstart). Item 3 of the edit list at the top.
 	reverse_proxy http://localhost:8080 {
-		# The app's rate limiters key on the client address; without this every
-		# request would appear to come from the proxy itself.
+		# The app's rate limiters key on the client address. Caddy sets
+		# X-Forwarded-For itself and ignores a client's own copy by default.
+		# X-Real-Ip is read only while the app's TRUSTED_PROXIES is unset; with
+		# it set, the app believes X-Forwarded-For alone, and only from a peer
+		# inside that set.
 		#
-		# THE APP MUST BE REACHABLE ONLY THROUGH THIS PROXY. It trusts
-		# X-Forwarded-For and X-Real-Ip as the client address, so any client
-		# that can reach the published port directly supplies its own and
-		# defeats every rate limiter. The quickstart's compose publishes 8080 on
-		# every interface of the host: bind it to loopback instead when Caddy is
-		# on the same machine (`'127.0.0.1:8080:3000'`), or firewall the port to
-		# the proxy's address when it is not.
+		# THE APP MUST BE REACHABLE ONLY THROUGH THIS PROXY. A client that can
+		# reach the published port directly can write its own forwarded headers.
+		# The quickstart's compose publishes on 127.0.0.1 for a Caddy on the
+		# same machine; when Caddy is elsewhere, publish on an address only it
+		# can reach. Under rootless podman the app sees every connection come
+		# from its own container address, so TRUSTED_PROXIES alone cannot tell
+		# Caddy from a client: the bind is the control.
 		header_up X-Real-Ip {remote_host}
 	}
 }

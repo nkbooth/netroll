@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
 
 import { resetAppConfigForTests, useAppConfig } from "./useAppConfig";
+import { jsonResponse } from "../../test/fetchStubs";
 
 // Hoisted so the `vi.mock` factory below (which is lifted above the imports)
 // can close over it.
@@ -12,15 +13,8 @@ const { init } = vi.hoisted(() => ({ init: vi.fn() }));
 
 vi.mock("@plausible-analytics/tracker/plausible.js", () => ({ init }));
 
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "content-type": "application/json" },
-  });
-}
-
 function stubConfig(body: Record<string, unknown>): ReturnType<typeof vi.fn> {
-  const mock = vi.fn().mockResolvedValue(jsonResponse(body));
+  const mock = vi.fn().mockResolvedValue(jsonResponse(200, body));
   vi.stubGlobal("fetch", mock);
   return mock;
 }

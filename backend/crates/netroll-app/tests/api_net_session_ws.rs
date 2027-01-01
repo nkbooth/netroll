@@ -6,27 +6,30 @@
 //! Asserts `seq` ordering, the snapshot-vs-replay branch, exactly-once under
 //! concurrency, upgrade authz, payload parity and fan-out — never prose.
 
+mod support;
+
+use netroll_adapters::pg::session_events::SessionEventLog;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
-use netroll_app::http::{AppState, api_router};
+use netroll_app::http::api_router;
+use netroll_app::presence_monitor::{
+    AUTO_CLOSE_MILLIS, STALL_THRESHOLD_MILLIS, run_presence_monitor_tick,
+};
 use netroll_domain::callsign::parse_callsign;
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
 use netroll_domain::event::{SessionEvent, SessionEventBody};
-use netroll_domain::fold::{SessionState, replay};
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use netroll_domain::fold::{SessionState, replay, roster_view};
+use netroll_domain::next_station::next_station;
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::sign_in_consent_callsign;
+use support::app::{TestApp, test_app};
+use support::http::send_json;
+use support::log_capture;
+use support::nets::{grant, start_session};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
@@ -38,77 +41,7 @@ use uuid::Uuid;
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
 impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-
     /// Binds a real server (WS upgrades cannot use `tower::oneshot`) sharing the
     /// same `AppState` — hence the same pool AND the same `SessionHub` Arc, so a
     /// `publish` from an HTTP handler reaches these WS subscribers.
@@ -123,124 +56,6 @@ impl TestApp {
         });
         addr
     }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-/// Signs in, records consent, reserves a callsign — the full owner gate.
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
 }
 
 fn definition_json(title: &str) -> Value {
@@ -270,19 +85,6 @@ async fn create_net(app: &TestApp, cookie: &str, title: &str) -> String {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     body["id"].as_str().expect("definition id").to_owned()
-}
-
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("session id").to_owned()
 }
 
 /// Creates a fresh net + started session, returning its id.
@@ -334,9 +136,25 @@ async fn connect_ws_with_origin(
     Ok(stream)
 }
 
-/// Reads the next JSON text frame, skipping protocol Ping/Pong. Returns `None`
-/// on timeout or close — never panics, so callers can assert "no further frame".
+/// Reads the next JSON text frame other than a `next` frame, skipping protocol
+/// Ping/Pong. Returns `None` on timeout or close — never panics, so callers can
+/// assert "no further frame".
+///
+/// Every command now follows its events with a `next` frame; the event-sequence
+/// assertions below are about events, so they read through this. The tests of
+/// the `next` frame itself read every frame with [`try_next_frame`].
 async fn try_next_json(ws: &mut WsStream, timeout_ms: u64) -> Option<Value> {
+    loop {
+        let frame = try_next_frame(ws, timeout_ms).await?;
+        if frame["type"] != "next" {
+            return Some(frame);
+        }
+    }
+}
+
+/// Reads the next JSON text frame of any type, skipping protocol Ping/Pong.
+/// Returns `None` on timeout or close.
+async fn try_next_frame(ws: &mut WsStream, timeout_ms: u64) -> Option<Value> {
     loop {
         match tokio::time::timeout(Duration::from_millis(timeout_ms), ws.next()).await {
             Err(_) => return None,
@@ -359,7 +177,8 @@ async fn next_json(ws: &mut WsStream) -> Value {
         .expect("a frame arrives within the window")
 }
 
-/// Reads the next text frame's RAW bytes (skipping Ping/Pong), asserting one
+/// Reads the next text frame's RAW bytes (skipping Ping/Pong and `next`
+/// frames, as [`try_next_json`] does), asserting one
 /// arrives within a generous window — the raw-bytes counterpart to
 /// [`next_json`], used to prove a redacted WS frame contains no forbidden
 /// substring at the wire level (not just "the parsed struct has no field"),
@@ -372,7 +191,12 @@ async fn next_raw_text(ws: &mut WsStream, timeout_ms: u64) -> String {
             .expect("stream is not closed")
             .expect("no transport error")
         {
-            Message::Text(text) => return text.to_string(),
+            Message::Text(text) => {
+                let frame: Value = serde_json::from_str(text.as_str()).expect("frame is JSON");
+                if frame["type"] != "next" {
+                    return text.to_string();
+                }
+            }
             Message::Ping(_) | Message::Pong(_) => continue,
             other => panic!("expected a text frame, got {other:?}"),
         }
@@ -395,6 +219,20 @@ async fn expect_policy_close(ws: &mut WsStream, timeout_ms: u64) -> CloseFrame<'
     }
 }
 
+/// Reads frames until the keepalive's Ping, which ends one re-check.
+async fn next_ping(ws: &mut WsStream) {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("a ping arrives before the timeout")
+        {
+            Some(Ok(Message::Ping(_))) => return,
+            Some(Ok(_)) => {}
+            other => panic!("expected a ping, got {other:?}"),
+        }
+    }
+}
+
 /// Appends an event straight through the durable log and publishes it — the
 /// exact POST-COMMIT hand-off a writer performs, used here to script deltas
 /// (a stand-in for future 3a-8/3a-9 writers) without an HTTP mutation endpoint.
@@ -403,13 +241,11 @@ async fn append_and_publish(app: &TestApp, session_id: Uuid, at: u64) -> u64 {
         connection_id: Uuid::from_u128(0x16_04),
         operating_frequency_hz: 7_200_000,
     };
-    let event = app
-        .state
-        .session_events
+    let event = SessionEventLog::new(app.pool.clone())
         .append(session_id, &body, None, at)
         .await
         .expect("append event");
-    app.state.hub.publish(session_id, &event);
+    app.state.live.hub.publish(session_id, &event);
     event.seq
 }
 
@@ -769,25 +605,344 @@ async fn a_lagged_receiver_recovers_a_gap_free_stream_from_postgres() {
         .await
         .expect("owner upgrades");
     assert_eq!(next_json(&mut ws).await["session"]["latestSeq"], 1);
+    let capture = log_capture::LogCapture::start();
 
-    // Burst well past the ring capacity while the client does NOT read.
+    // Burst well past the ring capacity while the client does NOT read. The
+    // events are appended first and then published in one loop with no await
+    // between publishes, so on this single-threaded test runtime the socket's
+    // task cannot drain the ring mid-burst and is certain to lag.
     const BURST: u64 = 900;
+    let mut appended = Vec::new();
     for i in 0..BURST {
-        append_and_publish(&app, sid, 1_700_000_100_000 + i).await;
+        let body = SessionEventBody::FrequencyChanged {
+            connection_id: Uuid::from_u128(0x16_04),
+            operating_frequency_hz: 7_200_000,
+        };
+        let event = SessionEventLog::new(app.pool.clone())
+            .append(sid, &body, None, 1_700_000_100_000 + i)
+            .await
+            .expect("append event");
+        appended.push(event);
+    }
+    for event in &appended {
+        app.state.live.hub.publish(sid, event);
     }
     let latest = 1 + BURST; // seq of the last appended event
 
     // Now drain: every delta must be contiguous and duplicate-free up to latest.
+    // The scripted appends publish no `next` frame, so every one seen here is a
+    // recovery's own, computed at the last event that recovery sent.
     let mut expected = 2;
+    let mut recovery_frames = 0;
     while expected <= latest {
-        let delta = next_json(&mut ws).await;
+        let frame = try_next_frame(&mut ws, 5_000)
+            .await
+            .expect("a frame arrives within the window");
+        if frame["type"] == "next" {
+            assert_eq!(
+                frame["seq"].as_u64().unwrap(),
+                expected - 1,
+                "a recovery's next frame answers for the last event it sent"
+            );
+            recovery_frames += 1;
+            continue;
+        }
         assert_eq!(
-            delta["seq"].as_u64().unwrap(),
+            frame["seq"].as_u64().unwrap(),
             expected,
             "recovered stream is contiguous and duplicate-free"
         );
         expected += 1;
     }
+    if let Some(frame) = try_next_frame(&mut ws, 500).await {
+        assert_eq!(frame["type"], "next", "only a recovery frame can follow");
+        assert_eq!(frame["seq"].as_u64().unwrap(), latest);
+        recovery_frames += 1;
+    }
+    assert!(
+        recovery_frames > 0,
+        "the Lagged recovery sent no next frame"
+    );
+    // each lag leaves an info line with how many frames it skipped.
+    let lagged: Vec<_> = capture
+        .with_field(tracing::Level::INFO, "net_session_id", &session_id)
+        .into_iter()
+        .filter_map(|line| line.field("skipped").map(str::to_owned))
+        .collect();
+    assert!(
+        !lagged.is_empty(),
+        "no line for the lag: {:#?}",
+        capture.events()
+    );
+    for skipped in lagged {
+        assert!(
+            skipped.parse::<u64>().expect("a count") > 0,
+            "skipped {skipped}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lagged_public_receiver_recovers_a_gap_free_stream_and_a_next_frame() {
+    // The public task recovers from the same ring overflow with the same read
+    // of Postgres and must end that recovery with its own `next` frame; the
+    // owner test above cannot see this arm.
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Public Lag Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    let addr = app.spawn_server().await;
+
+    let mut ws = connect_public_ws(addr, &session_id, None)
+        .await
+        .expect("public upgrades");
+    assert_eq!(next_json(&mut ws).await["session"]["latestSeq"], 1);
+    let capture = log_capture::LogCapture::start();
+
+    const BURST: u64 = 900;
+    let mut appended = Vec::new();
+    for i in 0..BURST {
+        let body = SessionEventBody::FrequencyChanged {
+            connection_id: Uuid::from_u128(0x16_04),
+            operating_frequency_hz: 7_200_000,
+        };
+        let event = SessionEventLog::new(app.pool.clone())
+            .append(sid, &body, None, 1_700_000_100_000 + i)
+            .await
+            .expect("append event");
+        appended.push(event);
+    }
+    for event in &appended {
+        app.state.live.hub.publish(sid, event);
+    }
+    let latest = 1 + BURST;
+
+    let mut expected = 2;
+    let mut recovery_frames = 0;
+    while expected <= latest {
+        let frame = try_next_frame(&mut ws, 5_000)
+            .await
+            .expect("a frame arrives within the window");
+        if frame["type"] == "next" {
+            assert_eq!(frame["seq"].as_u64().unwrap(), expected - 1);
+            assert!(
+                frame["viewOrder"].is_array(),
+                "the public recovery frame carries the view order"
+            );
+            recovery_frames += 1;
+            continue;
+        }
+        assert_eq!(
+            frame["seq"].as_u64().unwrap(),
+            expected,
+            "recovered stream is contiguous and duplicate-free"
+        );
+        expected += 1;
+    }
+    if let Some(frame) = try_next_frame(&mut ws, 500).await {
+        assert_eq!(frame["type"], "next", "only a recovery frame can follow");
+        assert_eq!(frame["seq"].as_u64().unwrap(), latest);
+        assert!(frame["viewOrder"].is_array());
+        recovery_frames += 1;
+    }
+    assert!(
+        recovery_frames > 0,
+        "the public Lagged recovery sent no next frame"
+    );
+    // The public task names each lag too, with how many frames it skipped.
+    let lagged: Vec<_> = capture
+        .with_field(tracing::Level::INFO, "net_session_id", &session_id)
+        .into_iter()
+        .filter_map(|line| line.field("skipped").map(str::to_owned))
+        .collect();
+    assert!(
+        !lagged.is_empty(),
+        "no line for the public lag: {:#?}",
+        capture.events()
+    );
+    for skipped in lagged {
+        assert!(
+            skipped.parse::<u64>().expect("a count") > 0,
+            "skipped {skipped}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_resume_whose_older_event_can_no_longer_be_read_is_refused_by_name_on_both_sockets() {
+    // The replay reads only past `since`, but the frame that ends a resume
+    // folds the whole log, so an event at or below the cursor that this
+    // version cannot read is met there first. A quiet drop would loop the
+    // client against a cursor that can never be served; the refusal names the
+    // fault, as a fresh connect's does.
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Old Event Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_100_000).await, 2);
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_100_001).await, 3);
+    // The pre-connection-set shape, which `frequency.changed` refuses by name.
+    sqlx::query("UPDATE session_events SET payload = $3 WHERE session_id = $1 AND seq = $2")
+        .bind(sid)
+        .bind(2_i64)
+        .bind(json!({ "operatingFrequencyHz": 7_200_000 }))
+        .execute(&app.pool)
+        .await
+        .expect("plant an unreadable event below the cursor");
+    let addr = app.spawn_server().await;
+
+    let owner = connect_ws(addr, &session_id, Some(2), Some(&cookie))
+        .await
+        .expect("the owner resume upgrades");
+    let public = connect_public_ws(addr, &session_id, Some(2))
+        .await
+        .expect("the public resume upgrades");
+    for (label, mut ws) in [("owner", owner), ("public", public)] {
+        let replayed = next_frame(&mut ws).await;
+        assert_eq!(
+            replayed["seq"], 3,
+            "{label}: the replay past the cursor still decodes"
+        );
+        let frame = expect_policy_close(&mut ws, 3_000).await;
+        assert_eq!(
+            u16::from(frame.code),
+            1008,
+            "{label}: refused by name, not dropped"
+        );
+        assert!(
+            frame.reason.contains("can no longer be opened"),
+            "{label}: the refusal names the fault: {}",
+            frame.reason
+        );
+    }
+}
+
+async fn assert_refused_as_unreadable(label: &str, ws: &mut WsStream) {
+    // `expect_policy_close` panics on any other frame, so this also holds that
+    // nothing was replayed first.
+    let frame = expect_policy_close(ws, 3_000).await;
+    assert_eq!(u16::from(frame.code), 1008, "{label}");
+    assert!(
+        frame.reason.contains("can no longer be opened"),
+        "{label}: the refusal names the fault: {}",
+        frame.reason
+    );
+}
+
+#[tokio::test]
+async fn a_resume_whose_replay_holds_an_unreadable_event_is_refused_before_any_of_it_on_both_sockets()
+ {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Unreadable Replay Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_100_000).await, 2);
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_100_001).await, 3);
+    sqlx::query("UPDATE session_events SET payload = $3 WHERE session_id = $1 AND seq = $2")
+        .bind(sid)
+        .bind(3_i64)
+        .bind(json!({ "operatingFrequencyHz": 7_200_000 }))
+        .execute(&app.pool)
+        .await
+        .expect("plant an unreadable event past the cursor");
+    let addr = app.spawn_server().await;
+
+    let mut owner = connect_ws(addr, &session_id, Some(1), Some(&cookie))
+        .await
+        .expect("the owner resume upgrades");
+    assert_refused_as_unreadable("owner", &mut owner).await;
+    let mut public = connect_public_ws(addr, &session_id, Some(1))
+        .await
+        .expect("the public resume upgrades");
+    assert_refused_as_unreadable("public", &mut public).await;
+}
+
+#[tokio::test]
+async fn a_public_resume_on_a_session_whose_snapshot_is_unreadable_is_refused_by_name() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Unreadable Snapshot Net").await;
+    sqlx::query(
+        "UPDATE net_sessions SET definition_snapshot = definition_snapshot - 'connections'
+         WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&session_id).unwrap())
+    .execute(&app.pool)
+    .await
+    .expect("plant a snapshot with no connection set");
+    let addr = app.spawn_server().await;
+
+    let mut public = connect_public_ws(addr, &session_id, Some(1))
+        .await
+        .expect("the public resume upgrades, then refuses post-upgrade");
+    assert_refused_as_unreadable("public", &mut public).await;
+}
+
+/// A resume whose read fails in a way a retry may mend is dropped with no
+/// reason, so the client reconnects; the refusal by name would end it for good.
+async fn assert_dropped_without_a_refusal(label: &str, ws: &mut WsStream) {
+    let next = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("the socket ends before the timeout");
+    assert!(matches!(next, None | Some(Err(_))), "{label}: {next:?}");
+}
+
+#[tokio::test]
+async fn a_resume_that_meets_a_corrupt_event_is_dropped_and_not_refused_for_good_on_both_sockets() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Corrupt Event Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_100_000).await, 2);
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_100_001).await, 3);
+    sqlx::query("UPDATE session_events SET payload = $3 WHERE session_id = $1 AND seq = $2")
+        .bind(sid)
+        .bind(2_i64)
+        .bind(json!({ "connectionId": "not a uuid", "operatingFrequencyHz": 7_200_000 }))
+        .execute(&app.pool)
+        .await
+        .expect("plant a corrupt event");
+    let addr = app.spawn_server().await;
+
+    // Past the cursor the replay meets the event; at the cursor the replay is
+    // sent and the frame after it, which folds the whole log, meets it.
+    for (since, replayed) in [(1, None), (2, Some(3))] {
+        let owner = connect_ws(addr, &session_id, Some(since), Some(&cookie))
+            .await
+            .expect("the owner resume upgrades");
+        let public = connect_public_ws(addr, &session_id, Some(since))
+            .await
+            .expect("the public resume upgrades");
+        for (label, mut ws) in [("owner", owner), ("public", public)] {
+            if let Some(seq) = replayed {
+                assert_eq!(next_frame(&mut ws).await["seq"], seq, "{label}");
+            }
+            assert_dropped_without_a_refusal(label, &mut ws).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_public_resume_on_a_session_whose_snapshot_is_corrupt_is_dropped_and_not_refused_for_good()
+ {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Corrupt Snapshot Net").await;
+    sqlx::query(
+        "UPDATE net_sessions SET definition_snapshot =
+             jsonb_set(definition_snapshot, '{connections}', '\"not a list\"'::jsonb)
+         WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&session_id).unwrap())
+    .execute(&app.pool)
+    .await
+    .expect("plant a corrupt snapshot");
+    let addr = app.spawn_server().await;
+
+    let mut public = connect_public_ws(addr, &session_id, Some(1))
+        .await
+        .expect("the public resume upgrades");
+    assert_dropped_without_a_refusal("public", &mut public).await;
 }
 
 #[tokio::test]
@@ -809,6 +964,7 @@ async fn a_since_beyond_the_sessions_latest_seq_is_refused_with_a_policy_close()
         .expect("owner upgrades; the stale cursor is rejected post-upgrade");
 
     let frame = expect_policy_close(&mut ws, 2_000).await;
+    assert_eq!(frame.reason, "since exceeds the session's latest sequence");
     assert_eq!(
         u16::from(frame.code),
         1008,
@@ -923,6 +1079,7 @@ async fn a_co_owner_removed_mid_connection_is_evicted_on_the_next_recheck() {
     // The already-open connection is evicted on the next re-authorization
     // tick — it does not stay silently connected forever.
     let frame = expect_policy_close(&mut ws, 3_000).await;
+    assert_eq!(frame.reason, "no longer authorized to view this session");
     assert_eq!(
         u16::from(frame.code),
         1008,
@@ -947,7 +1104,7 @@ async fn a_disabled_accounts_open_connection_is_evicted_on_the_next_recheck() {
         .with_admin_allowlist(vec!["admin@example.com".to_owned()]);
 
     let owner_cookie = sign_in_consent_callsign(&app, "owner-ws@example.com", "w2aw").await;
-    let owner_id = account_id(&app, &owner_cookie).await;
+    let owner_id = own_account_id(&app, &owner_cookie).await;
     let admin_cookie = sign_in_consent_callsign(&app, "admin@example.com", "n2ale").await;
 
     let definition_id = create_net(&app, &owner_cookie, "Disable Reauth Net").await;
@@ -981,6 +1138,572 @@ async fn a_disabled_accounts_open_connection_is_evicted_on_the_next_recheck() {
         1008,
         "policy-violation close code for a disabled account"
     );
+}
+
+#[tokio::test]
+async fn a_disabled_account_is_evicted_as_disabled_even_when_its_role_is_gone_too() {
+    let mut app = test_app().await;
+    app.state = app
+        .state
+        .clone()
+        .with_ws_keepalive_interval_for_tests(Duration::from_millis(500));
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let logger = sign_in_consent_callsign(&app, "logger@example.com", "w3log").await;
+    let logger_id = own_account_id(&app, &logger).await;
+    let session_id = fresh_started_session(&app, &owner, "Twice Refused Net").await;
+    grant(&app, &owner, &session_id, "w3log", "logger").await;
+    let addr = app.spawn_server().await;
+    let mut ws = connect_ws(addr, &session_id, None, Some(&logger))
+        .await
+        .expect("the logger upgrades");
+    assert_eq!(next_json(&mut ws).await["type"], "snapshot");
+
+    let mut change = app.pool.begin().await.unwrap();
+    sqlx::query(
+        "WITH revoked AS (DELETE FROM net_session_roles WHERE account_id = $1)
+         UPDATE accounts SET disabled_at = now() WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&logger_id).unwrap())
+    .execute(&mut *change)
+    .await
+    .expect("disable the logger and revoke its role");
+    // The ping ends one re-check, so both changes are in before the next begins.
+    next_ping(&mut ws).await;
+    change.commit().await.unwrap();
+
+    let frame = expect_policy_close(&mut ws, 3_000).await;
+    assert_eq!(
+        frame.reason, "account disabled",
+        "the disable is checked before the role"
+    );
+}
+
+#[tokio::test]
+async fn an_open_that_fails_leaves_no_presence_for_net_control() {
+    // Presence left behind would hold off the stall of a net nobody controls.
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let owner = Uuid::parse_str(&own_account_id(&app, &cookie).await).unwrap();
+    let session_id = fresh_started_session(&app, &cookie, "Unread Log Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_100_000).await, 2);
+    sqlx::query("UPDATE session_events SET payload = $2 WHERE session_id = $1 AND seq = 2")
+        .bind(sid)
+        .bind(json!({ "operatingFrequencyHz": 7_200_000 }))
+        .execute(&app.pool)
+        .await
+        .expect("plant an unreadable event");
+    let addr = app.spawn_server().await;
+
+    // A fresh connect, a resume whose replay meets the event, one whose next
+    // station does, and one past the end.
+    for since in [None, Some(1), Some(2), Some(9)] {
+        let mut ws = connect_ws(addr, &session_id, since, Some(&cookie))
+            .await
+            .expect("the owner upgrades");
+        expect_policy_close(&mut ws, 3_000).await;
+        assert_eq!(
+            app.state.live.session_presence.last_seen(sid, owner),
+            None,
+            "since {since:?}"
+        );
+    }
+}
+
+/// A net under way with its owner's socket open and past the snapshot. The
+/// owner is net control and holds a soft lock.
+struct Console {
+    app: TestApp,
+    ws: WsStream,
+    cookie: String,
+    session_id: Uuid,
+    owner: Uuid,
+    locked_at: u64,
+}
+
+const LOCKED_ENTRY: Uuid = Uuid::from_u128(7);
+
+impl Console {
+    async fn open(keepalive: Duration) -> Self {
+        let mut app = test_app().await;
+        app.state = app
+            .state
+            .clone()
+            .with_ws_keepalive_interval_for_tests(keepalive);
+        let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+        let owner = Uuid::parse_str(&own_account_id(&app, &cookie).await).unwrap();
+        let session = fresh_started_session(&app, &cookie, "Console Net").await;
+        let session_id = Uuid::parse_str(&session).unwrap();
+        let addr = app.spawn_server().await;
+        let mut ws = connect_ws(addr, &session, None, Some(&cookie))
+            .await
+            .expect("the owner upgrades");
+        assert_eq!(next_json(&mut ws).await["type"], "snapshot");
+        let locked_at = app.state.runtime.clock.now_epoch_millis();
+        app.state
+            .live
+            .session_locks
+            .acquire(session_id, LOCKED_ENTRY, owner, "W1AW", locked_at);
+        let console = Self {
+            app,
+            ws,
+            cookie,
+            session_id,
+            owner,
+            locked_at,
+        };
+        assert_eq!(console.keeps(), (true, true), "arranged");
+        console
+    }
+
+    // Whether net control is seen as present, and whether its lock stands.
+    fn keeps(&self) -> (bool, bool) {
+        let live = &self.app.state.live;
+        let holder = live
+            .session_locks
+            .holder(self.session_id, LOCKED_ENTRY, self.locked_at);
+        (
+            live.session_presence
+                .last_seen(self.session_id, self.owner)
+                .is_some(),
+            holder.is_some(),
+        )
+    }
+
+    async fn comes_to_keep(&self, expected: (bool, bool)) {
+        for _ in 0..150 {
+            if self.keeps() == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("(present, locked) stayed {:?}", self.keeps());
+    }
+
+    async fn run(&self, sql: &'static str, id: Uuid) {
+        sqlx::query(sql)
+            .bind(id)
+            .execute(&self.app.pool)
+            .await
+            .expect("change the stored rows");
+    }
+
+    // Another tab of the owner's, past its snapshot.
+    async fn second_tab(&self) -> WsStream {
+        let addr = self.app.spawn_server().await;
+        let mut tab = connect_ws(addr, &self.session_id.to_string(), None, Some(&self.cookie))
+            .await
+            .expect("the owner upgrades again");
+        assert_eq!(next_json(&mut tab).await["type"], "snapshot");
+        tab
+    }
+
+    // One pass of the presence monitor, and the control state it leaves stored.
+    async fn sweep(&self) -> String {
+        run_presence_monitor_tick(
+            self.app.state.live.net_sessions.as_ref(),
+            &self.app.state.commit_publisher(),
+            &self.app.state.live.session_presence,
+            self.app.state.runtime.clock.now_epoch_millis(),
+            STALL_THRESHOLD_MILLIS,
+            AUTO_CLOSE_MILLIS,
+            &self.app.state.delivery_service(),
+        )
+        .await
+        .expect("sweep");
+        sqlx::query_scalar("SELECT control_state FROM net_sessions WHERE id = $1")
+            .bind(self.session_id)
+            .fetch_one(&self.app.pool)
+            .await
+            .expect("read the control state")
+    }
+}
+
+// Closes one of `account`'s sockets and waits until the server has ended it. A
+// disconnect frees the account's locks last, so a freed lock is the proof: its
+// presence may rightly stand.
+async fn close_and_wait(app: &TestApp, session_id: Uuid, account: Uuid, ws: &mut WsStream) {
+    let locks = &app.state.live.session_locks;
+    let entry = Uuid::from_u128(8);
+    let now = app.state.runtime.clock.now_epoch_millis();
+    locks.acquire(session_id, entry, account, "W1AW", now);
+    let holder = locks.holder(session_id, entry, now).map(|(id, _)| id);
+    assert_eq!(holder, Some(account), "arranged: the lock is taken");
+    ws.close(None).await.expect("the client closes");
+    for _ in 0..150 {
+        if locks.holder(session_id, entry, now).is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the server never ended the socket");
+}
+
+// A net whose owner is net control, with a second operator's console open too.
+struct Takeover {
+    console: Console,
+    successor: Uuid,
+    successor_cookie: String,
+    successor_ws: WsStream,
+}
+
+impl Takeover {
+    async fn open(keepalive: Duration, successor_role: &str) -> Self {
+        let console = Console::open(keepalive).await;
+        let app = &console.app;
+        let session = console.session_id.to_string();
+        let successor_cookie = sign_in_consent_callsign(app, "other@example.com", "w3log").await;
+        let successor = Uuid::parse_str(&own_account_id(app, &successor_cookie).await).unwrap();
+        grant(app, &console.cookie, &session, "w3log", successor_role).await;
+        let addr = app.spawn_server().await;
+        let mut successor_ws = connect_ws(addr, &session, None, Some(&successor_cookie))
+            .await
+            .expect("the successor upgrades");
+        assert_eq!(next_json(&mut successor_ws).await["type"], "snapshot");
+        Self {
+            console,
+            successor,
+            successor_cookie,
+            successor_ws,
+        }
+    }
+
+    async fn owner_closes(&mut self) {
+        let Console {
+            app,
+            ws,
+            session_id,
+            owner,
+            ..
+        } = &mut self.console;
+        close_and_wait(app, *session_id, *owner, ws).await;
+    }
+
+    async fn successor_closes(&mut self) {
+        let Console {
+            app, session_id, ..
+        } = &self.console;
+        close_and_wait(app, *session_id, self.successor, &mut self.successor_ws).await;
+    }
+
+    async fn take_control(&self) {
+        self.move_control("claim-control", None, &self.successor_cookie)
+            .await;
+    }
+
+    async fn hand_off(&self) {
+        let target = json!({ "targetAccountId": self.successor });
+        self.move_control("handoff", Some(target), &self.console.cookie)
+            .await;
+    }
+
+    async fn move_control(&self, action: &str, body: Option<Value>, cookie: &str) {
+        let uri = format!("/api/net-sessions/{}/{action}", self.console.session_id);
+        let router = self.console.app.router();
+        let (status, summary) = send_json(router, "POST", &uri, body, Some(cookie)).await;
+        assert_eq!(
+            (status, summary["controlState"].as_str()),
+            (StatusCode::OK, Some("active")),
+            "arranged: {action}"
+        );
+    }
+
+    // Forgets the successor, socket count and all, so that only a new beat makes it
+    // present.
+    fn forget_successor(&self) {
+        let presence = &self.console.app.state.live.session_presence;
+        presence.clear(self.console.session_id, self.successor);
+    }
+
+    async fn successor_is_seen_again(&self) -> bool {
+        let presence = &self.console.app.state.live.session_presence;
+        for _ in 0..150 {
+            if presence
+                .last_seen(self.console.session_id, self.successor)
+                .is_some()
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+}
+
+const NO_TICK: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn a_socket_the_client_closes_gives_up_its_locks_and_its_presence() {
+    let mut console = Console::open(NO_TICK).await;
+
+    console.ws.close(None).await.expect("the client closes");
+
+    console.comes_to_keep((false, false)).await;
+}
+
+#[tokio::test]
+async fn an_evicted_socket_gives_up_its_locks_and_its_presence() {
+    for (sql, reason) in [
+        (
+            "UPDATE accounts SET disabled_at = now() WHERE id = $1",
+            "account disabled",
+        ),
+        (
+            "DELETE FROM net_sessions WHERE active_ncs_account_id = $1",
+            "session no longer exists",
+        ),
+    ] {
+        let mut console = Console::open(Duration::from_millis(500)).await;
+        next_ping(&mut console.ws).await;
+
+        console.run(sql, console.owner).await;
+
+        let frame = expect_policy_close(&mut console.ws, 3_000).await;
+        assert_eq!(frame.reason, reason);
+        console.comes_to_keep((false, false)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_that_cannot_read_the_next_station_sends_the_events_and_disconnects() {
+    let mut console = Console::open(NO_TICK).await;
+    // Past the ring, so the socket lags. Only the next station reads event 1.
+    const BURST: u64 = 300;
+    let log = SessionEventLog::new(console.app.pool.clone());
+    let mut appended = Vec::new();
+    for i in 0..BURST {
+        let body = SessionEventBody::FrequencyChanged {
+            connection_id: Uuid::from_u128(0x16_04),
+            operating_frequency_hz: 7_200_000,
+        };
+        let event = log
+            .append(console.session_id, &body, None, 1_700_000_100_000 + i)
+            .await
+            .expect("append event");
+        appended.push(event);
+    }
+    console
+        .run(
+            "UPDATE session_events SET payload = '{}' WHERE session_id = $1 AND seq = 1",
+            console.session_id,
+        )
+        .await;
+    for event in &appended {
+        console
+            .app
+            .state
+            .live
+            .hub
+            .publish(console.session_id, event);
+    }
+
+    let mut seqs = Vec::new();
+    let mut closed_with = None;
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(Duration::from_secs(5), console.ws.next()).await
+    {
+        match message {
+            Message::Text(text) => {
+                let frame: Value = serde_json::from_str(&text).expect("a JSON frame");
+                assert_eq!(frame["type"], "event", "no next frame: its read failed");
+                seqs.push(frame["seq"].as_u64().unwrap());
+            }
+            Message::Close(frame) => closed_with = frame.map(|frame| u16::from(frame.code)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(seqs, (2..=1 + BURST).collect::<Vec<_>>());
+    assert_ne!(
+        closed_with,
+        Some(1008),
+        "a reconnect is what names the refusal"
+    );
+    console.comes_to_keep((false, false)).await;
+}
+
+#[tokio::test]
+async fn a_resume_that_cannot_read_its_next_station_keeps_the_operators_locks() {
+    let console = Console::open(NO_TICK).await;
+    let sid = console.session_id;
+    let addr = console.app.spawn_server().await;
+    assert_eq!(
+        append_and_publish(&console.app, sid, 1_700_000_100_000).await,
+        2
+    );
+    console
+        .run(
+            "UPDATE session_events SET payload = '{\"operatingFrequencyHz\": 1}'
+             WHERE session_id = $1 AND seq = 2",
+            sid,
+        )
+        .await;
+
+    let mut other_tab = connect_ws(addr, &sid.to_string(), Some(2), Some(&console.cookie))
+        .await
+        .expect("the owner upgrades");
+    let close = expect_policy_close(&mut other_tab, 3_000).await;
+    assert!(
+        close.reason.contains("predates its connection list"),
+        "{close:?}"
+    );
+    while let Some(Ok(_)) = other_tab.next().await {}
+
+    assert_eq!(
+        console.keeps(),
+        (true, true),
+        "the beat and the lock belong to the first tab"
+    );
+}
+
+#[tokio::test]
+async fn an_event_a_resume_replayed_is_not_sent_again_when_the_hub_delivers_it() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Replayed Once Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    let body = SessionEventBody::FrequencyChanged {
+        connection_id: Uuid::from_u128(0x16_04),
+        operating_frequency_hz: 7_200_000,
+    };
+    let second = SessionEventLog::new(app.pool.clone())
+        .append(sid, &body, None, 1_700_000_100_000)
+        .await
+        .expect("append event");
+    let addr = app.spawn_server().await;
+    let mut ws = connect_ws(addr, &session_id, Some(1), Some(&cookie))
+        .await
+        .expect("the owner upgrades");
+    assert_eq!(next_json(&mut ws).await["seq"], 2, "the replay");
+
+    // Its publish arrives late, as for a commit that raced the connect.
+    app.state.live.hub.publish(sid, &second);
+    assert_eq!(append_and_publish(&app, sid, 1_700_000_200_000).await, 3);
+
+    assert_eq!(next_json(&mut ws).await["seq"], 3, "event 2 was sent once");
+}
+
+#[tokio::test]
+async fn a_snapshot_names_the_viewers_own_role() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let logger = sign_in_consent_callsign(&app, "logger@example.com", "w3log").await;
+    let session_id = fresh_started_session(&app, &owner, "Role Net").await;
+    grant(&app, &owner, &session_id, "w3log", "logger").await;
+    let addr = app.spawn_server().await;
+    let mut ws = connect_ws(addr, &session_id, None, Some(&logger))
+        .await
+        .expect("the logger upgrades");
+    assert_eq!(next_json(&mut ws).await["session"]["viewerRole"], "logger");
+}
+
+#[tokio::test]
+async fn a_tick_refreshes_net_controls_presence_with_no_pong() {
+    // The client reads nothing, so it answers no ping.
+    let console = Console::open(Duration::from_millis(100)).await;
+    let presence = &console.app.state.live.session_presence;
+
+    presence.clear(console.session_id, console.owner);
+
+    console.comes_to_keep((true, true)).await;
+}
+
+#[tokio::test]
+async fn a_pong_refreshes_net_controls_presence() {
+    let mut console = Console::open(NO_TICK).await;
+    let presence = &console.app.state.live.session_presence;
+    presence.clear(console.session_id, console.owner);
+
+    let pong = Message::Pong(Vec::new());
+    console.ws.send(pong).await.expect("a pong");
+
+    console.comes_to_keep((true, true)).await;
+}
+
+#[tokio::test]
+async fn a_net_taken_over_from_an_open_console_stays_active() {
+    let mut net = Takeover::open(NO_TICK, "logger").await;
+    net.owner_closes().await;
+    assert_eq!(
+        net.console.sweep().await,
+        "stalled",
+        "the successor's open console does not stand in for net control's"
+    );
+
+    net.take_control().await;
+
+    // No keepalive has run since the takeover.
+    assert_eq!(net.console.sweep().await, "active");
+}
+
+#[tokio::test]
+async fn a_net_handed_to_an_open_console_stays_active() {
+    let net = Takeover::open(NO_TICK, "net-control").await;
+
+    net.hand_off().await;
+
+    assert_eq!(net.console.sweep().await, "active");
+}
+
+#[tokio::test]
+async fn a_tick_refreshes_the_presence_of_whoever_was_handed_control() {
+    let net = Takeover::open(Duration::from_millis(100), "net-control").await;
+    net.hand_off().await;
+
+    net.forget_successor();
+
+    assert!(net.successor_is_seen_again().await);
+    assert_eq!(net.console.sweep().await, "active");
+}
+
+#[tokio::test]
+async fn a_pong_refreshes_the_presence_of_whoever_was_handed_control() {
+    let mut net = Takeover::open(NO_TICK, "net-control").await;
+    net.hand_off().await;
+    net.forget_successor();
+
+    let pong = Message::Pong(Vec::new());
+    net.successor_ws.send(pong).await.expect("a pong");
+
+    assert!(net.successor_is_seen_again().await);
+    assert_eq!(net.console.sweep().await, "active");
+}
+
+#[tokio::test]
+async fn a_net_handed_to_someone_with_no_console_open_stalls() {
+    let mut net = Takeover::open(NO_TICK, "net-control").await;
+    net.successor_closes().await;
+
+    net.hand_off().await;
+
+    assert_eq!(
+        net.console.sweep().await,
+        "stalled",
+        "the owner's open console does not stand in for net control's"
+    );
+}
+
+#[tokio::test]
+async fn a_net_stalls_when_whoever_was_handed_control_closes_their_console() {
+    let mut net = Takeover::open(NO_TICK, "net-control").await;
+    net.hand_off().await;
+
+    net.successor_closes().await;
+
+    assert_eq!(net.console.sweep().await, "stalled");
+}
+
+#[tokio::test]
+async fn a_net_stays_active_until_net_control_closes_its_last_tab() {
+    let mut console = Console::open(NO_TICK).await;
+    let mut second_tab = console.second_tab().await;
+    let (sid, owner) = (console.session_id, console.owner);
+
+    close_and_wait(&console.app, sid, owner, &mut console.ws).await;
+    assert_eq!(console.sweep().await, "active", "one tab is still open");
+
+    close_and_wait(&console.app, sid, owner, &mut second_tab).await;
+    assert_eq!(console.sweep().await, "stalled");
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,14 +1742,13 @@ async fn append_checkin(app: &TestApp, session_id: Uuid, at: u64, call: &str) ->
         source: netroll_domain::check_in::CheckInSource::Staff,
         via: None,
         relayed_by: None,
+        added_by_callsign: None,
     };
-    let event = app
-        .state
-        .session_events
+    let event = SessionEventLog::new(app.pool.clone())
         .append(session_id, &body, None, at)
         .await
         .expect("append checkin");
-    app.state.hub.publish(session_id, &event);
+    app.state.live.hub.publish(session_id, &event);
     event.seq
 }
 
@@ -1045,6 +1767,7 @@ fn wire_to_event(v: &Value) -> SessionEvent {
     let p = &v["payload"];
     let body = match v["kind"].as_str().expect("kind string") {
         "session.started" => SessionEventBody::SessionStarted {
+            ncs_callsign: None,
             definition_id: Uuid::parse_str(p["definitionId"].as_str().expect("definitionId"))
                 .expect("uuid"),
             definition_version: p["definitionVersion"].as_i64().expect("version") as i32,
@@ -1100,6 +1823,10 @@ fn wire_to_event(v: &Value) -> SessionEvent {
                 .unwrap_or_default(),
             via: None,
             relayed_by: None,
+            added_by_callsign: p
+                .get("addedByCallsign")
+                .and_then(|c| c.as_str())
+                .map(|c| parse_callsign(c).expect("valid stored logger callsign")),
         },
         "session.closed" => SessionEventBody::SessionClosed,
         other => panic!("unknown event kind {other}"),
@@ -1116,6 +1843,7 @@ fn wire_to_event(v: &Value) -> SessionEvent {
 async fn server_fold(app: &TestApp, session_id: Uuid) -> SessionState {
     let events = app
         .state
+        .live
         .session_events
         .events_since(session_id, 0)
         .await
@@ -1450,19 +2178,22 @@ async fn commit_to_ws_send_p95_latency_is_within_the_realtime_slo() {
     // ~15 sessions × 10–50 participants) the observed p95 must be
     // comfortably within ~2s. A test-only sink observes the exact server-side
     // commit→send samples the production tracing measurement point emits.
+    const RECEIVERS: usize = 200;
     let mut app = test_app().await;
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+    // Every receiver here is one client (the harness sends no address), so the
+    // per-client socket cap is lifted to the fan-out this test stands in for.
     app.state = app
         .state
         .clone()
-        .with_ws_latency_sink_for_tests(sink.clone());
+        .with_ws_latency_sink_for_tests(sink.clone())
+        .with_socket_caps_for_tests(netroll_app::ws::cap::MAX_LIVE_SOCKETS, RECEIVERS);
 
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let session_id = fresh_started_session(&app, &cookie, "SLO Net").await;
     let sid = Uuid::parse_str(&session_id).unwrap();
     let addr = app.spawn_server().await;
 
-    const RECEIVERS: usize = 200;
     let mut clients = Vec::with_capacity(RECEIVERS);
     for _ in 0..RECEIVERS {
         let mut ws = connect_ws(addr, &session_id, None, Some(&cookie))
@@ -1747,7 +2478,7 @@ async fn owner_add_check_in(app: &TestApp, session_id: &str, cookie: &str, calls
 }
 
 /// The owner's account id (for redaction absence assertions).
-async fn account_id(app: &TestApp, cookie: &str) -> String {
+async fn own_account_id(app: &TestApp, cookie: &str) -> String {
     let (_, me) = send_json(app.router(), "GET", "/api/accounts/me", None, Some(cookie)).await;
     me["id"].as_str().expect("account id").to_owned()
 }
@@ -1778,7 +2509,7 @@ async fn public_live_snapshot_is_redacted_and_needs_no_cookie() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let definition_id = create_net(&app, &cookie, "Public Net").await;
     let session_id = start_session(&app, &cookie, &definition_id).await;
-    let owner_id = account_id(&app, &cookie).await;
+    let owner_id = own_account_id(&app, &cookie).await;
     owner_add_check_in(&app, &session_id, &cookie, "N1CCK").await;
 
     // No cookie at all — the account-less read resolves.
@@ -1838,7 +2569,7 @@ async fn public_live_events_are_redacted_no_actor_or_internal_ids() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let definition_id = create_net(&app, &cookie, "Public Events Net").await;
     let session_id = start_session(&app, &cookie, &definition_id).await;
-    let owner_id = account_id(&app, &cookie).await;
+    let owner_id = own_account_id(&app, &cookie).await;
     owner_add_check_in(&app, &session_id, &cookie, "N1CCK").await;
 
     let (status, raw) = get_raw(
@@ -1888,7 +2619,7 @@ async fn public_ws_receives_redacted_snapshot_then_redacted_delta() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let definition_id = create_net(&app, &cookie, "Public WS Net").await;
     let session_id = start_session(&app, &cookie, &definition_id).await;
-    let owner_id = account_id(&app, &cookie).await;
+    let owner_id = own_account_id(&app, &cookie).await;
     let addr = app.spawn_server().await;
 
     // No cookie — the public stream is account-less.
@@ -1946,6 +2677,9 @@ async fn public_ws_delta_omits_the_signal_report_but_carries_staying() {
     // `staying` deliberately DOES cross; both halves are asserted here so
     // neither can be relaxed without a red.
     let app = test_app().await;
+    // Not bare digits: the frame also carries a random id and a timestamp, and
+    // either can contain any short run of them.
+    const REPORT: &str = "59 QSB";
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let definition_id = create_net(&app, &cookie, "Public Report Net").await;
     let session_id = start_session(&app, &cookie, &definition_id).await;
@@ -1965,7 +2699,7 @@ async fn public_ws_delta_omits_the_signal_report_but_carries_staying() {
         &format!("/api/net-sessions/{session_id}/check-ins"),
         Some(json!({
             "callsign": "N1CCK",
-            "signalReport": "59",
+            "signalReport": REPORT,
             "staying": "staying-for-comments",
         })),
         Some(&cookie),
@@ -1986,7 +2720,7 @@ async fn public_ws_delta_omits_the_signal_report_but_carries_staying() {
         "a public WS delta's payload carries no signalReport, even when the owner set one"
     );
     assert!(
-        !delta_raw.contains("599"),
+        !delta_raw.contains(REPORT),
         "the raw public WS delta bytes never carry the report: {delta_raw}"
     );
     // NOW TRUE: staying crosses the public delta with the value the
@@ -2084,7 +2818,7 @@ async fn public_reads_are_ip_governed_but_bare_router_serves_them_ungoverned() {
     );
 
     // The bare router (no ConnectInfo) serves the same read ungoverned — 200,
-    // never a 500 from the SmartIpKeyExtractor without a peer IP.
+    // never a 500 from the governor's key extractor without a peer IP.
     let (status, _) = get_raw(app.router(), &uri, None).await;
     assert_eq!(
         status,
@@ -2358,5 +3092,572 @@ async fn the_public_frequency_delta_names_the_connection_it_moved() {
             .len(),
         2,
         "exactly the two keys the split decided on: {delta}"
+    );
+}
+
+// --- the next frame -----------------------------------------------------------
+
+/// Reads the next frame of any type, asserting one arrives.
+async fn next_frame(ws: &mut WsStream) -> Value {
+    try_next_frame(ws, 5_000)
+        .await
+        .expect("a frame arrives within the window")
+}
+
+/// The log folded up to and including `seq`, read back from Postgres: the
+/// answer a frame labelled `seq` must carry, computed independently of the
+/// publisher.
+async fn fold_through(app: &TestApp, session_id: Uuid, seq: u64) -> SessionState {
+    let events = app
+        .state
+        .live
+        .session_events
+        .events_since(session_id, 0)
+        .await
+        .expect("load full log");
+    let through: Vec<SessionEvent> = events.into_iter().filter(|e| e.seq <= seq).collect();
+    replay(&through, 0)
+}
+
+fn uuid_or_null(id: Option<Uuid>) -> Value {
+    id.map_or(Value::Null, |id| json!(id))
+}
+
+/// Asserts an owner frame equals the fold at its own seq.
+async fn assert_owner_frame_is_the_fold(app: &TestApp, session_id: Uuid, frame: &Value) {
+    let seq = frame["seq"].as_u64().expect("a next frame carries seq");
+    let state = fold_through(app, session_id, seq).await;
+    let next = next_station(&state);
+    assert_eq!(
+        frame["next"],
+        uuid_or_null(next.check_in_id()),
+        "next at {seq}"
+    );
+    assert_eq!(
+        frame["roundComplete"],
+        next.round_complete(),
+        "roundComplete at {seq}"
+    );
+}
+
+/// Asserts a public frame equals the fold at its own seq.
+async fn assert_public_frame_is_the_fold(app: &TestApp, session_id: Uuid, frame: &Value) {
+    let seq = frame["seq"].as_u64().expect("a next frame carries seq");
+    let state = fold_through(app, session_id, seq).await;
+    let view: Vec<Uuid> = roster_view(&state).iter().map(|e| e.check_in_id).collect();
+    assert_eq!(
+        frame["next"],
+        uuid_or_null(next_station(&state).check_in_id()),
+        "next at {seq}"
+    );
+    assert_eq!(frame["viewOrder"], json!(view), "viewOrder at {seq}");
+}
+
+fn frame_keys(frame: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = frame
+        .as_object()
+        .expect("a frame is an object")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+async fn owner_summary(app: &TestApp, session_id: &str, cookie: &str) -> Value {
+    let (status, body) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}"),
+        None,
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body
+}
+
+fn check_in_ids(summary: &Value) -> Vec<String> {
+    summary["roster"]
+        .as_array()
+        .expect("roster")
+        .iter()
+        .map(|e| e["checkInId"].as_str().expect("checkInId").to_owned())
+        .collect()
+}
+
+async fn advance(
+    app: &TestApp,
+    session_id: &str,
+    cookie: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> StatusCode {
+    let roll_seq = owner_summary(app, session_id, cookie).await["rollSeq"]
+        .as_u64()
+        .expect("rollSeq");
+    advance_at(app, session_id, cookie, roll_seq, from, to).await
+}
+
+/// An advance against a `rollSeq` read earlier, so the POST itself is the only
+/// await a caller racing it has to overlap.
+async fn advance_at(
+    app: &TestApp,
+    session_id: &str,
+    cookie: &str,
+    roll_seq: u64,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> StatusCode {
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/advance"),
+        Some(json!({ "outcome": "worked", "from": from, "to": to, "expectedRollSeq": roll_seq })),
+        Some(cookie),
+    )
+    .await;
+    status
+}
+
+#[tokio::test]
+async fn the_owner_snapshot_carries_the_same_next_as_the_rest_read() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Snapshot Next Net").await;
+    owner_add_check_in(&app, &session_id, &cookie, "K1AAA").await;
+    owner_add_check_in(&app, &session_id, &cookie, "K1BBB").await;
+    let addr = app.spawn_server().await;
+
+    let mut ws = connect_ws(addr, &session_id, None, Some(&cookie))
+        .await
+        .expect("owner upgrades");
+    let snapshot = next_frame(&mut ws).await;
+    assert_eq!(snapshot["type"], "snapshot");
+    let summary = owner_summary(&app, &session_id, &cookie).await;
+    assert!(
+        summary["next"].is_string(),
+        "a live roster has a next station"
+    );
+    assert_eq!(snapshot["session"]["next"], summary["next"]);
+    assert_eq!(
+        snapshot["session"]["roundComplete"],
+        summary["roundComplete"]
+    );
+    assert!(
+        try_next_frame(&mut ws, 300).await.is_none(),
+        "a fresh connect sends no next frame; the snapshot carries it"
+    );
+}
+
+#[tokio::test]
+async fn a_multi_event_command_streams_its_events_then_exactly_one_next_frame() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Multi Event Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    for call in ["K1AAA", "K1BBB", "K1CCC"] {
+        owner_add_check_in(&app, &session_id, &cookie, call).await;
+    }
+    let ids = check_in_ids(&owner_summary(&app, &session_id, &cookie).await);
+    let addr = app.spawn_server().await;
+    let mut ws = connect_ws(addr, &session_id, None, Some(&cookie))
+        .await
+        .expect("owner upgrades");
+    assert_eq!(next_frame(&mut ws).await["type"], "snapshot");
+
+    assert_eq!(
+        advance(&app, &session_id, &cookie, None, Some(&ids[0])).await,
+        StatusCode::OK
+    );
+    let moved = next_frame(&mut ws).await;
+    assert_eq!(moved["type"], "event");
+    let first_next = next_frame(&mut ws).await;
+    assert_eq!(first_next["type"], "next");
+    assert_eq!(first_next["seq"], moved["seq"]);
+    assert_eq!(first_next["next"], ids[1].as_str());
+
+    assert_eq!(
+        advance(&app, &session_id, &cookie, Some(&ids[0]), Some(&ids[1])).await,
+        StatusCode::OK
+    );
+    let outcome = next_frame(&mut ws).await;
+    let cursor = next_frame(&mut ws).await;
+    assert_eq!(
+        (outcome["type"].as_str(), outcome["kind"].as_str()),
+        (Some("event"), Some("station.outcome-set")),
+        "no frame arrives between a command's events"
+    );
+    assert_eq!(
+        (cursor["type"].as_str(), cursor["kind"].as_str()),
+        (Some("event"), Some("cursor.moved"))
+    );
+    let frame = next_frame(&mut ws).await;
+    assert_eq!(frame["type"], "next");
+    assert_eq!(
+        frame["seq"], cursor["seq"],
+        "the frame answers for the commit's last seq"
+    );
+    assert_eq!(frame["next"], ids[2].as_str());
+    assert_owner_frame_is_the_fold(&app, sid, &frame).await;
+    assert!(
+        try_next_frame(&mut ws, 300).await.is_none(),
+        "one next frame per commit"
+    );
+}
+
+#[tokio::test]
+async fn each_socket_receives_its_own_next_frame_shape() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Frame Shape Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    let addr = app.spawn_server().await;
+    let mut owner = connect_ws(addr, &session_id, None, Some(&cookie))
+        .await
+        .expect("owner upgrades");
+    let mut public = connect_public_ws(addr, &session_id, None)
+        .await
+        .expect("public upgrades");
+    assert_eq!(next_frame(&mut owner).await["type"], "snapshot");
+    assert_eq!(next_frame(&mut public).await["type"], "snapshot");
+
+    owner_add_check_in(&app, &session_id, &cookie, "K1AAA").await;
+
+    assert_eq!(next_frame(&mut owner).await["type"], "event");
+    let owner_frame = next_frame(&mut owner).await;
+    assert_eq!(
+        frame_keys(&owner_frame),
+        ["next", "roundComplete", "seq", "type"]
+    );
+    assert_owner_frame_is_the_fold(&app, sid, &owner_frame).await;
+
+    assert_eq!(next_frame(&mut public).await["type"], "event");
+    let public_frame = next_frame(&mut public).await;
+    assert_eq!(
+        frame_keys(&public_frame),
+        ["next", "seq", "type", "viewOrder"]
+    );
+    assert_public_frame_is_the_fold(&app, sid, &public_frame).await;
+    assert_eq!(public_frame["seq"], owner_frame["seq"]);
+}
+
+// Two commands joined on one session commit close together. Each frame must
+// carry the answer at its own seq, not at whatever the log held when the frame
+// was computed. The pair moves the answer whichever commits first: working the
+// only station leaves the newcomer next, and adding the newcomer changes the
+// view. Several sessions widen the window in which the two interleave.
+#[tokio::test]
+async fn two_commits_close_together_each_frame_answers_for_its_own_seq() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let addr = app.spawn_server().await;
+    for round in 0..6 {
+        let session_id = fresh_started_session(&app, &cookie, &format!("Close Net {round}")).await;
+        let sid = Uuid::parse_str(&session_id).unwrap();
+        owner_add_check_in(&app, &session_id, &cookie, "K1AAA").await;
+        let first = check_in_ids(&owner_summary(&app, &session_id, &cookie).await)[0].clone();
+        let mut owner = connect_ws(addr, &session_id, None, Some(&cookie))
+            .await
+            .expect("owner upgrades");
+        let mut public = connect_public_ws(addr, &session_id, None)
+            .await
+            .expect("public upgrades");
+        assert_eq!(next_frame(&mut owner).await["type"], "snapshot");
+        assert_eq!(next_frame(&mut public).await["type"], "snapshot");
+
+        // The token is read before the race so both POSTs are in flight
+        // together; a check-in does not move it.
+        let roll_seq = owner_summary(&app, &session_id, &cookie).await["rollSeq"]
+            .as_u64()
+            .expect("rollSeq");
+        let (advanced, ()) = tokio::join!(
+            advance_at(&app, &session_id, &cookie, roll_seq, None, Some(&first)),
+            owner_add_check_in(&app, &session_id, &cookie, "K1BBB"),
+        );
+        assert_eq!(advanced, StatusCode::OK, "the two commands do not conflict");
+
+        let mut owner_frames = Vec::new();
+        while owner_frames.len() < 2 {
+            let frame = next_frame(&mut owner).await;
+            if frame["type"] == "next" {
+                owner_frames.push(frame);
+            }
+        }
+        let mut public_frames = Vec::new();
+        while public_frames.len() < 2 {
+            let frame = next_frame(&mut public).await;
+            if frame["type"] == "next" {
+                public_frames.push(frame);
+            }
+        }
+        assert_ne!(
+            owner_frames[0]["seq"], owner_frames[1]["seq"],
+            "two commits yield frames at two seqs"
+        );
+        for frame in &owner_frames {
+            assert_owner_frame_is_the_fold(&app, sid, frame).await;
+        }
+        for frame in &public_frames {
+            assert_public_frame_is_the_fold(&app, sid, frame).await;
+        }
+        let kept = owner_frames
+            .iter()
+            .max_by_key(|f| f["seq"].as_u64())
+            .expect("two frames");
+        let summary = owner_summary(&app, &session_id, &cookie).await;
+        assert_eq!(
+            kept["next"], summary["next"],
+            "the highest-seq frame is current"
+        );
+        assert_eq!(kept["seq"], summary["latestSeq"]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_command_publishes_nothing_and_a_close_publishes_a_null_next() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Closing Net").await;
+    owner_add_check_in(&app, &session_id, &cookie, "K1AAA").await;
+    let addr = app.spawn_server().await;
+    let mut ws = connect_ws(addr, &session_id, None, Some(&cookie))
+        .await
+        .expect("owner upgrades");
+    let snapshot = next_frame(&mut ws).await;
+    assert!(snapshot["session"]["next"].is_string());
+
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let closed = next_frame(&mut ws).await;
+    assert_eq!(closed["kind"], "session.closed");
+    let frame = next_frame(&mut ws).await;
+    assert_eq!(frame["type"], "next");
+    assert_eq!(frame["seq"], closed["seq"]);
+    assert!(
+        frame["next"].is_null(),
+        "a closed session has no next station"
+    );
+    assert_eq!(frame["roundComplete"], false);
+
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/check-ins"),
+        Some(json!({ "callsign": "K1BBB" })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        try_next_frame(&mut ws, 300).await.is_none(),
+        "a refused command publishes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_ends_with_a_fresh_next_frame_on_both_sockets() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Resume Next Net").await;
+    owner_add_check_in(&app, &session_id, &cookie, "K1AAA").await;
+    owner_add_check_in(&app, &session_id, &cookie, "K1BBB").await;
+    let summary = owner_summary(&app, &session_id, &cookie).await;
+    let latest = summary["latestSeq"].as_u64().expect("latestSeq");
+    let addr = app.spawn_server().await;
+
+    let mut owner = connect_ws(addr, &session_id, Some(1), Some(&cookie))
+        .await
+        .expect("owner resumes");
+    let mut public = connect_public_ws(addr, &session_id, Some(1))
+        .await
+        .expect("public resumes");
+    for ws in [&mut owner, &mut public] {
+        let mut last_event = 1;
+        let frame = loop {
+            let frame = next_frame(ws).await;
+            if frame["type"] != "event" {
+                break frame;
+            }
+            last_event = frame["seq"].as_u64().expect("seq");
+        };
+        assert_eq!(last_event, latest, "the replay reaches the latest seq");
+        assert_eq!(frame["type"], "next", "the replay ends with a next frame");
+        assert_eq!(frame["seq"], latest);
+        assert_eq!(frame["next"], summary["next"]);
+    }
+
+    let mut caught_up = connect_ws(addr, &session_id, Some(latest), Some(&cookie))
+        .await
+        .expect("a caught-up owner resumes");
+    let frame = next_frame(&mut caught_up).await;
+    assert_eq!(
+        frame["type"], "next",
+        "a resume with nothing to replay still sends one"
+    );
+    assert_eq!(frame["seq"], latest);
+}
+
+// The interleaving the concurrent test above can only hope for, forced: a second
+// commit lands before the first commit's publisher reads the log. The first
+// commit's frame must still answer for the first commit's seq.
+#[tokio::test]
+async fn a_frame_published_after_a_later_commit_still_answers_for_its_own_seq() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Late Publish Net").await;
+    let sid = Uuid::parse_str(&session_id).unwrap();
+    owner_add_check_in(&app, &session_id, &cookie, "K1AAA").await;
+    let only = Uuid::parse_str(&check_in_ids(&owner_summary(&app, &session_id, &cookie).await)[0])
+        .expect("check-in id");
+    let addr = app.spawn_server().await;
+    let mut owner = connect_ws(addr, &session_id, None, Some(&cookie))
+        .await
+        .expect("owner upgrades");
+    let mut public = connect_public_ws(addr, &session_id, None)
+        .await
+        .expect("public upgrades");
+    assert_eq!(next_frame(&mut owner).await["type"], "snapshot");
+    assert_eq!(next_frame(&mut public).await["type"], "snapshot");
+
+    let first = SessionEventLog::new(app.pool.clone())
+        .append(
+            sid,
+            &SessionEventBody::CursorMoved {
+                check_in_id: Some(only),
+            },
+            None,
+            1_700_000_100_000,
+        )
+        .await
+        .expect("append the first commit");
+    let second = SessionEventLog::new(app.pool.clone())
+        .append(
+            sid,
+            &SessionEventBody::CheckinAdded {
+                check_in_id: Uuid::now_v7(),
+                callsign: parse_callsign("K1BBB").expect("valid callsign"),
+                client_event_id: None,
+                signal_report: None,
+                staying: netroll_domain::check_in::StayingStatus::InAndOut,
+                name: None,
+                location: None,
+                grid: None,
+                source: netroll_domain::check_in::CheckInSource::Staff,
+                via: None,
+                relayed_by: None,
+                added_by_callsign: None,
+            },
+            None,
+            1_700_000_100_001,
+        )
+        .await
+        .expect("append the second commit");
+    assert!(second.seq > first.seq);
+    app.state
+        .commit_publisher()
+        .publish_commit(sid, std::slice::from_ref(&first))
+        .await;
+
+    assert_eq!(next_frame(&mut owner).await["seq"], first.seq);
+    let owner_frame = next_frame(&mut owner).await;
+    assert_eq!(owner_frame["type"], "next");
+    assert_eq!(owner_frame["seq"], first.seq);
+    assert!(
+        owner_frame["next"].is_null(),
+        "the cursor holds the only station at that seq"
+    );
+    assert_owner_frame_is_the_fold(&app, sid, &owner_frame).await;
+
+    assert_eq!(next_frame(&mut public).await["seq"], first.seq);
+    let public_frame = next_frame(&mut public).await;
+    assert_eq!(public_frame["seq"], first.seq);
+    assert_eq!(public_frame["viewOrder"], json!([only]));
+    assert_public_frame_is_the_fold(&app, sid, &public_frame).await;
+}
+
+// --- Owner-only callsigns: `addedByCallsign` and `activeNcsCallsign` -----
+
+#[tokio::test]
+async fn the_owner_checkin_added_delta_names_its_logger_and_the_public_delta_does_not() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Logger Net").await;
+    let addr = app.spawn_server().await;
+    let mut owner = connect_ws(addr, &session_id, None, Some(&cookie))
+        .await
+        .expect("owner upgrades");
+    let _ = next_json(&mut owner).await;
+    let mut public = connect_public_ws(addr, &session_id, None)
+        .await
+        .expect("public upgrades");
+    let _ = next_json(&mut public).await;
+
+    owner_add_check_in(&app, &session_id, &cookie, "K0ABC").await;
+
+    let owner_delta = loop {
+        let frame = next_json(&mut owner).await;
+        if frame["type"] == "event" {
+            break frame;
+        }
+    };
+    assert_eq!(owner_delta["kind"], "checkin.added");
+    assert_eq!(owner_delta["payload"]["addedByCallsign"], "W1AW");
+    let public_delta = loop {
+        let frame = next_json(&mut public).await;
+        if frame["type"] == "event" {
+            break frame;
+        }
+    };
+    assert_eq!(public_delta["kind"], "checkin.added");
+    assert!(
+        !public_delta["payload"]
+            .as_object()
+            .expect("payload")
+            .contains_key("addedByCallsign")
+    );
+}
+
+#[tokio::test]
+async fn the_owner_snapshot_names_net_control_and_the_public_snapshot_does_not() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let session_id = fresh_started_session(&app, &cookie, "Snapshot Net").await;
+    // Closed first: the field is the account in control at close.
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let addr = app.spawn_server().await;
+
+    let mut owner = connect_ws(addr, &session_id, None, Some(&cookie))
+        .await
+        .expect("owner upgrades");
+    let owner_snapshot = next_json(&mut owner).await;
+    assert_eq!(owner_snapshot["type"], "snapshot");
+    assert_eq!(owner_snapshot["session"]["activeNcsCallsign"], "W1AW");
+
+    let mut public = connect_public_ws(addr, &session_id, None)
+        .await
+        .expect("public upgrades");
+    let public_snapshot = next_json(&mut public).await;
+    assert_eq!(public_snapshot["type"], "snapshot");
+    assert!(
+        !public_snapshot["session"]
+            .as_object()
+            .expect("session")
+            .contains_key("activeNcsCallsign")
     );
 }

@@ -3,7 +3,7 @@ title: "Self-hosting quickstart"
 description: "Stand up your own NetRoll instance from a compose file: the app container, Postgres, the environment variables the app refuses to boot without, and a first sign-in."
 docType: "quickstart"
 audience: ["self-hoster"]
-lastVerified: "2026-09-14"
+lastVerified: "2027-01-01"
 ---
 
 # Self-hosting quickstart
@@ -24,6 +24,8 @@ Get a working NetRoll instance running, sign in to it, and confirm email deliver
   database, which is all the permission a trusted extension needs. On a Postgres you don't
   operate, check the provider's extension allow-list first — see
   [Upgrade an instance](upgrade-an-instance.md#if-the-container-exits-with-an-extension-error).
+  Keep the database's default `en_US.utf8` locale too; the official image already uses it, and
+  [the deployment model](deployment-model.md) says why it matters.
 
 ## Steps
 
@@ -36,12 +38,15 @@ services:
         restart: unless-stopped
         env_file: .env
         ports:
-            - '8080:3000' # host:container — the container side must equal PORT
+            - '127.0.0.1:8080:3000' # host:container — the container side must equal PORT
         volumes:
             # Uploaded avatars: the only user data outside Postgres.
             - netroll-avatars:/app/data/avatars
+        # The app exits if the database does not answer within 5 seconds, so it is started
+        # only once Postgres is healthy.
         depends_on:
-            - postgres
+            postgres:
+                condition: service_healthy
         # Podman ignores the published image's own HEALTHCHECK, so it's repeated here.
         healthcheck:
             test: ['CMD', '/usr/bin/curl', '-fsS', '-o', '/dev/null', 'http://127.0.0.1:3000/healthz']
@@ -59,6 +64,12 @@ services:
             POSTGRES_DB: netroll
         volumes:
             - netroll-pgdata:/var/lib/postgresql
+        healthcheck:
+            test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U netroll -d netroll']
+            interval: 5s
+            timeout: 3s
+            start_period: 30s
+            retries: 5
 
 volumes:
     netroll-avatars:
@@ -67,14 +78,18 @@ volumes:
 
 To build the image yourself instead of pulling it, run `podman build -f Containerfile .`. The
 shipped `deploy/compose.prod.yml` is the same stack with a different published port — it uses
-`3001:3000`, so proxy to `3001` rather than `8080` if you copy that file instead of the one
-above — and an image repository you can override with `IMAGE_REF`; [`deploy/README.md`](https://github.com/nkbooth/netroll/blob/main/deploy/README.md)
+`3001:3000`, on `APP_BIND_ADDRESS` (loopback unless you set it), so proxy to `3001` rather
+than `8080` if you copy that file instead of the one above — and an image repository you can
+override with `IMAGE_REF`;
+[`deploy/README.md`](https://github.com/nkbooth/netroll/blob/main/deploy/README.md)
 is the file of record for what each shipped file is and for every variable the templates set.
 
 ### Step 2: Write the `.env`
 
-Four values are required. The app refuses to boot without them rather than falling back to
-something wrong:
+Set these. If any one is missing the stack refuses to start, with four exceptions: `PORT` defaults
+to `3000`, the app can't tell whether your relay needs `SMTP_PASSWORD`, a relay that takes mail
+without a login needs no `SMTP_USERNAME`, and without `TRUSTED_PROXIES` the app starts but allows
+only 64 live connections in all (see below):
 
 ```bash
 PORT=3000
@@ -87,10 +102,24 @@ SMTP_HOST=smtp.example.com
 SMTP_PORT=587
 SMTP_USERNAME=...
 SMTP_PASSWORD=...
+
+TRUSTED_PROXIES=10.0.0.0/8
 ```
 
 `PUBLIC_BASE_URL` is the origin emailed magic links point at. Set it to the public URL your
 reverse proxy serves, not to the container's address.
+
+The app encrypts mail to the relay when `SMTP_USERNAME` is set. If your relay takes mail without a
+login, leave out the username and password and set `SMTP_ALLOW_PLAINTEXT=true`. Sign-in links then reach
+the relay unencrypted, so do this only on a network you trust; see
+[Encryption and login](../reference/configuration.md#encryption-and-login).
+
+`TRUSTED_PROXIES` names the addresses your proxy's connections arrive from, as the app sees them.
+`10.0.0.0/8` is the range Podman gives compose networks; under Docker, use `172.16.0.0/12`, the
+range it allocates from first. Without it every visitor behind the proxy shares one client's 64 live
+connections, which caps the whole instance at 64 open consoles and live pages. See [Trusted
+proxies](../reference/configuration.md#trusted-proxies) before you widen it or publish the port to
+other machines.
 
 Everything else is optional and off by default. See the
 [configuration reference](../reference/configuration.md) for the full set, including QRZ
@@ -113,6 +142,13 @@ and two are enforced together; a starting point is
 
 The container side of the port mapping must equal `PORT`. If you change `PORT`, change the
 mapping too, or the host port forwards to nothing.
+
+The compose file publishes on `127.0.0.1`, so only a proxy on the same machine reaches the app.
+Keep it that way: a client that reaches the port directly can write its own `X-Forwarded-For`
+and choose its rate-limit bucket. If your proxy runs on another host, publish on an address only
+the proxy can reach, and see
+[Trusted proxies](../reference/configuration.md#trusted-proxies) for the setting that decides
+whose forwarded headers are believed.
 
 ### Step 5: Sign in
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactElement } from "react";
 import { useParams } from "react-router";
 import { useStore } from "zustand";
@@ -8,7 +8,7 @@ import { useStore } from "zustand";
 import { useCurrentAccount } from "../auth/useCurrentAccount";
 import { Breadcrumb } from "../../ui/components/Breadcrumb";
 import { Panel } from "../../ui/components/Panel";
-import { formatElapsedHms } from "../../ui/util/humanizeTime";
+import { formatDurationHm, formatElapsedHms } from "../../ui/util/humanizeTime";
 import { ResponsiveList } from "../../ui/layout/ResponsiveList";
 import { ConnectionStatus } from "./ConnectionStatus";
 import { ReplayingState } from "./ReplayingState";
@@ -17,8 +17,11 @@ import { RosterEntry } from "./RosterEntry";
 import { SelfCheckInControl } from "./SelfCheckInControl";
 import type { OwnCheckIn } from "./SelfCheckInControl";
 import { getPublicEventsSince, getPublicSession } from "./sessionApi";
-import { buildRoster, displayedConnection, selectYourTurnCheckInId } from "./sessionStore";
+import { buildRoster, displayedConnection } from "./sessionStore";
 import { useSessionStream } from "./useSessionStream";
+import { useSessionAlerts } from "./useSessionAlerts";
+import { LiveChannelRegion } from "./LiveChannelRegion";
+import type { ChannelLine } from "./alertQueue";
 import type { SessionEndpoints } from "./useSessionStream";
 import { tokens } from "../../ui/tokens/tokens";
 import {
@@ -40,6 +43,15 @@ import {
  * neutral not-found state — NEVER a redirect to `/sign-in`, because this view is
  * for a visitor with no account by design.
  */
+
+/** The eyebrow over a closed net's title. */
+export const PUBLIC_CLOSED_EYEBROW = "Net closed";
+
+/** What channel 3 says once when the net closes under the viewer. */
+export const PUBLIC_CLOSED_LINE = "Net closed.";
+
+/** The id of the title heading, which takes focus when the net closes under the viewer. */
+export const PUBLIC_CLOSED_HEADING_ID = "public-closed-heading";
 
 /** The account-less redacted endpoint set — a module constant (stable ref). */
 const PUBLIC_ENDPOINTS: SessionEndpoints = {
@@ -70,10 +82,9 @@ const sessionHeaderStyle: CSSProperties = {
 };
 
 const eyebrowStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
+  fontSize: tokens.typography.label.fontSize,
   fontWeight: 800,
   letterSpacing: "0.11em",
-  textTransform: "uppercase",
   color: "var(--accent-ink)",
 };
 
@@ -96,6 +107,14 @@ const freqStyle: CSSProperties = {
   padding: "var(--space-2) var(--space-3)",
   fontSize: "14px",
 };
+
+// The static tag in the pill's place once closed: the console's closed green, no dot, no pulse.
+const closedTagStyle: CSSProperties = {
+  ...eyebrowStyle,
+  color: "var(--staying)",
+};
+
+const SILENT_LINE: ChannelLine = { text: "", seq: 0 };
 
 const headerRightStyle: CSSProperties = { display: "flex", flexDirection: "column", alignItems: "flex-end" };
 
@@ -162,11 +181,33 @@ function PublicLiveSessionForSession({
   // their account unlocks the self-check-in control + the YourTurnIndicator. An
   // account-less viewer resolves to `null` and stays strictly read-only.
   const { account } = useCurrentAccount();
+  // Lost the server only: the participant page hears no Emergency alert.
+  const alerts = useSessionAlerts({ store, accountId: null, viewerRole: null });
 
   const transport = useStore(store, (s) => s.connection);
   const session = useStore(store, (s) => s.session);
   const meta = useStore(store, (s) => s.meta);
   const pending = useStore(store, (s) => s.pending);
+  const nextCheckInId = useStore(store, (s) => s.next.checkInId);
+  const closed = session.lifecycle === "closed";
+  // The public stream strips `clientEventId` from every echo, so the store can
+  // never reconcile the viewer's own pending check-in by id. The server forces
+  // a self check-in's callsign to the account's own, and Check in is offered
+  // only while the viewer has no row, so a folded SELF row with the pending
+  // callsign is that echo, whether it came live, by catch-up or by a seed. A
+  // staff row for the same callsign is net control's, not the echo.
+  useLayoutEffect(() => {
+    const settled = [...pending.values()].filter(
+      (entry) =>
+        entry.source === "self" &&
+        session.roster.some(
+          (row) => row.source === "self" && row.callsign.toUpperCase() === entry.callsign.toUpperCase(),
+        ),
+    );
+    for (const entry of settled) {
+      store.getState().removePending(entry.clientEventId);
+    }
+  }, [store, pending, session.roster]);
   // Memoize on the stable roster/pending/cursor refs — a selector returning a
   // fresh array would loop useSyncExternalStore. buildRoster is now called WITH
   // the worked-station cursor so the public roster renders the
@@ -179,35 +220,34 @@ function PublicLiveSessionForSession({
         undefined,
         undefined,
         undefined,
-        session.workingCheckInId,
+        closed ? null : session.workingCheckInId,
         // The public page resolves the label the same way the
         // console does, against the same `connections` the public snapshot
         // already carries.
         session.connections,
       ),
-    [session.roster, pending, session.workingCheckInId, session.connections],
+    [session.roster, pending, session.workingCheckInId, session.connections, closed],
   );
   // An account-less viewer sees net-paused too — the stalled
   // control status is public radio data, derived from the folded controlState.
   const connection = displayedConnection(transport, session.controlState);
   // The self-check-in write is a
-  // roster mutation, so it freezes while stalled exactly like LiveSessionPage's
-  // FrequencyControl/QuickAddRow — UX only, the server 409s `session-paused`
+  // roster mutation, so it freezes while stalled exactly like the console's
+  // Change frequency… and magic-bar check-ins — UX only, the server 409s `session-paused`
   // regardless.
   const stalled = session.controlState === "stalled";
 
   const ownCallsign = account?.callsign ?? null;
-  // The viewer's own next-up row — a pure selector over the display-order
-  // roster + cursor + own callsign. `null` unless the viewer's row is next up.
-  // The public snapshot and delta now carry the ordering mode, and
-  // the selector needs it — under worked-sink "next up" is the top of the
-  // unworked group, which can sit ABOVE the cursor.
-  const yourTurnCheckInId = selectYourTurnCheckInId(
-    session.roster,
-    session.workingCheckInId,
-    ownCallsign,
-    session.rosterOrderMode,
-  );
+  // The server names the next station; this page only asks whether that row is
+  // the viewer's own, by callsign, which the redacted roster still carries.
+  const nextEntry = session.roster.find((e) => e.checkInId === nextCheckInId);
+  const yourTurnCheckInId =
+    !closed &&
+    nextEntry !== undefined &&
+    ownCallsign !== null &&
+    nextEntry.callsign.toUpperCase() === ownCallsign.toUpperCase()
+      ? nextEntry.checkInId
+      : null;
   // The viewer's OWN folded entry (callsign match), for the self toggle/checkout.
   const ownEntry =
     ownCallsign === null
@@ -217,16 +257,56 @@ function PublicLiveSessionForSession({
     ownEntry === undefined
       ? null
       : { checkInId: ownEntry.checkInId, staying: ownEntry.staying, version: ownEntry.version };
+  // The server lets a participant edit or check out only an entry they added
+  // themselves (`owns_check_in`); a row net control typed for their callsign
+  // 403s, so it gets a pointer to net control instead of dead buttons.
+  const enteredByNetControl = ownEntry !== undefined && ownEntry.source !== "self";
 
-  // Ticks the session-header "Elapsed" stat once a second while live.
+  // Ticks the session-header "Elapsed" stat once a second; a closed net's Duration is fixed, so
+  // nothing ticks once closed.
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
+    if (closed) {
+      return undefined;
+    }
     const tick = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(tick);
-  }, []);
+  }, [closed]);
+
+  // Said once on the move from live to closed, never for a net that loads closed. After it the
+  // regions say nothing more: transport news about a net that is over is noise.
+  const [closedLine, setClosedLine] = useState<ChannelLine>(SILENT_LINE);
+  // Empties an alert already standing when the net is found closed. One per mount: the region
+  // skips a line object it has written before, so a shared one would clear only the first page.
+  const [clearedAlert] = useState<ChannelLine>(() => ({ text: "", seq: 1 }));
+  const closedHeadingRef = useRef<HTMLHeadingElement>(null);
+  const lifecycleRef = useRef(session.lifecycle);
+  useLayoutEffect(() => {
+    const was = lifecycleRef.current;
+    lifecycleRef.current = session.lifecycle;
+    if (was !== "live" || session.lifecycle !== "closed") {
+      return;
+    }
+    setClosedLine({ text: PUBLIC_CLOSED_LINE, seq: 1 });
+    // The closing commit has removed the footer, and a removed control drops focus to <body>
+    // with no blur: focus moves only from there, wherever else it was it stays.
+    if (document.activeElement === document.body) {
+      closedHeadingRef.current?.focus();
+    }
+  }, [session.lifecycle]);
+
+  // The first two children of every phase's <main>, so React keeps the same
+  // nodes from loading on: a region mounted with its message is not heard.
+  const alertRegion = <LiveChannelRegion channel={4} line={closed ? clearedAlert : alerts.alert} />;
+  const connectionRegion = <LiveChannelRegion channel={3} line={closed ? closedLine : alerts.connection} />;
 
   if (phase.status === "loading") {
-    return <main style={pageStyle} />;
+    return (
+      <main style={pageStyle}>
+        {alertRegion}
+        {connectionRegion}
+      </main>
+    );
   }
 
   // `signed-out` here means the account-less snapshot resolved to null (a 404):
@@ -235,6 +315,8 @@ function PublicLiveSessionForSession({
   if (phase.status === "signed-out" || phase.status === "error") {
     return (
       <main style={pageStyle}>
+        {alertRegion}
+        {connectionRegion}
         <p role="status" style={notFoundStyle}>
           This session isn&rsquo;t available.
         </p>
@@ -254,6 +336,8 @@ function PublicLiveSessionForSession({
 
   return (
     <main style={pageStyle}>
+      {alertRegion}
+      {connectionRegion}
       <Breadcrumb
         items={[
           { label: "Nets", href: "/" },
@@ -262,12 +346,22 @@ function PublicLiveSessionForSession({
         ]}
       />
       <Panel style={panelStyle}>
-        <div style={sessionHeaderStyle} data-session-header>
+        <div style={sessionHeaderStyle} data-session-header data-lifecycle={session.lifecycle}>
         <div>
           <div style={eyebrowStyle}>
-            {session.lifecycle === "live" ? "Live net · you're watching" : "Net session"}
+            {closed
+              ? PUBLIC_CLOSED_EYEBROW
+              : session.lifecycle === "live"
+                ? "Live net · you're watching"
+                : "Net session"}
           </div>
-          <h2 style={titleStyle}>{definitionTitle}</h2>
+          {closed ? (
+            <h2 ref={closedHeadingRef} id={PUBLIC_CLOSED_HEADING_ID} tabIndex={-1} style={titleStyle}>
+              {definitionTitle}
+            </h2>
+          ) : (
+            <h2 style={titleStyle}>{definitionTitle}</h2>
+          )}
           {meta !== null && (
             <div style={freqStyle}>
               <span className="mono" style={{ fontSize: tokens.typography.callsign.fontSize, fontWeight: 800 }}>
@@ -277,26 +371,41 @@ function PublicLiveSessionForSession({
           )}
         </div>
         <div style={headerRightStyle}>
-          <ConnectionStatus connection={connection} />
+          {closed ? (
+            <span style={closedTagStyle} data-closed-tag>
+              Closed
+            </span>
+          ) : (
+            <ConnectionStatus connection={connection} />
+          )}
           <div style={statPairStyle}>
-            {session.startedAt !== null && (
+            {closed && (
+              <span>
+                Duration{" "}
+                <b className="mono" style={{ color: "var(--text)" }} data-stat="duration">
+                  {formatDurationHm(durationSeconds(session.startedAt, session.closedAt))}
+                </b>
+              </span>
+            )}
+            {!closed && session.startedAt !== null && (
               <span>
                 Elapsed{" "}
-                <b className="mono" style={{ color: "var(--text)" }}>
+                <b className="mono" style={{ color: "var(--text)" }} data-stat="elapsed">
                   {formatElapsedHms(session.startedAt, now)}
                 </b>
               </span>
             )}
             <span>
-              Checked in <b style={{ color: "var(--text)" }}>{session.roster.length}</b>
+              Checked in <b style={{ color: "var(--text)" }} data-stat="checked-in">{session.roster.length}</b>
             </span>
           </div>
         </div>
       </div>
 
       <div style={panelBodyStyle}>
-      {/* net-paused is a control render, not a transport resync trigger. */}
-      <ReplayingState connection={transport} onResync={resync} />
+      {/* Silent: channels 3 and 4 speak these. net-paused is a control
+          render, not a transport resync trigger. */}
+      {!closed && <ReplayingState connection={transport} onResync={resync} />}
 
       {/* Wrapped in ResponsiveList: wide roster content scrolls
           inside this container on a narrow desktop window, never the page
@@ -314,7 +423,7 @@ function PublicLiveSessionForSession({
               key={entry.key}
               entry={entry}
               showSourceBadge
-              showWorked
+              showWorking
               // Staying, precedence and the traffic count
               // reach EVERY observer — this page renders identically whether
               // `account` resolved to a signed-in participant or to `null`, and
@@ -341,28 +450,40 @@ function PublicLiveSessionForSession({
           make that signed-out routing branch unreachable in production.
           Hidden while stalled — a roster mutation the server refuses
           regardless. */}
-      {!stalled && (
-        <div style={selfCheckInBarStyle}>
+      {!stalled && !closed && (
+        <div style={selfCheckInBarStyle} data-self-check-in-bar>
           {ownCheckIn !== null && (
             <span style={selfCheckInTextStyle}>
               You&rsquo;re checked in as{" "}
               <span className="mono" style={{ color: "var(--text)", fontWeight: 800 }}>
                 {ownCallsign}
               </span>
-              . Toggle staying, or check out anytime.
+              .{" "}
+              {enteredByNetControl
+                ? "Net control checked you in — ask them to change it."
+                : "Toggle staying, or check out anytime."}
             </span>
           )}
-          <div style={{ marginLeft: "auto" }}>
-            <SelfCheckInControl
-              sessionId={sessionId}
-              store={store}
-              account={account}
-              ownCheckIn={ownCheckIn}
-            />
-          </div>
+          {!enteredByNetControl && (
+            <div style={{ marginLeft: "auto" }}>
+              <SelfCheckInControl
+                sessionId={sessionId}
+                store={store}
+                account={account}
+                ownCheckIn={ownCheckIn}
+              />
+            </div>
+          )}
         </div>
       )}
       </Panel>
     </main>
   );
+}
+
+function durationSeconds(startedAt: string | null, closedAt: string | null): number {
+  if (startedAt === null || closedAt === null) {
+    return 0;
+  }
+  return Math.max(0, Math.round((new Date(closedAt).getTime() - new Date(startedAt).getTime()) / 1000));
 }

@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-/**
- * Fetch wrapper for the PUBLIC discovery landing. A plain `fetch`
- * read (the architecture's "Discovery/read data: plain fetch" guidance — no
- * TanStack Query, which is not a dependency). No auth header or cookie is
- * required; failures arrive as RFC 9457 problem+json and surface as
- * `ProblemError` (reusing `authApi`'s `throwProblem`).
- */
+/** The PUBLIC discovery landing's read, and the filter vocabulary its URLs speak. No session is required. */
 
-import { throwProblem } from "../auth/authApi";
+import { requestJson } from "../../api/client";
 import type { NetConnection } from "../nets/netsApi";
 
 /** One discoverable net occurrence (backend `DiscoveryNetBody`): the redacted
@@ -43,8 +37,9 @@ export interface DiscoveryNet {
    * interface here would compile, satisfy the tests, and quietly become another
    * hand-written twin of a shape this repo already has one twin of. */
   connections: NetConnection[];
-  /** The connection that satisfied the band or mode filter, or `null` when
-   * neither was applied.
+  /** The connection that satisfied the band, mode and kind filters together,
+   * on a live row as on an upcoming one, or `null` when none of the three was
+   * applied.
    *
    * The SERVER decides this — it is the id its own filter predicate matched on.
    * Re-deriving it here would be a hand-written twin of that predicate, and a
@@ -54,8 +49,8 @@ export interface DiscoveryNet {
   matchedConnectionId: string | null;
 }
 
-/** The filters and ordering the SERVER actually applied to `upcoming`, keyed
- * by query-param name.
+/** The filters and ordering the SERVER actually applied, keyed by query-param
+ * name.
  *
  * `/api/discovery` is lenient about unrecognised keys, so a misspelled filter
  * is dropped without a 400; this is how a client can tell what survived. A
@@ -79,10 +74,9 @@ export interface DiscoveryNet {
  * not honour. Absent whenever the sort was honoured — a statement that is
  * always there states nothing.
  *
- * The filters and the ordering describe `upcoming` only — `activeNow` is never
- * filtered. The truncation statement, `truncated`, names the collections it
- * applies to and can name either. (This note used to say the whole object
- * "describes `upcoming` only", which was falsified and corrected.) */
+ * The filters narrow BOTH collections; the ordering is `upcoming`'s alone, and
+ * `activeNow` arrives in start order. The truncation statement, `truncated`,
+ * names the collections it applies to and can name either. */
 export interface AppliedDiscoveryQuery {
   q?: string;
   band?: string;
@@ -100,6 +94,9 @@ export interface AppliedDiscoveryQuery {
    * `"upcoming"`) in envelope order — ABSENT when nothing was cut. A collection
    * matching exactly its bound is complete and is not
    * named. There is no cursor and no `?limit=`: the cut is stated, not paged.
+   *
+   * `upcoming` is cut AFTER filtering; `activeNow` is cut BEFORE it, so a named
+   * `activeNow` can arrive short or empty and no filter reveals what was cut.
    *
    * Absence is meaningful here, so the `searchObjects` rule — throw on a
    * missing signal, never `?? []` — does NOT transfer to this key: a missing
@@ -222,11 +219,5 @@ function discoveryUrl(filters: DiscoveryFilters): string {
 export async function getDiscovery(
   filters: DiscoveryFilters = {},
 ): Promise<DiscoveryResponse> {
-  const response = await fetch(discoveryUrl(filters), {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as DiscoveryResponse;
+  return requestJson(discoveryUrl(filters));
 }

@@ -6,6 +6,7 @@
 //! Mode-shaping of the report INPUT is a frontend affordance only — the domain
 //! stores a bounded string and enforces no mode-specific format.
 
+use crate::lookup::LookupSource;
 use crate::profile::{
     ProfileError, is_bidi_control, parse_bounded_multiline_text, parse_bounded_text,
 };
@@ -173,6 +174,75 @@ impl TryFrom<&str> for CheckInSource {
             "staff" => Ok(CheckInSource::Staff),
             "self" => Ok(CheckInSource::SelfService),
             _ => Err(CheckInSourceParseError),
+        }
+    }
+}
+
+/// Which prefill source supplied the values a late enrichment carries: the
+/// callsign owner's NetRoll profile, this net's roster memory, or one of the two
+/// callbook providers. One vocabulary for the autofill preview's `source` and
+/// the `checkin.enriched` payload, spelled here once.
+///
+/// Wire and storage form is lowercase-kebab: `profile`, `roster-memory`, `qrz`,
+/// `hamcall`. [`TryFrom`] parses the exact token and nothing else, so a
+/// case-folded or otherwise novel value stored by a non-Rust writer surfaces as
+/// a decode error rather than being read as something it is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrichmentSource {
+    /// The callsign owner's own NetRoll profile.
+    Profile,
+    /// This net's roster memory, the identity its last check-in recorded.
+    RosterMemory,
+    /// The QRZ callbook, reached with the logging operator's credentials.
+    Qrz,
+    /// The hamcall.dev fallback, reached with no credentials.
+    Hamcall,
+}
+
+impl EnrichmentSource {
+    /// The stable lowercase-kebab wire/storage token. The single source of
+    /// truth the adapter persists and [`TryFrom`] parses back.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnrichmentSource::Profile => "profile",
+            EnrichmentSource::RosterMemory => "roster-memory",
+            EnrichmentSource::Qrz => "qrz",
+            EnrichmentSource::Hamcall => "hamcall",
+        }
+    }
+}
+
+/// An unrecognized `source` token on a stored `checkin.enriched` payload. No
+/// echoed input: the token is server-written, so a stranger is corruption, and
+/// the adapter maps it to an opaque decode error rather than a user message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrichmentSourceParseError;
+
+impl core::fmt::Display for EnrichmentSourceParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("unrecognized enrichment source token")
+    }
+}
+
+impl TryFrom<&str> for EnrichmentSource {
+    type Error = EnrichmentSourceParseError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "profile" => Ok(EnrichmentSource::Profile),
+            "roster-memory" => Ok(EnrichmentSource::RosterMemory),
+            "qrz" => Ok(EnrichmentSource::Qrz),
+            "hamcall" => Ok(EnrichmentSource::Hamcall),
+            _ => Err(EnrichmentSourceParseError),
+        }
+    }
+}
+
+impl From<LookupSource> for EnrichmentSource {
+    fn from(source: LookupSource) -> Self {
+        match source {
+            LookupSource::Qrz => Self::Qrz,
+            LookupSource::Hamcall => Self::Hamcall,
         }
     }
 }
@@ -792,6 +862,43 @@ mod tests {
             parse_name("Jane\nDoe"),
             Err(ProfileError::IllegalCharacter('\n')),
             "a per-check-in name is single-line"
+        );
+    }
+    #[test]
+    fn enrichment_source_tokens_round_trip_exactly() {
+        for (source, token) in [
+            (EnrichmentSource::Profile, "profile"),
+            (EnrichmentSource::RosterMemory, "roster-memory"),
+            (EnrichmentSource::Qrz, "qrz"),
+            (EnrichmentSource::Hamcall, "hamcall"),
+        ] {
+            assert_eq!(source.as_str(), token);
+            assert_eq!(EnrichmentSource::try_from(token), Ok(source));
+        }
+    }
+
+    #[test]
+    fn enrichment_source_refuses_a_case_folded_or_unknown_token() {
+        // The token is server-written, so anything but the exact spelling is
+        // corruption and must not be read as a source.
+        for stranger in ["QRZ", "Profile", "roster_memory", "callbook", ""] {
+            assert_eq!(
+                EnrichmentSource::try_from(stranger),
+                Err(EnrichmentSourceParseError),
+                "{stranger:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn enrichment_source_names_the_callbook_provider_that_answered() {
+        assert_eq!(
+            EnrichmentSource::from(LookupSource::Qrz),
+            EnrichmentSource::Qrz
+        );
+        assert_eq!(
+            EnrichmentSource::from(LookupSource::Hamcall),
+            EnrichmentSource::Hamcall
         );
     }
 }

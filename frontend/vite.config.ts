@@ -33,8 +33,17 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
-    // Keep the Playwright E2E lane (frontend/e2e/*.spec.ts) out of the Vitest
-    // glob so `npm test` and `npx playwright test` never collide.
-    exclude: ['**/node_modules/**', '**/dist/**', 'e2e/**'],
+    // Keep both Playwright lanes (e2e/ and e2e-smoke/) out of the Vitest glob,
+    // which matches their *.spec.ts files too.
+    exclude: ['**/node_modules/**', '**/dist/**', 'e2e/**', 'e2e-smoke/**'],
+    // Off unless `--coverage` is passed.
+    coverage: {
+      provider: 'v8',
+      // Without it only files a test imports are counted, and one nobody tests
+      // is missing from the report instead of standing at zero.
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: ['**/*.test.{ts,tsx}', 'src/test/**', '**/*.d.ts'],
+      reporter: ['text-summary', 'html', 'lcovonly'],
+    },
   },
 })

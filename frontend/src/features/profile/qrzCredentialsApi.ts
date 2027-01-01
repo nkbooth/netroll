@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 /**
- * Fetch wrapper for the write-only QRZ credential surface. Cookie
- * authenticated like the other account endpoints; failures arrive as
- * problem+json. The stored callsign/password are NEVER fetched or returned —
- * only `qrzCredentialsSet` on the account body reveals whether they exist.
+ * The write-only QRZ credential surface. The stored callsign and password are NEVER fetched or
+ * returned: only `qrzCredentialsSet` on the account body reveals whether they exist.
  */
 
-import { throwProblem } from "../auth/authApi";
+import { requestNothing } from "../../api/client";
 
 /**
  * Stores (or replaces) the signed-in account's QRZ callbook credentials. The
@@ -19,15 +17,10 @@ export async function setQrzCredentials(
   callsign: string,
   password: string,
 ): Promise<void> {
-  const response = await fetch("/api/accounts/me/qrz-credentials", {
+  return requestNothing("/api/accounts/me/qrz-credentials", {
     method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ callsign, password }),
+    json: { callsign, password },
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
 }
 
 /**
@@ -35,11 +28,5 @@ export async function setQrzCredentials(
  * the server; non-OK responses throw `ProblemError`.
  */
 export async function clearQrzCredentials(): Promise<void> {
-  const response = await fetch("/api/accounts/me/qrz-credentials", {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
+  return requestNothing("/api/accounts/me/qrz-credentials", { method: "DELETE" });
 }

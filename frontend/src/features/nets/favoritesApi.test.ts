@@ -10,26 +10,7 @@ import {
   unfavoriteNet,
   type FavoriteNet,
 } from "./favoritesApi";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
-
-function noContent(): Response {
-  return new Response(null, { status: 204 });
-}
-
-function stubFetch(response: Response): ReturnType<typeof vi.fn> {
-  const mock = vi.fn().mockResolvedValue(response);
-  vi.stubGlobal("fetch", mock);
-  return mock;
-}
+import { jsonResponse, noContent, stubFetch } from "../../test/fetchStubs";
 
 afterEach(() => {
   vi.unstubAllGlobals();

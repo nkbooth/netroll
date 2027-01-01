@@ -93,3 +93,16 @@ describe("tokens.css mirrors tokens.ts", () => {
     expect(override).toContain(`--motion-cursor-wash: ${REDUCED_MOTION_DURATION};`);
   });
 });
+
+describe("global focus ring", () => {
+  it("draws every :focus-visible outline in the focus-ring token, not the raw accent", () => {
+    const testPath = expect.getState().testPath;
+    if (!testPath) {
+      throw new Error("vitest testPath unavailable — cannot locate index.css");
+    }
+    const indexCss = readFileSync(resolve(dirname(testPath), "..", "..", "index.css"), "utf8");
+    const rule = /:focus-visible\s*\{([^}]*)\}/.exec(indexCss)?.[1] ?? "";
+
+    expect(rule).toMatch(/outline:\s*2px solid var\(--focus-ring\)/);
+  });
+});

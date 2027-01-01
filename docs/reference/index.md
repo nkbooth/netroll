@@ -1,8 +1,8 @@
 ---
 title: "Reference"
-description: "Authoritative reference for NetRoll: environment variables, the HTTP API, the WebSocket protocol, the role capability matrix, and the glossary."
+description: "Authoritative reference for NetRoll: environment variables, the HTTP API, the WebSocket protocol, the role capability matrix, the keyboard reference, and the glossary."
 docType: "landing"
-lastVerified: "2026-09-14"
+lastVerified: "2026-12-03"
 ---
 
 # Reference
@@ -24,6 +24,8 @@ valid values for Y" — for how-to guidance, start from the section that matches
   its size caps, and why it carries no signature and no roster.
 - **[Roles and permissions](roles-and-permissions.md)** — the capability matrix across owners,
   net control, loggers, relays, participants, and viewers.
+- **[Keyboard](keyboard.md)** — every key on the net control console and the directory, with
+  the role each one needs.
 - **[Glossary](glossary.md)** — every term NetRoll uses, including the ones with a
   NetRoll-specific meaning.
 - **[Vocabulary](vocabulary.md)** — the one word used for each concept, in code and in prose,

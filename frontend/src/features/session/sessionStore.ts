@@ -24,16 +24,32 @@ import type { StoreApi } from "zustand/vanilla";
 
 import { viaLabel, type ViaWire } from "../nets/connectionPresentation";
 import type { NetConnection } from "../nets/netsApi";
-import { DEFAULT_SESSION_STATE, fold } from "./sessionReducer";
-import type { Correction, RosterEntry, SessionState } from "./sessionReducer";
+import { normalizedCallsignSegments, sharesABaseSegment } from "./callsignMatch";
+import {
+  DEFAULT_SESSION_STATE,
+  fold,
+  outcomeFromWire,
+  permuted,
+} from "./sessionReducer";
+import type {
+  Correction,
+  OutcomeHistoryItem,
+  RosterEntry,
+  SessionState,
+  StationOutcome,
+} from "./sessionReducer";
 import type {
   CheckInSource,
   ControlState,
   DefinitionSnapshot,
+  NextMessage,
+  OutcomeHistoryItemWire,
   Precedence,
   PublicSessionSummary,
   RosterOrderMode,
+  SessionLifecycle,
   SessionSummaryBody,
+  StationOutcomeToken,
   StayingStatus,
   ViewerRole,
   WireEvent,
@@ -60,7 +76,7 @@ export interface PendingEntry {
   readonly signalReport: string | null;
   /** The staying status the operator selected. */
   readonly staying: StayingStatus;
-  /** Whether this optimistic row is a staff quick-add or a participant
+  /** Whether this optimistic row is a staff magic-bar check-in or a participant
    * self-check-in — drives the pending row's source badge. */
   readonly source: CheckInSource;
   /** WHICH way in the operator recorded for this station — the
@@ -83,7 +99,19 @@ export interface SessionMeta {
    * role-aware affordances (UX only — the server stays authoritative).
    */
   readonly viewerRole: ViewerRole | null;
+  /** Who closed the net, as the last closed summary seeded said; snapshot-only, never folded. */
+  readonly closer: Closer;
 }
+
+/**
+ * Who closed the net. `unknown` until a closed summary has been seeded, and for
+ * a close whose operator the summary cannot name: a null `closedBy` reads as the
+ * automatic close only with the summary's `closedAutomatically`.
+ */
+export type Closer =
+  | { readonly kind: "unknown" }
+  | { readonly kind: "operator"; readonly callsign: string }
+  | { readonly kind: "automatic" };
 
 /**
  * One ephemeral soft-lock lease held on a check-in, keyed
@@ -101,6 +129,22 @@ export interface LockDelta {
   readonly holderCallsign: string | null;
   readonly expiresAt: string | null;
 }
+
+/**
+ * Who net control calls next, as the server last said. Held beside the fold, as
+ * `locks` is, because it is delivered and never folded: this client computes no
+ * rule of its own.
+ */
+export interface NextStationSlice {
+  /** The seq it answers for; a frame with a lower one is stale and dropped. */
+  readonly seq: number;
+  /** The check-in to call next, or `null`. */
+  readonly checkInId: string | null;
+  /** Everyone has been called this round; only the owner shape carries it. */
+  readonly roundComplete: boolean;
+}
+
+const NO_NEXT_STATION: NextStationSlice = { seq: 0, checkInId: null, roundComplete: false };
 
 /** One roster row for display — authoritative or optimistic. */
 export interface DisplayRosterEntry {
@@ -124,6 +168,8 @@ export interface DisplayRosterEntry {
    * callsign by matching this against `session.activeNcsAccountId`.
    */
   readonly addedBy: string | null;
+  /** The callsign of the operator who logged a staff-entered check-in, when the server named one. */
+  readonly addedByCallsign?: string | null;
   /**
    * Who created this check-in, for the source badge. Read
    * from the folded `entry.source` rather than a hard-coded `"staff"`: a
@@ -166,23 +212,27 @@ export interface DisplayRosterEntry {
    * reads, so there is nothing to resolve it against. */
   readonly relayedBy: string | null;
   /** True when this entry currently holds the working cursor —
-   * derived from the session's `workingCheckInId`. The WorkingCursor render takes
-   * visual precedence over `worked`. */
+   * derived from the session's `workingCheckInId`. */
   readonly working: boolean;
-  /** True when the cursor has already left this entry — drives the
-   * 0.55-opacity + green-tick worked treatment. */
-  readonly worked: boolean;
+  /** This round's outcome, or `null` when the station has none yet (always
+   * `null` on a pending row). The worked treatment, the no-answer marker and
+   * the worked-sink view all read it: a round start clears every mark. */
+  readonly outcome: StationOutcome | null;
   /** The fold-derived CAS version the detail modal sends as `expectedVersion`. */
   readonly version: number;
   /** The derived per-field corrections for the amber annotations. */
   readonly corrections: readonly Correction[];
   /**
-   * The callsign of ANOTHER operator currently editing this entry, or `null`. When set, the row renders read-only with "{callsign} is
-   * editing…" and a disabled edit control. The entry THIS operator has open in
-   * the modal is never flagged as locked-by-other.
+   * The callsign of ANOTHER operator currently editing this entry, or `null`.
+   * When set, the console's State column shows the row as editing and its keys
+   * refuse it; a list roster shows a read-only lock flag. The entry THIS
+   * operator has open in the modal is never flagged as locked-by-other.
    */
   readonly lockedBy: string | null;
 }
+
+/** A listener for live deltas: the event and the store as it was before the fold. */
+export type LiveEventListener = (event: WireEvent, before: SessionStore) => void;
 
 /** The store's state + actions. */
 export interface SessionStore {
@@ -193,21 +243,28 @@ export interface SessionStore {
   /**
    * The ephemeral soft-lock slice, keyed by `checkInId` — a
    * SEPARATE store slice, NOT part of `SessionState`, NOT folded, NOT seeded
-   * from the snapshot. Updated only by the `lock` WS frame via `applyLock`.
+   * from the snapshot. Set only by the `lock` WS frame via `applyLock`; a
+   * control seed keeps it, and the transport reset clears it.
    */
   readonly locks: ReadonlyMap<string, LockEntry>;
+  /**
+   * The server's next station, seeded from the snapshot and replaced by newer
+   * `next` frames via `applyNext`. NOT part of `SessionState` and never folded.
+   * A control seed never moves it backwards; the transport reset always replaces it.
+   */
+  readonly next: NextStationSlice;
   /**
    * `clientEventId` → `checkInId` for every `checkin.added` echo this store has
    * folded. The fold drops `clientEventId`, so this is the only record of which
    * authoritative row one of THIS client's own commits produced — what lets the
-   * quick-add's live duplicate warning keep excluding its own row after the
-   * echo replaces the pending entry. Survives `seedFromSnapshot`: these are
+   * magic bar confirm its own check-in once the echo replaces the pending
+   * entry. Survives both `seedFromSnapshot` and `resetFromSnapshot`: these are
    * server-confirmed ids, not optimistic state.
    */
   readonly echoed: ReadonlyMap<string, string>;
   /**
    * WHICH way in this operator is taking check-ins on right now — the
-   * quick-add's default `via`, or `null` for "nobody has said".
+   * magic bar's default `via`, or `null` for "nobody has said".
    *
    * PER OPERATOR, IN MEMORY, and deliberately none of the three alternatives.
    * It is NOT a session event: a session-level fact is SHARED, and a Logger
@@ -217,7 +274,7 @@ export interface SessionStore {
    * NOT persisted per session either: a stamp restored after a reload is a value
    * whose age the operator cannot see, which is the "stale sticky value" the
    * capture ruling exists to prevent. And it is NOT inside `session`, because
-   * `seedFromSnapshot` replaces that wholesale on every authoritative reset.
+   * a seed that applies replaces that wholesale.
    *
    * A reload therefore returns it to `null`, and the check-ins that follow
    * record no way in until it is set again. That is the truthful answer, and
@@ -230,15 +287,35 @@ export interface SessionStore {
    */
   readonly viaStamp: ViaWire | null;
   /**
-   * Seed the folded state + frozen metadata from a snapshot summary. Accepts
-   * BOTH the owner `SessionSummaryBody` and the REDACTED `PublicSessionSummary`
-   * The redacted view omits `definitionId`/`definitionVersion` and
-   * each roster entry omits `addedBy`, all of which project to `null` here — the
-   * public live view needs none of them (it renders roster + frequency only).
+   * Seed from the summary a control's response carries. Changes nothing when
+   * the summary is older than the fold: the socket kept folding while the
+   * request was in flight, and nothing would replay a delta an older summary
+   * rewound past. Otherwise it replaces the folded state and frozen metadata,
+   * keeps this console's pending check-ins (their echoes still reconcile them)
+   * and other operators' locks, and never moves `next` backwards.
+   *
+   * Accepts BOTH the owner `SessionSummaryBody` and the REDACTED
+   * `PublicSessionSummary`. The redacted view omits `definitionId`/
+   * `definitionVersion` and each roster entry omits `addedBy`, all of which
+   * project to `null` here — the public live view needs none of them.
    */
   seedFromSnapshot(summary: SessionSummaryBody | PublicSessionSummary): void;
+  /**
+   * The transport's hard reset: the initial HTTP load and the socket's
+   * `snapshot` frame. Applies whatever the summary says, even below the fold,
+   * because the stale-cursor recovery ends in exactly that snapshot. Clears
+   * pending check-ins (a fresh socket never sends an echo at or below its
+   * snapshot) and locks (a release may have been lost in the gap).
+   */
+  resetFromSnapshot(summary: SessionSummaryBody | PublicSessionSummary): void;
   /** Fold one live delta, reconciling any matching optimistic pending entry. */
   applyEvent(event: WireEvent): void;
+  /**
+   * Hear each live delta `applyEvent` folds, after the fold, with the state as
+   * it was before it. Never called for a catch-up batch or a snapshot reseed.
+   * Returns the unsubscribe.
+   */
+  subscribeLiveEvents(listener: LiveEventListener): () => void;
   /** Fold a catch-up batch onto the current state, reconciling as it goes. */
   applyCatchUp(events: readonly WireEvent[]): void;
   /**
@@ -258,7 +335,7 @@ export interface SessionStore {
   /**
    * Roll back a local optimistic pending entry — the companion `addPending` has
    * always needed. Called on a failed send, and by
-   * the quick-add's bounded timeout when an echo never arrives, so a dimmed row
+   * the magic bar's bounded timeout when an echo never arrives, so a dimmed row
    * cannot render forever. Symmetric to `addPending`: an immutable clone-and-
    * delete that returns the SAME map reference when the key is absent (mirroring
    * `reconcilePending`'s no-op preservation) so subscribers are not needlessly
@@ -273,14 +350,30 @@ export interface SessionStore {
    * are not needlessly re-notified. NEVER touches `session`/the fold.
    */
   applyLock(delta: LockDelta): void;
+  /**
+   * Apply a `next` frame: replaces the slice unless the frame's `seq` is below
+   * the held one. A public frame's `viewOrder` also reorders the roster.
+   */
+  applyNext(frame: NextMessage): void;
   /** Move to a new connection state (the fixed vocabulary only). */
   setConnection(connection: ConnectionState): void;
   /**
    * Set (or clear, with `null`) the way in this operator is taking check-ins on.
-   * Survives `seedFromSnapshot` by design, except when that snapshot takes the
+   * Survives both seeds by design, except when that snapshot takes the
    * connection it names away — see {@link SessionStore.viaStamp}.
    */
   setViaStamp(via: ViaWire | null): void;
+}
+
+// History holds only rounds that had an outcome, so an item whose token this
+// client cannot read is dropped rather than recorded as no outcome.
+function historyFromWire(
+  items: readonly OutcomeHistoryItemWire[] | undefined,
+): readonly OutcomeHistoryItem[] {
+  return (items ?? []).flatMap(({ round, outcome, attempts }) => {
+    const parsed = outcomeFromWire(outcome, attempts);
+    return parsed === null ? [] : [{ round, outcome: parsed }];
+  });
 }
 
 /**
@@ -307,6 +400,8 @@ function stateFromSummary(
       callsign: entry.callsign,
       addedAt: entry.addedAt,
       addedBy: (entry as { addedBy?: string | null }).addedBy ?? null,
+      // Owner roster only, and only for a staff row whose logger had a callsign.
+      addedByCallsign: (entry as { addedByCallsign?: string }).addedByCallsign ?? null,
       // `source` is projected on BOTH the owner and the public roster
       // An older snapshot entry without the key folds to `staff`.
       source: (entry as { source?: CheckInSource }).source ?? "staff",
@@ -315,8 +410,8 @@ function stateFromSummary(
       signalReport: (entry as { signalReport?: string }).signalReport ?? null,
       staying: (entry as { staying?: StayingStatus }).staying ?? "in-and-out",
       // Owner-summary-only fields, absent on the public
-      // view (which never renders name/location/corrections). Version defaults
-      // to 1 (a public snapshot's entries are effectively version-1 adds).
+      // view (which never renders name/location/corrections). `version` is on
+      // BOTH views since 2026-11-22; the `?? 1` below is for an older snapshot.
       name: (entry as { name?: string }).name ?? null,
       location: (entry as { location?: string }).location ?? null,
       // Present on the owner summary, absent on the public view.
@@ -326,8 +421,8 @@ function stateFromSummary(
       precedence: (entry as { precedence?: Precedence }).precedence ?? "routine",
       traffic: (entry as { traffic?: number }).traffic ?? null,
       // The STAFF note is present on the owner summary and
-      // absent on the public view; `worked` likewise. Default a missing note to
-      // null and worked to false so a public snapshot folds cleanly.
+      // absent on the public view; the outcome likewise. Default a missing note
+      // to null and a missing outcome to none so a public snapshot folds cleanly.
       notes: (entry as { notes?: string }).notes ?? null,
       // The PUBLIC note is present on BOTH views (omitted only when
       // the operator has not written one), so this `?? null` is the
@@ -341,7 +436,16 @@ function stateFromSummary(
       // it, so this `?? null` IS a redaction fallback as well as the
       // absent-value path, and the two are the same fact for a reader.
       relayedBy: (entry as { relayedBy?: string }).relayedBy ?? null,
-      worked: (entry as { worked?: boolean }).worked ?? false,
+      // The owner body's own tokens, parsed by the reducer's one parser. The
+      // body's `worked` is not read: the browser derives it from the outcome
+      // and the history below.
+      outcome: outcomeFromWire(
+        (entry as { outcome?: StationOutcomeToken }).outcome,
+        (entry as { attempts?: number }).attempts,
+      ),
+      outcomeHistory: historyFromWire(
+        (entry as { outcomeHistory?: readonly OutcomeHistoryItemWire[] }).outcomeHistory,
+      ),
       version: (entry as { version?: number }).version ?? 1,
       corrections: (entry as { corrections?: readonly Correction[] }).corrections ?? [],
     })),
@@ -349,9 +453,8 @@ function stateFromSummary(
     // the net note is owner-only (absent on the public view → null).
     workingCheckInId: summary.workingCheckInId ?? null,
     netNote: (summary as Partial<SessionSummaryBody>).netNote ?? null,
-    // BOTH summaries carry the mode — the public page's your-turn selector
-    // reads it — so the `?? "manual"` is a fallback for an older snapshot, not a
-    // redaction. The public page still renders neither the toggle nor the
+    // BOTH summaries carry the mode, so the `?? "manual"` is a fallback for an
+    // older snapshot, not a redaction. The public page still renders neither the toggle nor the
     // collapse.
     rosterOrderMode:
       (summary as Partial<SessionSummaryBody>).rosterOrderMode ?? "manual",
@@ -360,7 +463,17 @@ function stateFromSummary(
     // a public snapshot omits it → null (redacted).
     controlState: summary.controlState ?? "active",
     activeNcsAccountId: redactable.activeNcsAccountId ?? null,
+    // Owner-only like the id: a public snapshot names nobody.
+    activeNcsCallsign: redactable.activeNcsCallsign ?? null,
     stalledAt: null,
+    // Owner summary only; an older or public snapshot seeds round 1. Without
+    // it a console loaded mid-net would ignore the next real round start.
+    round: redactable.round ?? 1,
+    // Owner summary only; the commands that read it are NCS-only.
+    rollSeq: redactable.rollSeq ?? 0,
+    // Owner summary only, like the roll seq: arranging is NCS-only.
+    orderSeq: redactable.orderSeq ?? 0,
+    arranged: redactable.arranged ?? false,
     lastSeq: summary.latestSeq,
   };
 }
@@ -406,11 +519,10 @@ function recordEcho(
   return next;
 }
 
-/** Creates an isolated live-session store instance. */
 /**
  * The way-in stamp that should still be in force after an authoritative reseed.
  *
- * The stamp survives `seedFromSnapshot` on purpose, so a mid-net resync does not
+ * The stamp survives both seeds on purpose, so a mid-net resync does not
  * silently stop recording what the operator set. The cost of that: when the
  * owner edits the connection list mid-net, the
  * surviving stamp can name a connection the new snapshot no longer lists —
@@ -423,7 +535,7 @@ function recordEcho(
  * answer; wiping either would take back the very thing the stamp's exclusion
  * from the reset exists to protect. This is also the ONLY place that sees both
  * the surviving stamp and the incoming connection set — doing it in a component
- * would be a render-time side effect that the quick-add's own picker races.
+ * would be a render-time side effect that the magic bar's own picker races.
  */
 function survivingViaStamp(
   stamp: ViaWire | null,
@@ -435,54 +547,111 @@ function survivingViaStamp(
   return connections.some((c) => c.id === stamp.connectionId) ? stamp : null;
 }
 
+// Only a closed owner summary knows its closer: a live one's `closedBy` is
+// null too, and the public view does not carry the key. A null `closedBy` is
+// the automatic close only when the summary says so: an operator whose account
+// is gone leaves it null as well, and that close was not automatic.
+function closerOf(summary: SessionSummaryBody | PublicSessionSummary): Closer {
+  const { closedBy, closedAutomatically } = summary as Partial<SessionSummaryBody>;
+  if (summary.lifecycle !== "closed") {
+    return { kind: "unknown" };
+  }
+  if (typeof closedBy === "string") {
+    return { kind: "operator", callsign: closedBy };
+  }
+  return closedAutomatically === true ? { kind: "automatic" } : { kind: "unknown" };
+}
+
+// What both seeds take from a summary: the fold, the frozen metadata, and the
+// way-in stamp judged against the summary's connections.
+function seededSlices(
+  state: SessionStore,
+  summary: SessionSummaryBody | PublicSessionSummary,
+): Pick<SessionStore, "session" | "meta" | "viaStamp"> {
+  const session = stateFromSummary(summary);
+  return {
+    session,
+    meta: {
+      id: summary.id,
+      definition: summary.definition,
+      // Present on the staff summary; absent on the redacted public view →
+      // null (a public viewer holds no role).
+      viewerRole: (summary as Partial<SessionSummaryBody>).viewerRole ?? null,
+      closer: closerOf(summary),
+    },
+    // `viaStamp` deliberately SURVIVES a seed — it is the operator's own input
+    // default, not a fact the snapshot carries, and a mid-net resync must not
+    // silently stop recording what they set. It is dropped ONLY when this
+    // snapshot has taken the connection it names away; see `survivingViaStamp`.
+    viaStamp: survivingViaStamp(state.viaStamp, session.connections),
+  };
+}
+
+function nextFromSummary(summary: SessionSummaryBody | PublicSessionSummary): NextStationSlice {
+  return {
+    seq: summary.latestSeq,
+    checkInId: summary.next ?? null,
+    roundComplete: (summary as Partial<SessionSummaryBody>).roundComplete ?? false,
+  };
+}
+
+/** Creates an isolated live-session store instance. */
 export function createSessionStore(): StoreApi<SessionStore> {
-  return createStore<SessionStore>((set) => ({
+  // Per store, outside the state: listeners are wiring, not session facts.
+  const liveListeners = new Set<LiveEventListener>();
+  return createStore<SessionStore>((set, get) => ({
     session: DEFAULT_SESSION_STATE,
     connection: "catching-up",
     meta: null,
     pending: new Map<string, PendingEntry>(),
     locks: new Map<string, LockEntry>(),
+    next: NO_NEXT_STATION,
     echoed: new Map<string, string>(),
     // Seeded EMPTY and never derived from the snapshot: defaulting it to the
     // net's only connection (or its first, or its RF one) turns every check-in
     // nobody recorded a way in for into a confident wrong answer.
     viaStamp: null,
 
-    seedFromSnapshot: (snapshotSummary) =>
-      // A snapshot is an authoritative full reset (initial load, or the
-      // post-1008 re-snapshot), not an incremental fold — any not-yet-echoed
-      // optimistic entry from before this reset cannot be reconciled against
-      // it and must not survive as an orphaned roster row. Locks are ephemeral
-      // and NOT carried by the snapshot, so they reset here too.
+    seedFromSnapshot: (summary) =>
       set((state) => {
-        const seeded = stateFromSummary(snapshotSummary);
+        if (summary.latestSeq < state.session.lastSeq) {
+          // The same state object: no slice changes and no subscriber wakes.
+          return state;
+        }
         return {
-          session: seeded,
-          meta: {
-            id: snapshotSummary.id,
-            definition: snapshotSummary.definition,
-            // Present on the staff summary; absent on the redacted public view →
-            // null (a public viewer holds no role).
-            viewerRole:
-              (snapshotSummary as Partial<SessionSummaryBody>).viewerRole ?? null,
-          },
-          pending: new Map<string, PendingEntry>(),
-          locks: new Map<string, LockEntry>(),
-          // `viaStamp` deliberately SURVIVES this reset — it is the operator's
-          // own input default, not a fact the snapshot carries, and a mid-net
-          // resync must not silently stop recording what they set. It is
-          // dropped ONLY when this snapshot has taken the connection it names
-          // away; see `survivingViaStamp`.
-          viaStamp: survivingViaStamp(state.viaStamp, seeded.connections),
+          ...seededSlices(state, summary),
+          next: summary.latestSeq < state.next.seq ? state.next : nextFromSummary(summary),
         };
       }),
 
-    applyEvent: (event) =>
+    resetFromSnapshot: (summary) =>
+      // Not an incremental fold: a not-yet-echoed optimistic entry from before
+      // it could never be reconciled and would stay as an orphaned row.
+      set((state) => ({
+        ...seededSlices(state, summary),
+        pending: new Map<string, PendingEntry>(),
+        locks: new Map<string, LockEntry>(),
+        next: nextFromSummary(summary),
+      })),
+
+    applyEvent: (event) => {
+      const before = get();
       set((state) => ({
         session: fold(state.session, event),
         pending: reconcilePending(state.pending, event),
         echoed: recordEcho(state.echoed, event),
-      })),
+      }));
+      for (const listener of liveListeners) {
+        listener(event, before);
+      }
+    },
+
+    subscribeLiveEvents: (listener) => {
+      liveListeners.add(listener);
+      return () => {
+        liveListeners.delete(listener);
+      };
+    },
 
     applyCatchUp: (events) =>
       set((state) => {
@@ -549,6 +718,33 @@ export function createSessionStore(): StoreApi<SessionStore> {
           expiresAt: delta.expiresAt,
         });
         return { locks: next };
+      }),
+
+    applyNext: (frame) =>
+      set((state) => {
+        if (frame.seq < state.next.seq) {
+          return { next: state.next };
+        }
+        const next: NextStationSlice = {
+          seq: frame.seq,
+          checkInId: frame.next,
+          roundComplete: "roundComplete" in frame ? frame.roundComplete : false,
+        };
+        if (!("viewOrder" in frame)) {
+          return { next };
+        }
+        // The public stream carries no outcomes, so the frame's order is the only
+        // way this roster re-sinks between snapshots. Most frames confirm the
+        // order the roster already has; a fresh `session` for those would
+        // invalidate every memo keyed on it once per commit.
+        const roster = permuted(state.session.roster, frame.viewOrder);
+        const unchanged =
+          roster.length === state.session.roster.length &&
+          roster.every((entry, index) => entry === state.session.roster[index]);
+        if (unchanged) {
+          return { next };
+        }
+        return { next, session: { ...state.session, roster } };
       }),
 
     setConnection: (connection) => set({ connection }),
@@ -623,6 +819,7 @@ export function buildRoster(
       optimistic: false,
       addedAt: entry.addedAt,
       addedBy: entry.addedBy,
+      addedByCallsign: entry.addedByCallsign ?? null,
       // Read the folded provenance (retiring the hard-coded
       // "staff") — a self-check-in row now advertises "self".
       source: entry.source,
@@ -638,10 +835,8 @@ export function buildRoster(
       via: entry.via,
       viaLabel: viaLabel(entry.via, connections),
       relayedBy: entry.relayedBy,
-      // The working cursor is derived from the session's single cursor id; the
-      // worked-dim flag comes from the fold. Working takes visual precedence.
       working: entry.checkInId === workingCheckInId,
-      worked: entry.worked,
+      outcome: entry.outcome,
       version: entry.version,
       // A `via` correction's two sides are resolved HERE,
       // against the connection set as it stands right now, not at fold time. A
@@ -667,6 +862,7 @@ export function buildRoster(
     optimistic: true,
     addedAt: new Date(nowMillis).toISOString(),
     addedBy: null,
+    addedByCallsign: null,
     source: entry.source,
     signalReport: entry.signalReport,
     staying: entry.staying,
@@ -692,7 +888,7 @@ export function buildRoster(
     // carries it from the first paint; the echo still replaces the whole row.
     relayedBy: entry.relayedBy,
     working: false,
-    worked: false,
+    outcome: null,
     version: 0,
     corrections: [],
     lockedBy: null,
@@ -700,68 +896,44 @@ export function buildRoster(
   return [...authoritative, ...optimistic];
 }
 
+/** A row the worked-sink view can place: its key and this round's outcome. */
+export interface ViewEntry {
+  /** The check-in id (a pending row's client id never matches the cursor). */
+  readonly key: string;
+  /** This round's outcome; only `worked` sinks. */
+  readonly outcome: StationOutcome | null;
+}
+
+/** The roster split as the console shows it: `waiting` above, `worked` below. */
+export interface RosterView<T> {
+  /** Every row still to be called this round, in base order. */
+  readonly waiting: readonly T[];
+  /** The rows worked this round, in base order; empty unless the view applies. */
+  readonly worked: readonly T[];
+}
+
 /**
- * The `checkInId` of the entry that is "next up" AND belongs to the viewer — the
- * pure selector driving the YourTurnIndicator. Returns `null`
- * unless the viewer's OWN row is the next station the NCS will work.
- *
- * `roster` is already in the shared server-authored DISPLAY order the fold's
- * `roster.reordered` deltas produced — precedence order, and under worked-sink
- * the partition too. What "next up" means depends on which ordering is in
- * force, which is why `orderMode` is REQUIRED: a call site
- * that forgets it must not compile, because a defaulted mode would silently
- * fall back to the wrong reading below.
- *
- * - **`manual`**: the first non-`worked` entry strictly AFTER the cursor. Under
- * manual ordering position IS the running order — a station above the cursor
- * was deliberately passed, and promoting it would start telling skipped
- * stations they are next.
- * - **`worked-sink`**: the first entry in display order that is not `worked`
- * and is not the cursor entry — the top of the unworked group, which may sit
- * ABOVE the cursor. `worked`
- * is monotonic, and from round 2 on the cursor entry is itself worked
- * but exempted from the sink, not promoted, so stations still awaiting their
- * turn can sit above it. The forward scan then either finds only worked rows
- * and returns `null` (no indicator), or names the wrong station — a viewer
- * below the cursor told "You're next up" while the NCS calls the one above.
- * Both are real; an earlier fix documented and covered only the first.
- * The cursor exemption matters in round 1, where the cursor entry is still
- * unworked and heads the roster: `!worked` alone would name the station being
- * worked RIGHT NOW.
- *
- * The viewer's own row is identified by callsign match (case-insensitive) —
- * this works on the redacted public roster, which carries `callsign` but not
- * `addedBy`. No server state, no event: a pure derivation over `roster` +
- * `workingCheckInId` + `orderMode` + the viewer's own callsign.
- *
- * Returns `null` when: the cursor is unset (nobody is being worked yet, so there
- * is no "next"); the viewer has no callsign; the cursor points off-roster; or the
- * computed next-up entry is not the viewer's own. The currently-worked entry is
- * never "next up" (it is being worked NOW) under either mode.
+ * The worked-sink view over the base order the reducer folds, the browser twin
+ * of the server's `roster_view`, held equal to it by the fold parity corpus.
+ * While the session is live under `worked-sink`, a station worked THIS round
+ * moves to `worked`, keeping base order in each group; the cursor's row stays
+ * waiting even when worked. Otherwise everything is `waiting` in base order.
  */
-export function selectYourTurnCheckInId(
-  roster: readonly RosterEntry[],
+export function rosterView<T extends ViewEntry>(
+  roster: readonly T[],
   workingCheckInId: string | null,
-  ownCallsign: string | null,
-  orderMode: RosterOrderMode,
-): string | null {
-  if (workingCheckInId === null || ownCallsign === null) {
-    return null;
+  rosterOrderMode: RosterOrderMode,
+  lifecycle: SessionLifecycle,
+): RosterView<T> {
+  if (lifecycle !== "live" || rosterOrderMode !== "worked-sink") {
+    return { waiting: roster, worked: [] };
   }
-  const cursorIndex = roster.findIndex((entry) => entry.checkInId === workingCheckInId);
-  if (cursorIndex === -1) {
-    return null;
-  }
-  const nextUp =
-    orderMode === "worked-sink"
-      ? roster.find((entry) => !entry.worked && entry.checkInId !== workingCheckInId)
-      : roster.slice(cursorIndex + 1).find((entry) => !entry.worked);
-  if (nextUp === undefined) {
-    return null;
-  }
-  return nextUp.callsign.toUpperCase() === ownCallsign.toUpperCase()
-    ? nextUp.checkInId
-    : null;
+  const sinks = (entry: T): boolean =>
+    entry.outcome?.kind === "worked" && entry.key !== workingCheckInId;
+  return {
+    waiting: roster.filter((entry) => !sinks(entry)),
+    worked: roster.filter(sinks),
+  };
 }
 
 /** Whether a typed callsign is already on this session's roster. */
@@ -770,10 +942,11 @@ export type DuplicateCheckInState = "none" | "unworked" | "worked";
 /**
  * Whether the callsign being typed is already on this session's roster, and if
  * so whether that station still awaits its turn — the pure derivation behind the
- * quick-add's non-blocking duplicate warning.
+ * magic bar's Go to option, which says whether the station is waiting or worked.
  *
- * `"unworked"` when ANY matching entry has not been worked, `"worked"` when
- * every match has, `"none"` when the callsign is blank or absent. The
+ * `"unworked"` when ANY matching entry has not been worked THIS round, `"worked"`
+ * when every match has, `"none"` when the callsign is blank or absent. A station
+ * worked only in an earlier round is waiting again: a round start calls everyone. The
  * unworked-wins rule is deliberate: with the same station on the roster twice,
  * the operationally relevant fact is the outstanding entry, and reporting the
  * worked one would tell the NCS a station is finished while another awaits.
@@ -798,87 +971,7 @@ export function selectDuplicateCheckIn(
   if (matches.length === 0) {
     return "none";
   }
-  return matches.some((entry) => !entry.worked) ? "unworked" : "worked";
-}
-
-/**
- * Whether two normalized callsigns name the same station: they share a segment,
- * and that shared segment is shaped like an assigned base call rather than a
- * designator.
- *
- * The base-shape test is what keeps the symmetry honest in both directions. A
- * bare intersection would match `K2ABC/P` against `W1AW/P` on the `/P` they
- * both carry, and a pending `DL` against `DL/N1CCK` — neither of which is the
- * same station.
- */
-function sharesABaseSegment(a: readonly string[], b: readonly string[]): boolean {
-  return a.some((segment) => isBaseShapedSegment(segment) && b.includes(segment));
-}
-
-/**
- * One callsign, trimmed, ASCII-uppercased and split into its `/`-segments —
- * applied to BOTH sides of the comparison.
- *
- * Normalizing the typed side alone was wrong. `parse_callsign` does strip every
- * portable/compound designator (`W1AW/P` and `DL/W1AW/P` both land as `W1AW`),
- * and the guarantee is stronger than "the write path enforces it": the event
- * DECODER re-parses through `parse_callsign` too
- * (`netroll-adapters/src/pg/session_events.rs:415`), so a folded roster entry is
- * a bare base at READ time, not merely at write time.
- *
- * But the roster this selector reads is `selectRoster`'s, which deliberately
- * includes this client's own optimistic pending rows — and those never touch
- * the server. `addPending` stores the operator's RAW typed text: arbitrary
- * case, designators intact, not necessarily even a valid callsign. Comparing a
- * normalized left side against an unnormalized right side missed a portable
- * station double-entered inside the echo window, including a byte-identical
- * repeat.
- *
- * Segments are compared individually rather than reduced to one base: which
- * segment `parse_callsign` PICKS, and its refusal to guess between two valid
- * bases, are not mirrored here. See `isBaseShapedSegment`.
- */
-function normalizedCallsignSegments(callsign: string): readonly string[] {
-  const upper = callsign.trim().toUpperCase();
-  if (upper === "") {
-    return [];
-  }
-  return upper.split("/").filter((segment) => segment !== "");
-}
-
-/**
- * Whether a segment is shaped like an assigned base call — the browser-side
- * mirror of the domain's `is_base`/`validate_base` (`callsign.rs:132-146`),
- * which is the only part of `parse_callsign` this file reproduces.
- *
- * Base grammar: prefix (1–3 alphanumerics, at least one letter) + one separator
- * digit + suffix (1–4 alphanumerics ending in a letter), 3–7 characters total.
- * Every designator form fails it — `P`, `MM`, `QRP`, `4`, and the prefixes `DL`
- * and `KP4` — which is the whole point.
- *
- * Deliberately NOT mirrored: `parse_callsign`'s base-PICKING and its
- * `AmbiguousBase` refusal. A typed `W1AW/K2ABC` (two valid bases, which the
- * server rejects outright) therefore still warns against a roster holding
- * `K2ABC`. That residual is bounded to one submit the server 400s anyway.
- */
-function isBaseShapedSegment(segment: string): boolean {
-  if (segment.length > 7) {
-    return false;
-  }
-  // Every digit is tried as the separator, as `validate_base` does — `2E0ABC`
-  // splits on its second digit, not its first.
-  for (let i = 0; i < segment.length; i += 1) {
-    if (!/[0-9]/.test(segment[i] ?? "")) {
-      continue;
-    }
-    const prefix = segment.slice(0, i);
-    const suffix = segment.slice(i + 1);
-    const prefixOk = /^[A-Z0-9]{1,3}$/.test(prefix) && /[A-Z]/.test(prefix);
-    if (prefixOk && /^[A-Z0-9]{0,3}[A-Z]$/.test(suffix)) {
-      return true;
-    }
-  }
-  return false;
+  return matches.some((entry) => entry.outcome?.kind !== "worked") ? "unworked" : "worked";
 }
 
 /**

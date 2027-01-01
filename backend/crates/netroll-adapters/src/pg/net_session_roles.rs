@@ -8,51 +8,20 @@
 
 use std::str::FromStr;
 
+use netroll_domain::audit::AuditEntry;
 use netroll_domain::authz::Role;
+use netroll_domain::ports::live::{RevokeOutcome, RoleGrant, SessionRoleStore};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::millis_from_utc;
-
-/// One explicit role grant paired with its target's callsign for display.
-/// The roles-list read joins `net_session_roles` to `accounts`
-/// so the console can show WHO holds a role by their ham-facing callsign, not a
-/// bare account id. `callsign` is `None` for an account that has not reserved
-/// one (callsign is nullable); `granted_by` is `None` when the grantor's
-/// account was later deleted (the FK is `ON DELETE SET NULL`). Owner is
-/// NOT represented here — it is derived from the definition owner set, never a
-/// stored grant, so this is the set of EXPLICIT grants only.
-#[derive(Debug, PartialEq, Eq)]
-pub struct RoleGrant {
-    /// The account the role is granted to.
-    pub account_id: Uuid,
-    /// The target account's reserved callsign, or `None` if it holds none.
-    pub callsign: Option<String>,
-    /// The granted role (never `Owner`).
-    pub role: Role,
-    /// The account that made the grant, or `None` if that account was deleted.
-    pub granted_by: Option<Uuid>,
-    /// When the grant was created, as epoch millis (the adapter seam converts
-    /// the stored `timestamptz` to millis; the HTTP layer renders RFC 3339).
-    pub granted_at_millis: u64,
-}
 
 /// Postgres repository for `net_session_roles`.
 #[derive(Clone)]
 pub struct NetSessionRoleRepo {
     pool: PgPool,
-}
-
-/// The outcome of [`NetSessionRoleRepo::revoke`] — success names whether a
-/// grant was actually removed, so the API can answer a revoke of a
-/// non-existent grant with a 404 rather than a silent success (mirroring
-/// `RemoveOwnerOutcome`).
-#[derive(Debug, PartialEq, Eq)]
-pub enum RevokeOutcome {
-    /// A grant existed for `(session, account)` and was deleted.
-    Revoked,
-    /// No grant existed for `(session, account)`.
-    NotAMember,
 }
 
 impl NetSessionRoleRepo {
@@ -72,6 +41,22 @@ impl NetSessionRoleRepo {
         role: Role,
         granted_by: Uuid,
     ) -> Result<(), sqlx::Error> {
+        self.grant_audited(session_id, account_id, role, granted_by, 0, None)
+            .await
+    }
+
+    /// [`Self::grant`], appending `audit` at `audited_at_millis` in the same
+    /// transaction.
+    pub async fn grant_audited(
+        &self,
+        session_id: Uuid,
+        account_id: Uuid,
+        role: Role,
+        granted_by: Uuid,
+        audited_at_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query!(
             "INSERT INTO net_session_roles (net_session_id, account_id, role, granted_by)
              VALUES ($1, $2, $3, $4)
@@ -82,9 +67,10 @@ impl NetSessionRoleRepo {
             role.as_str(),
             granted_by,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        super::audit_log::append_some_in(&mut tx, audit, audited_at_millis).await?;
+        tx.commit().await
     }
 
     /// Revokes any role for `(session_id, account_id)`. Reports whether a grant
@@ -126,6 +112,21 @@ impl NetSessionRoleRepo {
         account_id: Uuid,
         expected_role: Role,
     ) -> Result<RevokeOutcome, sqlx::Error> {
+        self.revoke_if_role_audited(session_id, account_id, expected_role, 0, None)
+            .await
+    }
+
+    /// [`Self::revoke_if_role`], appending `audit` at `audited_at_millis` in
+    /// the same transaction when a grant was removed.
+    pub async fn revoke_if_role_audited(
+        &self,
+        session_id: Uuid,
+        account_id: Uuid,
+        expected_role: Role,
+        audited_at_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> Result<RevokeOutcome, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query!(
             "DELETE FROM net_session_roles
              WHERE net_session_id = $1 AND account_id = $2 AND role = $3",
@@ -133,13 +134,16 @@ impl NetSessionRoleRepo {
             account_id,
             expected_role.as_str(),
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(if result.rows_affected() > 0 {
+        let outcome = if result.rows_affected() > 0 {
+            super::audit_log::append_some_in(&mut tx, audit, audited_at_millis).await?;
             RevokeOutcome::Revoked
         } else {
             RevokeOutcome::NotAMember
-        })
+        };
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     /// The granted role for `(session_id, account_id)`, or `None` when the
@@ -200,5 +204,63 @@ impl NetSessionRoleRepo {
                 })
             })
             .collect()
+    }
+}
+
+impl SessionRoleStore for NetSessionRoleRepo {
+    fn grant_audited(
+        &self,
+        session_id: Uuid,
+        account_id: Uuid,
+        role: Role,
+        granted_by: Uuid,
+        audited_at_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> StorageFuture<'_, ()> {
+        Box::pin(async move {
+            self.grant_audited(
+                session_id,
+                account_id,
+                role,
+                granted_by,
+                audited_at_millis,
+                audit,
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn revoke_if_role_audited(
+        &self,
+        session_id: Uuid,
+        account_id: Uuid,
+        expected_role: Role,
+        audited_at_millis: u64,
+        audit: Option<AuditEntry>,
+    ) -> StorageFuture<'_, RevokeOutcome> {
+        Box::pin(async move {
+            self.revoke_if_role_audited(
+                session_id,
+                account_id,
+                expected_role,
+                audited_at_millis,
+                audit,
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn find_role(&self, session_id: Uuid, account_id: Uuid) -> StorageFuture<'_, Option<Role>> {
+        Box::pin(async move {
+            self.find_role(session_id, account_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn list_grants(&self, session_id: Uuid) -> StorageFuture<'_, Vec<RoleGrant>> {
+        Box::pin(async move { self.list_grants(session_id).await.map_err(storage_error) })
     }
 }

@@ -17,7 +17,8 @@ use crate::middleware::session::CurrentAccount;
 
 use super::favorites::{FavoriteNetBody, favorite_net_body};
 use super::problem::ApiError;
-use super::{AppState, rfc3339};
+use super::rfc3339;
+use crate::state::{IdentityState, LiveState, LookupState, NetsState, RuntimeState};
 
 /// The whole export document (camelCase). Nests the several unrelated
 /// personal-data categories a flat CSV/ADIF could not.
@@ -100,20 +101,24 @@ struct SelfCheckInBody {
 /// attachment (so the frontend's plain `<a download href>` works identically to
 /// session export). The only failure mode is the existing 401.
 pub async fn export_account_data(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(nets): State<NetsState>,
+    State(live): State<LiveState>,
+    State(lookup): State<LookupState>,
+    State(runtime): State<RuntimeState>,
     Extension(current): Extension<CurrentAccount>,
 ) -> Result<Response, ApiError> {
     // Account no longer exists ⇒ 401 (the `get_me`/`delete_account` convention).
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
 
     // Existence booleans only — reading existence is not decryption.
-    let qrz_credentials_configured = state.qrz_credentials.is_set(account.id).await?;
+    let qrz_credentials_configured = lookup.qrz_credentials.is_set(account.id).await?;
 
-    let favorites = state
+    let favorites = nets
         .favorites
         .list_for_account(account.id)
         .await?
@@ -124,13 +129,13 @@ pub async fn export_account_data(
     // Bounded per-net delivery-config reads over the account's own active owned
     // nets (an accepted small N+1 — no per-net owner cap exists yet, the same
     // class already accepted for the session export). Uses the redacted `get()` ONLY.
-    let owned = state
+    let owned = nets
         .net_definitions
         .owned_active_definitions(account.id)
         .await?;
     let mut owned_net_delivery_configs = Vec::with_capacity(owned.len());
     for (net_definition_id, net_title) in owned {
-        let config = state.delivery_configs.get(net_definition_id).await?;
+        let config = nets.delivery_configs.get(net_definition_id).await?;
         let (delivery_emails, webhook_configured, discord_configured) = match config {
             Some(config) => (
                 config.emails,
@@ -148,7 +153,7 @@ pub async fn export_account_data(
         });
     }
 
-    let self_check_ins = state
+    let self_check_ins = live
         .session_events
         .self_check_ins(account.id)
         .await?
@@ -167,7 +172,7 @@ pub async fn export_account_data(
         .collect();
 
     let body = ExportBody {
-        exported_at: rfc3339(state.clock.now_epoch_millis()),
+        exported_at: rfc3339(runtime.clock.now_epoch_millis()),
         account: ExportAccount {
             id: account.id,
             email: account.email.clone(),

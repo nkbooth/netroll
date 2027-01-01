@@ -6,37 +6,22 @@
 //! UNIQUE `(definition_id, scheduled_start_at)` idempotency key, both FK
 //! cascades, and the NOT NULL columns (no mocked SQL).
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_definition(pool: &PgPool) -> Uuid {
@@ -89,7 +74,7 @@ async fn insert_occurrence(
 
 #[tokio::test]
 async fn schedule_is_one_to_one_with_a_definition() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
 
     let insert = |kind: &'static str| {
@@ -117,7 +102,7 @@ async fn schedule_is_one_to_one_with_a_definition() {
 
 #[tokio::test]
 async fn occurrence_pair_is_unique_for_idempotent_spawn() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     let at = chrono::DateTime::from_timestamp_millis(1_785_542_400_000).expect("in range");
 
@@ -141,7 +126,7 @@ async fn occurrence_pair_is_unique_for_idempotent_spawn() {
 
 #[tokio::test]
 async fn scheduled_start_at_is_not_null() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     let null_start = sqlx::query(
         "INSERT INTO net_occurrences (id, definition_id, scheduled_start_at) VALUES ($1, $2, $3)",
@@ -156,7 +141,7 @@ async fn scheduled_start_at_is_not_null() {
 
 #[tokio::test]
 async fn deleting_the_definition_cascades_schedule_and_occurrences_away() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def = insert_definition(&pool).await;
     sqlx::query("INSERT INTO net_schedules (definition_id, kind, timezone) VALUES ($1, $2, $3)")
         .bind(def)
@@ -194,7 +179,7 @@ async fn deleting_the_definition_cascades_schedule_and_occurrences_away() {
 
 #[tokio::test]
 async fn occurrence_requires_an_existing_definition() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let orphan = insert_occurrence(
         &pool,
         Uuid::now_v7(),

@@ -6,9 +6,13 @@
 //! plaintext. Sealing and opening belong to the crypto adapter, and the KEK
 //! never reaches this layer.
 
+use netroll_domain::ports::lookup::QrzCredentialStore;
+use netroll_domain::ports::storage::StorageFuture;
 use netroll_domain::qrz::SealedQrzCredentials;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use super::fault::storage_error;
 
 /// Postgres repository for `qrz_credentials`.
 #[derive(Clone)]
@@ -103,5 +107,27 @@ impl QrzCredentialRepo {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.exists)
+    }
+}
+
+impl QrzCredentialStore for QrzCredentialRepo {
+    fn set<'a>(
+        &'a self,
+        account_id: Uuid,
+        sealed: &'a SealedQrzCredentials,
+    ) -> StorageFuture<'a, ()> {
+        Box::pin(async move { self.set(account_id, sealed).await.map_err(storage_error) })
+    }
+
+    fn get(&self, account_id: Uuid) -> StorageFuture<'_, Option<SealedQrzCredentials>> {
+        Box::pin(async move { self.get(account_id).await.map_err(storage_error) })
+    }
+
+    fn delete(&self, account_id: Uuid) -> StorageFuture<'_, ()> {
+        Box::pin(async move { self.delete(account_id).await.map_err(storage_error) })
+    }
+
+    fn is_set(&self, account_id: Uuid) -> StorageFuture<'_, bool> {
+        Box::pin(async move { self.is_set(account_id).await.map_err(storage_error) })
     }
 }

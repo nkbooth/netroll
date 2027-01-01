@@ -8,15 +8,15 @@
 #
 # Container-first: the config extends @commitlint/config-conventional and the
 # repo root has no node_modules, so a bare host npx/commitlint cannot resolve
-# the preset — the official image bundles it. Image major pinned to match
-# wagoid/commitlint-github-action@v6's bundled commitlint (19.x) so hook and
-# CI agree on rules.
+# the preset — the official image bundles it. The pin stays on the 19.x line
+# wagoid/commitlint-github-action@v6 bundles, and CI's title check runs this
+# same image, so hook and CI agree on rules.
 #
 # Fails CLOSED: no commitlint binary and no podman means no commit.
 set -u
 
 MSG_FILE="$1"
-COMMITLINT_IMAGE="docker.io/commitlint/commitlint:19.9.1"
+COMMITLINT_IMAGE="docker.io/commitlint/commitlint:19.9.1@sha256:a25d43c36f988a4336039993f5c65d4c7c89280d77ae349d51790e9f4de7a00d"
 
 reject() {
     echo "commit-msg: message rejected — use Conventional Commits format:" >&2

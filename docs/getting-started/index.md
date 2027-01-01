@@ -36,6 +36,9 @@ to [join a net](join-a-net.md).
 | Check yourself in | ✅ | ✅ |
 | Own and run a net | ✅ | ✅ |
 
+These pages are always one click away: **Docs** is in the header of every app page, signed in or
+not, and in the footer.
+
 ## Where to go next
 
 Once you've run or joined a net:

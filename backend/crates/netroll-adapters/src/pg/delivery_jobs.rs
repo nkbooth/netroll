@@ -6,81 +6,19 @@
 //! `claimed_until` is the ONE representation of "in flight", and `attempts`
 //! increments at CLAIM, so a killed attempt still burns one.
 
+use netroll_domain::ports::delivery::{
+    DESTINATION_DISCORD, DESTINATION_EMAIL, DESTINATION_WEBHOOK, DeliveryJob, DeliveryJobStore,
+    TerminalState,
+};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::{millis_from_utc, utc_from_millis};
-
-/// The `destination` value of an email leg; `target` carries the address.
-pub const DESTINATION_EMAIL: &str = "email";
-/// The `destination` value of the signed-webhook leg; `target` is `''`.
-pub const DESTINATION_WEBHOOK: &str = "webhook";
-/// The `destination` value of the Discord-announcement leg; `target` is `''`.
-pub const DESTINATION_DISCORD: &str = "discord";
 
 /// The `state` value of a leg still owed.
 const STATE_PENDING: &str = "pending";
-
-/// The three ways a leg leaves `pending`. There is no `Pending` member on
-/// purpose: a caller cannot hand [`DeliveryJobRepo::mark_terminal`] a state that
-/// is not terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalState {
-    /// The leg was sent: a 2xx, or the mailer returned `Ok`.
-    Succeeded,
-    /// The leg will never be sent: a permanent refusal, an exhausted attempt
-    /// budget, or an interrupted attempt whose outcome cannot be known and
-    /// must not be repeated.
-    Failed,
-    /// The leg was deliberately not sent: its target was cleared between the
-    /// plan and the send, or its session's log can never be folded.
-    Skipped,
-}
-
-impl TerminalState {
-    /// The stored `state` column value.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Skipped => "skipped",
-        }
-    }
-}
-
-/// One claimed (or interrupted) leg, as the executor needs it. Never carries a
-/// state or a timestamp: a row this struct describes is `pending` by
-/// construction of the queries that return it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeliveryJob {
-    /// The leg's own UUIDv7 id.
-    pub id: Uuid,
-    /// The closed session whose summary this leg delivers.
-    pub session_id: Uuid,
-    /// One of the `DESTINATION_*` values.
-    pub destination: String,
-    /// The email address for an email leg; `''` for the other two.
-    pub target: String,
-    /// How many claims this leg has had, INCLUDING the one that returned it.
-    pub attempts: i32,
-    /// Whether a request was actually DISPATCHED during the claim in flight.
-    ///
-    /// `attempts` is burned at claim, so it cannot answer this: everything
-    /// between the claim and `egress.send` can fail without the destination
-    /// seeing anything. Every claim resets the underlying column, so this
-    /// always describes the current attempt and never an earlier one. It is
-    /// what lets recovery separate a genuinely ambiguous in-flight send from a
-    /// claim that never left the process.
-    pub request_sent: bool,
-    /// The lease this row was carrying when it was read — the claim's identity.
-    ///
-    /// Passed back to every write that settles the leg so a run whose send
-    /// outlived its lease cannot move a row a NEWER claim already owns. The
-    /// row's `claimed_until` is unique per claim in practice because each claim
-    /// stamps `now + lease` at its own instant, and a claim can only happen
-    /// once the previous lease was released.
-    pub lease_until_millis: u64,
-}
 
 /// Plans the legs for a just-closed session INSIDE the caller's transaction.
 ///
@@ -243,8 +181,6 @@ impl DeliveryJobRepo {
             .collect())
     }
 
-    /// The legs whose attempt died in flight: still `pending`, but carrying a
-    /// lease that has passed. Read-only — deciding what to do with each is the
     /// Every `pending` leg that is currently CLAIMED, whatever its lease says.
     ///
     /// The boot pass's selection. At boot no attempt of this process can be in
@@ -279,6 +215,8 @@ impl DeliveryJobRepo {
             .collect())
     }
 
+    /// The legs whose attempt died in flight: still `pending`, but carrying a
+    /// lease that has passed. Read-only — deciding what to do with each is the
     /// app layer's per-destination policy.
     pub async fn interrupted(
         &self,
@@ -314,10 +252,6 @@ impl DeliveryJobRepo {
             .collect())
     }
 
-    /// Moves one still-`pending` leg to a terminal state, stamping
-    /// `completed_at` and releasing its lease. A leg already terminal is left
-    /// alone (the guard is `state = 'pending'`), so two racing settlements
-    /// cannot overwrite each other's verdict.
     /// Records that a request for this leg has been DISPATCHED to its
     /// destination during the claim in flight.
     ///
@@ -326,8 +260,8 @@ impl DeliveryJobRepo {
     /// leaves — written, then the process dies before the request actually
     /// leaves the socket — is deliberately biased towards "possibly sent": for
     /// a destination with no dedupe channel a false "sent" costs one lost
-    /// announcement, while a false "not sent" costs a double post, which the
-    /// epic calls strictly worse.
+    /// announcement, while a false "not sent" costs a double post, which is
+    /// strictly worse.
     ///
     /// Guarded on `state = 'pending'` like the other settle-time writes, so a
     /// leg some other pass already terminated is not resurrected.
@@ -444,5 +378,96 @@ impl DeliveryJobRepo {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+}
+
+impl DeliveryJobStore for DeliveryJobRepo {
+    fn due_sessions(&self, now_millis: u64, limit: i64) -> StorageFuture<'_, Vec<Uuid>> {
+        Box::pin(async move {
+            self.due_sessions(now_millis, limit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn claim_session(
+        &self,
+        session_id: Uuid,
+        now_millis: u64,
+        lease_millis: u64,
+    ) -> StorageFuture<'_, Vec<DeliveryJob>> {
+        Box::pin(async move {
+            self.claim_session(session_id, now_millis, lease_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn claimed(&self, limit: i64) -> StorageFuture<'_, Vec<DeliveryJob>> {
+        Box::pin(async move { self.claimed(limit).await.map_err(storage_error) })
+    }
+
+    fn interrupted(&self, now_millis: u64, limit: i64) -> StorageFuture<'_, Vec<DeliveryJob>> {
+        Box::pin(async move {
+            self.interrupted(now_millis, limit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn mark_request_sent(
+        &self,
+        id: Uuid,
+        now_millis: u64,
+        lease_until_millis: u64,
+    ) -> StorageFuture<'_, ()> {
+        Box::pin(async move {
+            self.mark_request_sent(id, now_millis, lease_until_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn mark_terminal(
+        &self,
+        id: Uuid,
+        state: TerminalState,
+        now_millis: u64,
+        lease_until_millis: u64,
+    ) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.mark_terminal(id, state, now_millis, lease_until_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn reschedule(
+        &self,
+        id: Uuid,
+        next_attempt_at_millis: u64,
+        lease_until_millis: u64,
+    ) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.reschedule(id, next_attempt_at_millis, lease_until_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn skip_session(&self, session_id: Uuid, now_millis: u64) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.skip_session(session_id, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn prune_terminal(&self, now_millis: u64, retention_millis: u64) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.prune_terminal(now_millis, retention_millis)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

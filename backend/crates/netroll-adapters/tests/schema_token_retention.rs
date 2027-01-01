@@ -6,42 +6,27 @@
 //! never a returned count. A predicate that deletes three wrong rows and
 //! reports `3` must fail here.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use chrono::{DateTime, Utc};
 use netroll_adapters::pg::email_changes::EmailChangeRepo;
 use netroll_adapters::pg::magic_links::MagicLinkRepo;
 use netroll_adapters::pg::sessions::SessionRepo;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 /// A fixed "now" well clear of the epoch so `now - retention` stays positive
@@ -153,7 +138,7 @@ async fn prune_removes_rows_past_the_window_and_keeps_rows_inside_it() {
     // The retention window's own behaviour, on all three tables at once: dead
     // BEFORE the cutoff goes, dead AFTER the cutoff (still inside the window)
     // stays. This is what "the retention window is explicit" means in practice.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "op@example.com").await;
     let cutoff = cutoff_millis();
 
@@ -245,7 +230,7 @@ async fn the_cutoff_instant_itself_survives_on_every_table_and_both_session_arms
     // millisecond before, exactly at, one millisecond after — and the sessions
     // table gets them TWICE, once per arm of its `OR`, so neither arm can drift
     // to `<=` unnoticed.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "boundary@example.com").await;
     let cutoff = cutoff_millis();
     let far_future = NOW_MILLIS + 30 * DAY_MILLIS;
@@ -344,7 +329,7 @@ async fn the_cutoff_instant_itself_survives_on_every_table_and_both_session_arms
 async fn prune_leaves_still_valid_tokens_and_live_sessions_untouched() {
     // The "pruning must never sign a live user out" guard. Everything here is
     // still usable at NOW_MILLIS; a sweep must not touch any of it.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "live@example.com").await;
 
     insert_magic_link(&pool, "live@example.com", "ml-valid", NOW_MILLIS + 900_000).await;
@@ -413,7 +398,7 @@ async fn a_revoked_session_is_pruned_even_though_its_absolute_cap_is_still_far_f
     // sign-in keeps an absolute cap up to 30 days out. Without the `revoked_at`
     // arm every sign-out and bulk revoke leaves a row for its full original
     // lifetime — deleting this arm from the predicate must fail this test.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "signed-out@example.com").await;
 
     insert_session(
@@ -446,7 +431,7 @@ async fn an_idle_session_inside_its_absolute_cap_is_not_pruned() {
     // against a tunable window), not the pruner's to own. Adding it to the
     // predicate would couple physical row lifetime to a policy knob — this test
     // exists so that "optimization" fails loudly.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "idle@example.com").await;
 
     insert_session(
@@ -480,7 +465,7 @@ async fn magic_link_rows_orphaned_by_a_finalized_account_are_pruned() {
     // FKs; magic_link_tokens has none to recreate (it is email-keyed), so its
     // rows SURVIVE a finalize. The prune reaches them anyway because its
     // predicate is purely time-based and account-independent by construction.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "gone@example.com").await;
     insert_magic_link(
         &pool,
@@ -524,7 +509,7 @@ async fn a_live_never_deleted_accounts_stale_rows_are_pruned() {
     // only on finalization; for an account that is never deleted it never fires
     // at all, so every consumed link, revoked session and email-change token
     // accretes permanently.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account_id = insert_account(&pool, "regular@example.com").await;
     let cutoff = cutoff_millis();
 

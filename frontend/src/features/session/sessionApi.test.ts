@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ProblemError } from "../auth/authApi";
 import {
+  acquireLock,
+  moderateCheckIn,
+  removeCheckIn,
   addCheckIn,
+  advance,
+  back,
   changeFrequency,
   closeSession,
   exportUrl,
@@ -17,13 +22,16 @@ import {
   lookupCheckInAutofill,
   lookupRosterMemory,
   releaseLock,
+  arrangeRoster,
   reorderRoster,
   revokeRole,
   setNetNote,
   setWorkedStation,
+  startRound,
   startSession,
   updateCheckIn,
 } from "./sessionApi";
+import { jsonResponse } from "../../test/fetchStubs";
 
 // A session carries its ways IN, not one frequency. The fixtures
 // below reach the net on one HF connection unless a test says otherwise.
@@ -47,16 +55,6 @@ function hfWay(plannedFrequencyHz = 14_230_000) {
   };
 }
 
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -385,47 +383,45 @@ describe("sessionApi.lookupRosterMemory", () => {
 });
 
 describe("sessionApi.lookupCheckInAutofill", () => {
-  it("GETs the merged autofill for the URL-encoded callsign and returns it", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(jsonResponse(200, { name: "Fred", location: "Scottsdale, AZ" }));
+  const UNAVAILABLE = { name: null, location: null, outcome: "unavailable", source: null };
+
+  it("GETs the merged autofill for the URL-encoded callsign and returns its outcome and source", async () => {
+    const answer = { name: "Fred", location: "Scottsdale, AZ", outcome: "found", source: "qrz" };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, answer));
     vi.stubGlobal("fetch", fetchMock);
 
     const result = await lookupCheckInAutofill("abc", "AA7BQ");
 
-    expect(result).toEqual({ name: "Fred", location: "Scottsdale, AZ" });
+    expect(result).toEqual(answer);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/api/net-sessions/abc/check-in-autofill?callsign=AA7BQ");
     expect(init.credentials).toBe("same-origin");
   });
 
-  it("returns the empty shape on a total miss (both null)", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(jsonResponse(200, { name: null, location: null }));
-    vi.stubGlobal("fetch", fetchMock);
+  it("returns a miss as the server reported it", async () => {
+    const miss = { name: null, location: null, outcome: "not-found", source: null };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(200, miss)));
 
-    const result = await lookupCheckInAutofill("abc", "K9NEVER");
-    expect(result).toEqual({ name: null, location: null });
+    await expect(lookupCheckInAutofill("abc", "K9NEVER")).resolves.toEqual(miss);
   });
 
-  it("is a silent no-op returning null on a non-ok response (never throws)", async () => {
+  it("reports a non-ok response as unavailable (never throws)", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValue(jsonResponse(403, { type: "/errors/forbidden", status: 403 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(lookupCheckInAutofill("abc", "AA7BQ")).resolves.toBeNull();
+    await expect(lookupCheckInAutofill("abc", "AA7BQ")).resolves.toEqual(UNAVAILABLE);
   });
 
-  it("is a silent no-op returning null when the fetch itself rejects (never throws)", async () => {
+  it("reports a rejected fetch as unavailable (never throws)", async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error("network down"));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(lookupCheckInAutofill("abc", "AA7BQ")).resolves.toBeNull();
+    await expect(lookupCheckInAutofill("abc", "AA7BQ")).resolves.toEqual(UNAVAILABLE);
   });
 
-  it("includes the clientEventId in the body when the optimistic quick-add supplies one", async () => {
+  it("includes the clientEventId in the body when the optimistic magic bar supplies one", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(201, summaryBody));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -552,28 +548,18 @@ describe("sessionApi.updateCheckIn", () => {
 });
 
 describe("sessionApi.setWorkedStation", () => {
-  it("POSTs the checkInId to the worked-station endpoint and returns the summary", async () => {
+  it("POSTs the checkInId and the folded roll seq to the worked-station endpoint", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, summaryBody));
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await setWorkedStation("abc", "ci-1");
+    const result = await setWorkedStation("abc", "ci-1", 7);
 
     expect(result.id).toBe(summaryBody.id);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/api/net-sessions/abc/worked-station");
     expect(init.method).toBe("POST");
     expect(init.credentials).toBe("same-origin");
-    expect(JSON.parse(init.body as string)).toEqual({ checkInId: "ci-1" });
-  });
-
-  it("sends a null checkInId to clear the cursor (toggle-off)", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, summaryBody));
-    vi.stubGlobal("fetch", fetchMock);
-
-    await setWorkedStation("abc", null);
-
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string)).toEqual({ checkInId: null });
+    expect(JSON.parse(init.body as string)).toEqual({ checkInId: "ci-1", expectedRollSeq: 7 });
   });
 
   it("throws ProblemError on a 403 (non-NCS)", async () => {
@@ -582,7 +568,98 @@ describe("sessionApi.setWorkedStation", () => {
       .mockResolvedValue(jsonResponse(403, { type: "/errors/forbidden" }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(setWorkedStation("abc", "ci-1")).rejects.toBeInstanceOf(ProblemError);
+    await expect(setWorkedStation("abc", "ci-1", 0)).rejects.toBeInstanceOf(ProblemError);
+  });
+});
+
+describe("sessionApi roll-call commands", () => {
+  it("advance POSTs outcome, from, to and the roll seq, and returns the summary", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, summaryBody));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await advance("abc", {
+      outcome: "no-answer",
+      from: "ci-1",
+      to: "ci-2",
+      expectedRollSeq: 9,
+    });
+
+    expect(result.id).toBe(summaryBody.id);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/net-sessions/abc/advance");
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("same-origin");
+    expect(JSON.parse(init.body as string)).toEqual({
+      outcome: "no-answer",
+      from: "ci-1",
+      to: "ci-2",
+      expectedRollSeq: 9,
+    });
+  });
+
+  it("advance sends an absent station as null, as Start with does", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, summaryBody));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await advance("abc", { outcome: "worked", from: null, to: "ci-2", expectedRollSeq: 0 });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({
+      outcome: "worked",
+      from: null,
+      to: "ci-2",
+      expectedRollSeq: 0,
+    });
+  });
+
+  it("back POSTs the station, its restore pair and the roll seq", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, summaryBody));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await back("abc", {
+      to: "ci-1",
+      restore: { outcome: "no-answer", attempts: 1 },
+      expectedRollSeq: 12,
+    });
+
+    expect(result.id).toBe(summaryBody.id);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/net-sessions/abc/back");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({
+      to: "ci-1",
+      restore: { outcome: "no-answer", attempts: 1 },
+      expectedRollSeq: 12,
+    });
+  });
+
+  it("startRound POSTs the roll seq to start-round", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, summaryBody));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await startRound("abc", 4);
+
+    expect(result.id).toBe(summaryBody.id);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/net-sessions/abc/start-round");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ expectedRollSeq: 4 });
+  });
+
+  it.each([
+    ["advance", () => advance("abc", { outcome: "worked", from: "a", to: "b", expectedRollSeq: 1 })],
+    ["back", () => back("abc", { to: "a", restore: { outcome: "none", attempts: 0 }, expectedRollSeq: 1 })],
+    ["startRound", () => startRound("abc", 1)],
+  ])("%s throws the server's ProblemError on a 409 stale-cursor", async (_name, call) => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(409, { type: "/errors/stale-cursor", status: 409 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const failure = await call().catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ProblemError);
+    expect((failure as ProblemError).problem.type).toBe("/errors/stale-cursor");
   });
 });
 
@@ -631,6 +708,34 @@ describe("sessionApi.reorderRoster", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(reorderRoster("abc")).rejects.toBeInstanceOf(ProblemError);
+  });
+});
+
+describe("sessionApi.arrangeRoster", () => {
+  it("PUTs the base order and the order token to the roster-order endpoint and returns the summary", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, summaryBody));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await arrangeRoster("abc", { order: ["c2", "c1"], expectedOrderSeq: 7 });
+
+    expect(result.id).toBe(summaryBody.id);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/net-sessions/abc/roster-order");
+    expect(init.method).toBe("PUT");
+    expect(init.credentials).toBe("same-origin");
+    expect(JSON.parse(init.body as string)).toEqual({ order: ["c2", "c1"], expectedOrderSeq: 7 });
+  });
+
+  it("throws the stale-order ProblemError on a 409", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(jsonResponse(409, { type: "/errors/stale-order" })),
+    );
+
+    const refused = arrangeRoster("abc", { order: [], expectedOrderSeq: 0 });
+
+    await expect(refused).rejects.toBeInstanceOf(ProblemError);
+    await expect(refused).rejects.toMatchObject({ problem: { type: "/errors/stale-order" } });
   });
 });
 
@@ -689,6 +794,47 @@ describe("sessionApi.releaseLock", () => {
     expect(url).toBe("/api/net-sessions/abc/check-ins/def/lock");
     expect(init.method).toBe("DELETE");
     expect(init.keepalive).toBe(true);
+  });
+});
+
+// The bound rewrote every call site: each still reaches its endpoint, by its method, with the cookie.
+describe("sessionApi wire shapes the bound must keep", () => {
+  it.each([
+    ["getPublicSession", () => getPublicSession("abc"), "/api/net-sessions/abc/live", undefined, undefined],
+    ["removeCheckIn", () => removeCheckIn("abc", "c1", 4), "/api/net-sessions/abc/check-ins/c1", "DELETE", { expectedVersion: 4 }],
+    [
+      "moderateCheckIn",
+      () => moderateCheckIn("abc", "c1", { block: true, expectedVersion: 4 }),
+      "/api/net-sessions/abc/check-ins/c1/moderate",
+      "POST",
+      { block: true, expectedVersion: 4 },
+    ],
+    ["acquireLock", () => acquireLock("abc", "c1"), "/api/net-sessions/abc/check-ins/c1/lock", "POST", undefined],
+    ["releaseLock", () => releaseLock("abc", "c1"), "/api/net-sessions/abc/check-ins/c1/lock", "DELETE", undefined],
+    ["revokeRole", () => revokeRole("abc", "a1"), "/api/net-sessions/abc/roles/a1", "DELETE", undefined],
+  ] as const)("%s", async (_, call, url, method, body) => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await call();
+
+    const [sentUrl, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(sentUrl).toBe(url);
+    expect(init.method).toBe(method);
+    expect(init.credentials).toBe("same-origin");
+    expect(init.body === undefined ? undefined : JSON.parse(init.body as string)).toEqual(body);
+  });
+
+  it.each([401, 404])("releaseLock treats a %i as released", async (status) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(status, { type: "/errors/x", status })));
+
+    await expect(releaseLock("abc", "c1")).resolves.toBeUndefined();
+  });
+
+  it("releaseLock throws ProblemError on any other refusal", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(500, { type: "/errors/internal", status: 500 })));
+
+    await expect(releaseLock("abc", "c1")).rejects.toBeInstanceOf(ProblemError);
   });
 });
 

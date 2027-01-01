@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use netroll_adapters::crypto::InstanceKek;
 use netroll_adapters::mail::{SmtpConfig, is_deliverable_address, is_valid_sender};
@@ -8,6 +10,7 @@ use netroll_domain::auth::normalize_email;
 use thiserror::Error;
 
 use crate::csp::{HostSource, HttpScheme, Policy, is_directive_name};
+use crate::http::client_ip::TrustedProxies;
 
 /// Startup configuration errors — each aborts boot with a diagnostic instead
 /// of silently falling back to a default.
@@ -47,12 +50,30 @@ pub enum ConfigError {
         "PUBLIC_BASE_URL must be an https:// origin (http:// only on localhost, 127.0.0.1 or [::1]), got {0:?}"
     )]
     InvalidPublicBaseUrl(String),
-    /// `SMTP_HOST` was set to an empty or whitespace-only value.
-    #[error("SMTP_HOST is set but empty")]
-    EmptySmtpHost,
+    /// Unset or blank. A localhost fallback would boot healthy and never
+    /// deliver a sign-in email.
+    #[error("SMTP_HOST must be set to the mail relay's hostname")]
+    MissingSmtpHost,
+    /// Unset. Same reason as [`ConfigError::MissingSmtpHost`].
+    #[error("SMTP_PORT must be set to the mail relay's port (usually 587)")]
+    MissingSmtpPort,
     /// `SMTP_PORT` was set but is not a usable TCP port (1–65535).
     #[error("SMTP_PORT must be a number between 1 and 65535, got {0:?}")]
     InvalidSmtpPort(String),
+    /// No login, and a relay that is not on loopback: mail would cross a
+    /// network in clear. Echoes the host, which is not a secret.
+    #[error(
+        "SMTP_HOST {0:?} is not localhost, a 127.x.x.x address or ::1 (no brackets, no trailing dot), and SMTP_USERNAME is not set, so mail would be sent unencrypted and without a login: set SMTP_USERNAME and SMTP_PASSWORD, or set SMTP_ALLOW_PLAINTEXT=true to accept that"
+    )]
+    PlaintextSmtpOffLoopback(String),
+    /// A password nothing would use means the username was lost, and mail
+    /// would go out without the login the operator configured. Fixed message:
+    /// never echo a secret.
+    #[error("SMTP_PASSWORD is set but SMTP_USERNAME is not: set both, or neither")]
+    SmtpPasswordWithoutUsername,
+    /// `SMTP_ALLOW_PLAINTEXT` was set to anything but `true` or `false`.
+    #[error("SMTP_ALLOW_PLAINTEXT must be \"true\" or \"false\", got {0:?}")]
+    InvalidSmtpAllowPlaintext(String),
     /// Unset or empty. A placeholder fallback sender would silently mail every
     /// user from a domain that cannot receive replies.
     #[error(
@@ -92,6 +113,24 @@ pub enum ConfigError {
     /// general pool saturated.
     #[error("MAGIC_LINK_RESERVE_SENDS_PER_HOUR must be a positive integer, got {0:?}")]
     InvalidMagicLinkReserveSendsPerHour(String),
+    /// Set but not a positive integer that fits a `u32`. A `0` would silently
+    /// mute every on-close summary.
+    #[error("SUMMARY_MAIL_SENDS_PER_HOUR must be a positive integer, got {0:?}")]
+    InvalidSummaryMailSendsPerHour(String),
+    /// Set but not a positive integer no larger than
+    /// [`MAX_DATABASE_MAX_CONNECTIONS`]. A `0` pool can never hand out a
+    /// connection, so every request would wait out the acquire timeout.
+    #[error(
+        "DATABASE_MAX_CONNECTIONS must be a positive integer of at most {MAX_DATABASE_MAX_CONNECTIONS}, got {0:?}"
+    )]
+    InvalidDatabaseMaxConnections(String),
+    /// Set but not a positive whole number of seconds no larger than
+    /// [`MAX_DATABASE_ACQUIRE_TIMEOUT_SECS`]. A `0` would fail every acquire
+    /// that has to wait at all, even for a connection about to be returned.
+    #[error(
+        "DATABASE_ACQUIRE_TIMEOUT_SECS must be a positive integer of at most {MAX_DATABASE_ACQUIRE_TIMEOUT_SECS} seconds, got {0:?}"
+    )]
+    InvalidDatabaseAcquireTimeout(String),
     /// Set but not a positive integer of days no larger than
     /// [`MAX_TOKEN_RETENTION_DAYS`]. A `0` would collapse the cutoff onto `now`,
     /// leaving no history to correlate a sign-in against the audit log. The
@@ -148,6 +187,15 @@ pub enum ConfigError {
         "PLAUSIBLE_SCRIPT_HOST must be an http(s) URL on a plain host (e.g. https://analytics.example), got {0:?}"
     )]
     InvalidPlausibleScriptHost(String),
+    /// A non-empty list with a blank, unparseable or refused entry (a `/0`, or
+    /// an IPv6 range holding the IPv4-mapped block). Unset believes forwarded
+    /// headers from every peer; a list the operator clearly intended, with a
+    /// bad entry, must not silently trust the wrong set. Echoes the entry,
+    /// which is not a secret.
+    #[error(
+        "TRUSTED_PROXIES has a malformed, empty or refused entry (want a CIDR or an IP): {0:?}"
+    )]
+    InvalidTrustedProxies(String),
 }
 
 /// Resolves the listen port from the raw `PORT` env value.
@@ -236,28 +284,44 @@ pub fn resolve_public_base_url(raw: Option<String>) -> Result<String, ConfigErro
 
 /// Resolves SMTP settings from `SMTP_*` and `MAIL_FROM`.
 ///
-/// Connection defaults target the compose mail catcher (`localhost:1025`, no
-/// auth); an empty username selects the unauthenticated dev transport.
-/// `MAIL_FROM` has no default.
+/// `SMTP_HOST`, `SMTP_PORT` and `MAIL_FROM` are required and have no default.
+/// The mailer uses TLS and a login only when there is a username, so without
+/// one a host that is not loopback is refused unless `SMTP_ALLOW_PLAINTEXT` is
+/// `true`. A blank username comes back empty: that is what the mailer reads as
+/// "no login". A password without a username is refused on every host, and so
+/// is any `SMTP_ALLOW_PLAINTEXT` value but `true` or `false`.
 pub fn resolve_smtp(
     host: Option<String>,
     port: Option<String>,
     username: Option<String>,
     password: Option<String>,
+    allow_plaintext: Option<String>,
     from: Option<String>,
 ) -> Result<SmtpConfig, ConfigError> {
-    let host = match host {
-        None => "localhost".to_owned(),
-        Some(value) if value.trim().is_empty() => return Err(ConfigError::EmptySmtpHost),
-        Some(value) => value,
+    let host = match host.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => return Err(ConfigError::MissingSmtpHost),
     };
     let port = match port {
-        None => 1025,
+        None => return Err(ConfigError::MissingSmtpPort),
         Some(value) => match value.trim().parse::<u16>() {
             Ok(port) if port != 0 => port,
             _ => return Err(ConfigError::InvalidSmtpPort(value)),
         },
     };
+    let allow_plaintext = resolve_smtp_allow_plaintext(allow_plaintext)?;
+    let username = username
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_default();
+    let password = password.unwrap_or_default();
+    if username.is_empty() {
+        if !password.trim().is_empty() {
+            return Err(ConfigError::SmtpPasswordWithoutUsername);
+        }
+        if !allow_plaintext && !is_loopback_host(&host) {
+            return Err(ConfigError::PlaintextSmtpOffLoopback(host));
+        }
+    }
     let from = match from {
         Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
         _ => return Err(ConfigError::MissingMailFrom),
@@ -268,10 +332,31 @@ pub fn resolve_smtp(
     Ok(SmtpConfig {
         host,
         port,
-        username: username.unwrap_or_default(),
-        password: password.unwrap_or_default(),
+        username,
+        password,
         from,
     })
+}
+
+fn resolve_smtp_allow_plaintext(raw: Option<String>) -> Result<bool, ConfigError> {
+    let Some(value) = raw else {
+        return Ok(false);
+    };
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(ConfigError::InvalidSmtpAllowPlaintext(value))
+    }
+}
+
+// Judged by name alone: boot must not depend on a DNS answer, which could
+// also change after it.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Resolves the instance key-encryption key from `KEK`.
@@ -373,8 +458,10 @@ pub fn resolve_magic_link_aggregate_sends_per_hour(
 /// up to another N over the next hour: up to **2N in the first hour after boot**,
 /// settling to N/hour sustained. On the defaults that is up to 120 general +
 /// 240 reserve = **up to 360 sends in a fresh-boot hour**, against a sustained
-/// 180/hour. A crash-looping process resets BOTH buckets on every boot, so the
-/// figure that matters when sizing SMTP relay reputation is the burst one.
+/// 180/hour of sign-in mail; the separate summary pool
+/// ([`DEFAULT_SUMMARY_MAIL_SENDS_PER_HOUR`]) adds up to 120 more. A
+/// crash-looping process resets every bucket on every boot, so the figure that
+/// matters when sizing SMTP relay reputation is the burst one.
 const DEFAULT_MAGIC_LINK_RESERVE_SENDS_PER_HOUR: u32 = 120;
 
 /// Resolves the proven-control reserve budget from
@@ -389,6 +476,88 @@ pub fn resolve_magic_link_reserve_sends_per_hour(raw: Option<String>) -> Result<
             .and_then(|sends| u32::try_from(sends).ok())
             .ok_or(ConfigError::InvalidMagicLinkReserveSendsPerHour(value)),
     }
+}
+
+/// Default on-close summary-mail budget, in emails per hour across the whole
+/// instance. A small instance sends a few summaries a week, so 60 sits far
+/// above real use, and equal to the general magic-link pool, so the worst case
+/// a relay sees scales with what operators already sized for.
+const DEFAULT_SUMMARY_MAIL_SENDS_PER_HOUR: u32 = 60;
+
+/// Resolves the instance-wide summary-mail budget from
+/// `SUMMARY_MAIL_SENDS_PER_HOUR`.
+///
+/// Unset falls back to [`DEFAULT_SUMMARY_MAIL_SENDS_PER_HOUR`]; a set-but-invalid
+/// value is a hard boot error rather than a silent fallback.
+pub fn resolve_summary_mail_sends_per_hour(raw: Option<String>) -> Result<u32, ConfigError> {
+    match raw {
+        None => Ok(DEFAULT_SUMMARY_MAIL_SENDS_PER_HOUR),
+        Some(value) => parse_cap(&value)
+            .and_then(|sends| u32::try_from(sends).ok())
+            .ok_or(ConfigError::InvalidSummaryMailSendsPerHour(value)),
+    }
+}
+
+/// Default pool size: sqlx's own default, so an operator who sets nothing
+/// keeps the pool size every earlier release ran with. Only the size carries
+/// over: the default acquire wait below is shorter than sqlx's.
+const DEFAULT_DATABASE_MAX_CONNECTIONS: u32 = 10;
+
+/// Upper bound on `DATABASE_MAX_CONNECTIONS`. Far past Postgres's default
+/// `max_connections` of 100: the bound refuses a typo, it does not police sizing.
+const MAX_DATABASE_MAX_CONNECTIONS: u32 = 1_000;
+
+/// Default wait for a pooled connection, in seconds. Shorter than sqlx's own
+/// 30 s, which earlier releases ran with, and below the request timeout, so at
+/// the default a starved pool fails the request before that bound answers.
+const DEFAULT_DATABASE_ACQUIRE_TIMEOUT_SECS: u64 = 5;
+
+/// Upper bound on `DATABASE_ACQUIRE_TIMEOUT_SECS`: five minutes. A wait of
+/// 30 s or more is accepted, but the request timeout then answers first: a
+/// starved request gets that bound's 503 while its acquire is still waiting.
+const MAX_DATABASE_ACQUIRE_TIMEOUT_SECS: u64 = 300;
+
+/// Resolves the pool size from `DATABASE_MAX_CONNECTIONS`.
+///
+/// Unset falls back to [`DEFAULT_DATABASE_MAX_CONNECTIONS`]; a set-but-invalid
+/// value, including one above [`MAX_DATABASE_MAX_CONNECTIONS`], is a hard boot
+/// error rather than a silent fallback.
+pub fn resolve_database_max_connections(raw: Option<String>) -> Result<u32, ConfigError> {
+    match raw {
+        None => Ok(DEFAULT_DATABASE_MAX_CONNECTIONS),
+        Some(value) => parse_cap(&value)
+            .and_then(|connections| u32::try_from(connections).ok())
+            .filter(|connections| *connections <= MAX_DATABASE_MAX_CONNECTIONS)
+            .ok_or(ConfigError::InvalidDatabaseMaxConnections(value)),
+    }
+}
+
+/// Resolves how long a request waits for a pooled connection from
+/// `DATABASE_ACQUIRE_TIMEOUT_SECS`, in whole seconds.
+///
+/// Unset falls back to [`DEFAULT_DATABASE_ACQUIRE_TIMEOUT_SECS`]; a
+/// set-but-invalid value, including one above
+/// [`MAX_DATABASE_ACQUIRE_TIMEOUT_SECS`], is a hard boot error.
+pub fn resolve_database_acquire_timeout(raw: Option<String>) -> Result<Duration, ConfigError> {
+    match raw {
+        None => Ok(Duration::from_secs(DEFAULT_DATABASE_ACQUIRE_TIMEOUT_SECS)),
+        Some(value) => parse_cap(&value)
+            .and_then(|secs| u64::try_from(secs).ok())
+            .filter(|secs| *secs <= MAX_DATABASE_ACQUIRE_TIMEOUT_SECS)
+            .map(Duration::from_secs)
+            .ok_or(ConfigError::InvalidDatabaseAcquireTimeout(value)),
+    }
+}
+
+/// The pool options the server connects with: the resolved size and acquire
+/// timeout over sqlx's other defaults.
+pub fn pool_options(
+    max_connections: u32,
+    acquire_timeout: Duration,
+) -> sqlx::postgres::PgPoolOptions {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(acquire_timeout)
 }
 
 /// Default retention window for expired tokens and dead sessions, in days. ONE
@@ -618,6 +787,73 @@ pub fn cap_may_be_throttled_by_rate_limiter(
     net_creation_burst: u32,
 ) -> bool {
     u64::try_from(max_nets_per_user).unwrap_or(u64::MAX) >= u64::from(net_creation_burst)
+}
+
+/// Resolves `TRUSTED_PROXIES`: a comma-separated list of CIDRs, a bare IP
+/// being a host route. Unset, empty or whitespace-only is the unset value; a
+/// non-empty value with any blank or unparseable entry is a hard boot error.
+/// An IPv4-mapped entry resolves to its IPv4 range. A zero-length prefix, and
+/// an IPv6 range that holds the whole IPv4-mapped block, are refused.
+pub fn resolve_trusted_proxies(raw: Option<String>) -> Result<TrustedProxies, ConfigError> {
+    let Some(value) = raw else {
+        return Ok(TrustedProxies::unset());
+    };
+    if value.trim().is_empty() {
+        return Ok(TrustedProxies::unset());
+    }
+    let nets = value
+        .split(',')
+        .map(parse_trusted_proxy)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TrustedProxies::from_nets(nets))
+}
+
+fn parse_trusted_proxy(entry: &str) -> Result<ipnet::IpNet, ConfigError> {
+    let invalid = || ConfigError::InvalidTrustedProxies(entry.to_owned());
+    let trimmed = entry.trim();
+    let parsed = trimmed
+        .parse::<ipnet::IpNet>()
+        .or_else(|_| trimmed.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+        .map_err(|_| invalid())?;
+    let net = as_ipv4_when_mapped(parsed).ok_or_else(invalid)?;
+    // A /0 trusts every hop, so the walk would end on the leftmost one, which
+    // the client writes: worse than unset, and with no boot warning.
+    if net.prefix_len() == 0 {
+        return Err(invalid());
+    }
+    Ok(net)
+}
+
+const IPV4_MAPPED_PREFIX: u8 = 96;
+
+// Peers and hops are compared in canonical form, where an IPv4-mapped address
+// is IPv4, so a mapped entry left as IPv6 would never match anything. `None`
+// for an IPv6 entry that holds the whole mapped block: it would read as "all
+// of IPv4" to its author and match no IPv4 peer.
+fn as_ipv4_when_mapped(net: ipnet::IpNet) -> Option<ipnet::IpNet> {
+    let ipnet::IpNet::V6(v6) = net else {
+        return Some(net);
+    };
+    if v6.prefix_len() < IPV4_MAPPED_PREFIX {
+        let mapped_block = ipnet::Ipv6Net::new(
+            std::net::Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(),
+            IPV4_MAPPED_PREFIX,
+        )
+        .expect("96 is a valid IPv6 prefix length");
+        return (!v6.contains(&mapped_block)).then_some(net);
+    }
+    let Some(v4) = v6.addr().to_ipv4_mapped() else {
+        return Some(net);
+    };
+    let v4_net = ipnet::Ipv4Net::new(v4, v6.prefix_len() - IPV4_MAPPED_PREFIX)
+        .expect("a prefix of 96 to 128 leaves 0 to 32 bits");
+    Some(ipnet::IpNet::V4(v4_net.trunc()))
+}
+
+/// True when the boot log should warn that forwarded headers are believed from
+/// any peer, because no proxy is configured.
+pub fn forwarded_headers_trusted_from_any_peer(proxies: &TrustedProxies) -> bool {
+    proxies.is_unset()
 }
 
 /// Verifies at startup that the static dir exists and contains `index.html`,
@@ -879,30 +1115,267 @@ mod tests {
         Some("NetRoll by N1CCK <no-reply@n1cck.radio>".into())
     }
 
+    /// [`resolve_smtp`] with a usable port and sender, for cases exercising the
+    /// host, the login and the plaintext opt-in.
+    fn smtp_with(
+        host: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        allow_plaintext: Option<&str>,
+    ) -> Result<SmtpConfig, ConfigError> {
+        resolve_smtp(
+            Some(host.into()),
+            Some("587".into()),
+            username.map(Into::into),
+            password.map(Into::into),
+            allow_plaintext.map(Into::into),
+            mail_from(),
+        )
+    }
+
+    /// Every way an environment can carry no username.
+    const NO_USERNAME: [Option<&str>; 3] = [None, Some(""), Some("  ")];
+
     #[test]
-    fn smtp_defaults_target_the_dev_mail_catcher() {
-        let smtp = resolve_smtp(None, None, None, None, mail_from()).unwrap();
-        assert_eq!(smtp.host, "localhost");
-        assert_eq!(smtp.port, 1025);
-        assert!(smtp.username.is_empty());
-        assert!(smtp.password.is_empty());
+    fn smtp_host_is_required_at_boot() {
+        for missing in [None, Some(String::new()), Some(" ".into())] {
+            assert!(
+                matches!(
+                    resolve_smtp(
+                        missing.clone(),
+                        Some("1025".into()),
+                        None,
+                        None,
+                        None,
+                        mail_from()
+                    ),
+                    Err(ConfigError::MissingSmtpHost)
+                ),
+                "expected MissingSmtpHost for {missing:?}"
+            );
+        }
     }
 
     #[test]
-    fn smtp_rejects_empty_host_and_unusable_ports() {
-        assert!(matches!(
-            resolve_smtp(Some(" ".into()), None, None, None, mail_from()),
-            Err(ConfigError::EmptySmtpHost)
-        ));
+    fn smtp_port_is_required_at_boot_and_must_be_usable() {
         for bad in ["abc", "0", "70000", ""] {
             assert!(
                 matches!(
-                    resolve_smtp(None, Some(bad.into()), None, None, mail_from()),
+                    resolve_smtp(
+                        Some("localhost".into()),
+                        Some(bad.into()),
+                        None,
+                        None,
+                        None,
+                        mail_from()
+                    ),
                     Err(ConfigError::InvalidSmtpPort(_))
                 ),
                 "expected InvalidSmtpPort for {bad:?}"
             );
         }
+        assert!(matches!(
+            resolve_smtp(
+                Some("localhost".into()),
+                None,
+                None,
+                None,
+                None,
+                mail_from()
+            ),
+            Err(ConfigError::MissingSmtpPort)
+        ));
+    }
+
+    #[test]
+    fn smtp_without_a_login_is_accepted_on_loopback() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "LocalHost",
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.255.255.254",
+            "::1",
+            "0:0:0:0:0:0:0:1",
+        ] {
+            for username in NO_USERNAME {
+                let smtp = smtp_with(host, username, None, None)
+                    .unwrap_or_else(|error| panic!("{host} with {username:?}: {error}"));
+                assert_eq!(smtp.host, host);
+                assert_eq!(smtp.port, 587);
+                // The mailer picks its transport by the EMPTY username, so a
+                // blank one that survived would be tried as a login.
+                assert_eq!(smtp.username, "", "{username:?} is no username");
+            }
+        }
+    }
+
+    #[test]
+    fn smtp_without_a_login_is_refused_off_loopback() {
+        for host in [
+            "relay.example.com",
+            "localhost.example.com",
+            "notlocalhost",
+            "127.0.0.1.example.com",
+            "mailpit",
+            // Podman's public name for the host.
+            "host.containers.internal",
+            "0.0.0.0",
+            "::",
+            "::ffff:127.0.0.1",
+            "[::1]",
+            "localhost.",
+            "192.0.2.1",
+            "2001:db8::1",
+        ] {
+            for username in NO_USERNAME {
+                let refusal = smtp_with(host, username, None, None).err();
+                assert!(
+                    matches!(&refusal, Some(ConfigError::PlaintextSmtpOffLoopback(named)) if named == host),
+                    "{host} with username {username:?}: {refusal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smtp_host_is_trimmed_before_it_is_judged_and_used() {
+        let smtp = smtp_with(" localhost\n", None, None, None).expect("loopback");
+        assert_eq!(smtp.host, "localhost");
+        let smtp = smtp_with(" relay.example.com ", Some("user"), None, None).expect("a login");
+        assert_eq!(smtp.host, "relay.example.com");
+    }
+
+    #[test]
+    fn smtp_with_a_login_is_accepted_on_any_host_whatever_the_opt_in_says() {
+        for host in ["relay.example.com", "192.0.2.1", "localhost"] {
+            for allow_plaintext in [None, Some("false"), Some("true")] {
+                // Padded: a credential with content is the operator's, verbatim.
+                let smtp = smtp_with(host, Some(" user "), Some(" pass "), allow_plaintext)
+                    .unwrap_or_else(|error| panic!("{host} with {allow_plaintext:?}: {error}"));
+                assert_eq!(smtp.host, host);
+                assert_eq!(smtp.username, " user ");
+                assert_eq!(smtp.password, " pass ");
+            }
+        }
+    }
+
+    #[test]
+    fn smtp_plaintext_opt_in_accepts_a_remote_relay_without_a_login() {
+        for opted_in in ["true", "TRUE", " True\n"] {
+            let smtp = smtp_with("relay.example.com", None, None, Some(opted_in))
+                .unwrap_or_else(|error| panic!("{opted_in:?}: {error}"));
+            assert_eq!(smtp.host, "relay.example.com");
+            assert_eq!(smtp.username, "");
+        }
+        for opted_out in ["false", "FALSE", " False\n"] {
+            assert!(
+                matches!(
+                    smtp_with("relay.example.com", None, None, Some(opted_out)),
+                    Err(ConfigError::PlaintextSmtpOffLoopback(_))
+                ),
+                "{opted_out:?} is no opt-in"
+            );
+        }
+    }
+
+    #[test]
+    fn smtp_plaintext_opt_in_rejects_anything_else_as_a_boot_error() {
+        for bad in ["yes", "1", "", " ", "on", "0", "truthy"] {
+            // Also where the setting would change nothing: a typo is reported
+            // when it is made, not when the username is later removed.
+            for (host, username) in [
+                ("relay.example.com", None),
+                ("relay.example.com", Some("user")),
+                ("localhost", None),
+            ] {
+                let refusal = smtp_with(host, username, None, Some(bad)).err();
+                assert!(
+                    matches!(&refusal, Some(ConfigError::InvalidSmtpAllowPlaintext(value)) if value == bad),
+                    "{bad:?} on {host} with {username:?}: {refusal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smtp_password_without_a_username_is_refused_on_every_host() {
+        for (host, allow_plaintext) in [
+            ("localhost", None),
+            ("relay.example.com", None),
+            ("relay.example.com", Some("true")),
+        ] {
+            for username in NO_USERNAME {
+                let refusal = smtp_with(host, username, Some("hunter2"), allow_plaintext).err();
+                assert!(
+                    matches!(refusal, Some(ConfigError::SmtpPasswordWithoutUsername)),
+                    "{host} with username {username:?}: {refusal:?}"
+                );
+            }
+        }
+        // The dev template sets both to nothing.
+        for blank in ["", "  "] {
+            assert!(
+                smtp_with("localhost", Some(""), Some(blank), None).is_ok(),
+                "{blank:?} is no password"
+            );
+        }
+    }
+
+    #[test]
+    fn no_smtp_refusal_carries_the_password() {
+        const PASSWORD: &str = "hunter2-correct-horse";
+        let some = |value: &str| Some(value.to_owned());
+        let refusals = [
+            (None, some("587"), None, None, mail_from()),
+            (some("localhost"), None, None, None, mail_from()),
+            (some("localhost"), some("abc"), None, None, mail_from()),
+            (some("localhost"), some("587"), None, None, mail_from()),
+            (
+                some("relay.example.com"),
+                some("587"),
+                some("user"),
+                some("yes"),
+                mail_from(),
+            ),
+            (
+                some("relay.example.com"),
+                some("587"),
+                some("user"),
+                None,
+                None,
+            ),
+            (
+                some("relay.example.com"),
+                some("587"),
+                some("user"),
+                None,
+                some("nobody"),
+            ),
+        ];
+        for (row, (host, port, username, allow_plaintext, from)) in refusals.into_iter().enumerate()
+        {
+            let error = resolve_smtp(host, port, username, some(PASSWORD), allow_plaintext, from)
+                .err()
+                .unwrap_or_else(|| panic!("row {row} is refused"));
+            assert!(
+                !format!("{error} {error:?}").contains(PASSWORD),
+                "row {row} leaks the password"
+            );
+        }
+    }
+
+    /// [`resolve_smtp`] with a local mail catcher, for cases exercising the sender.
+    fn mail_from_only(from: Option<String>) -> Result<SmtpConfig, ConfigError> {
+        resolve_smtp(
+            Some("localhost".into()),
+            Some("1025".into()),
+            None,
+            None,
+            None,
+            from,
+        )
     }
 
     #[test]
@@ -912,7 +1385,7 @@ mod tests {
         for missing in [None, Some(String::new()), Some("   ".into())] {
             assert!(
                 matches!(
-                    resolve_smtp(None, None, None, None, missing.clone()),
+                    mail_from_only(missing.clone()),
                     Err(ConfigError::MissingMailFrom)
                 ),
                 "expected MissingMailFrom for {missing:?}"
@@ -923,21 +1396,15 @@ mod tests {
     #[test]
     fn mail_from_accepts_bare_and_display_name_forms_and_trims() {
         assert_eq!(
-            resolve_smtp(None, None, None, None, Some("no-reply@n1cck.radio".into()))
+            mail_from_only(Some("no-reply@n1cck.radio".into()))
                 .unwrap()
                 .from,
             "no-reply@n1cck.radio"
         );
         assert_eq!(
-            resolve_smtp(
-                None,
-                None,
-                None,
-                None,
-                Some("  NetRoll by N1CCK <no-reply@n1cck.radio>  ".into())
-            )
-            .unwrap()
-            .from,
+            mail_from_only(Some("  NetRoll by N1CCK <no-reply@n1cck.radio>  ".into()))
+                .unwrap()
+                .from,
             "NetRoll by N1CCK <no-reply@n1cck.radio>"
         );
     }
@@ -949,7 +1416,7 @@ mod tests {
         for bad in ["netroll", "no-reply@", "<no-reply@n1cck.radio", "a@b, c@d"] {
             assert!(
                 matches!(
-                    resolve_smtp(None, None, None, None, Some(bad.into())),
+                    mail_from_only(Some(bad.into())),
                     Err(ConfigError::InvalidMailFrom(_))
                 ),
                 "expected InvalidMailFrom for {bad:?}"
@@ -1093,6 +1560,129 @@ mod tests {
                 "expected InvalidMagicLinkAggregateSendsPerHour for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn summary_mail_sends_per_hour_defaults_when_unset() {
+        assert_eq!(
+            // The literal, not the constant: operators size their relay from it.
+            resolve_summary_mail_sends_per_hour(None).unwrap(),
+            60
+        );
+    }
+
+    #[test]
+    fn summary_mail_sends_per_hour_parses_a_valid_value_ignoring_whitespace() {
+        assert_eq!(
+            resolve_summary_mail_sends_per_hour(Some(" 240\n".into())).unwrap(),
+            240
+        );
+        assert_eq!(
+            resolve_summary_mail_sends_per_hour(Some("7".into())).unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn summary_mail_sends_per_hour_rejects_zero_negative_non_numeric_empty_and_overflow() {
+        // A zero budget would silently mute every on-close summary; an
+        // unparseable one must never fall back to the default.
+        for bad in [
+            "0",
+            "-1",
+            "abc",
+            "",
+            "  ",
+            "60.5",
+            "4294967296",
+            "99999999999999999999999999",
+        ] {
+            assert!(
+                matches!(
+                    resolve_summary_mail_sends_per_hour(Some(bad.into())),
+                    Err(ConfigError::InvalidSummaryMailSendsPerHour(_))
+                ),
+                "expected InvalidSummaryMailSendsPerHour for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_max_connections_defaults_to_ten_when_unset() {
+        assert_eq!(resolve_database_max_connections(None).unwrap(), 10);
+    }
+
+    #[test]
+    fn database_max_connections_accepts_a_positive_integer_up_to_its_bound() {
+        for (raw, expected) in [("1", 1), (" 25 ", 25), ("1000", 1_000)] {
+            assert_eq!(
+                resolve_database_max_connections(Some(raw.into())).unwrap(),
+                expected,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_max_connections_rejects_zero_negative_non_numeric_empty_and_above_its_bound() {
+        for bad in ["0", "-1", "abc", "", "  ", "10.5", "1001", "4294967296"] {
+            assert!(
+                matches!(
+                    resolve_database_max_connections(Some(bad.into())),
+                    Err(ConfigError::InvalidDatabaseMaxConnections(_))
+                ),
+                "expected InvalidDatabaseMaxConnections for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_acquire_timeout_defaults_to_five_seconds_when_unset() {
+        assert_eq!(
+            resolve_database_acquire_timeout(None).unwrap(),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn database_acquire_timeout_accepts_whole_seconds_up_to_its_bound() {
+        for (raw, expected) in [("1", 1), (" 12 ", 12), ("300", 300)] {
+            assert_eq!(
+                resolve_database_acquire_timeout(Some(raw.into())).unwrap(),
+                Duration::from_secs(expected),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_acquire_timeout_rejects_zero_negative_non_numeric_empty_fractional_and_above_its_bound()
+     {
+        for bad in [
+            "0",
+            "-1",
+            "abc",
+            "",
+            "  ",
+            "2.5",
+            "301",
+            "18446744073709551616",
+        ] {
+            assert!(
+                matches!(
+                    resolve_database_acquire_timeout(Some(bad.into())),
+                    Err(ConfigError::InvalidDatabaseAcquireTimeout(_))
+                ),
+                "expected InvalidDatabaseAcquireTimeout for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_options_carry_the_resolved_size_and_acquire_timeout() {
+        let options = pool_options(3, Duration::from_millis(750));
+        assert_eq!(options.get_max_connections(), 3);
+        assert_eq!(options.get_acquire_timeout(), Duration::from_millis(750));
     }
 
     #[test]
@@ -1512,5 +2102,230 @@ mod tests {
                 "expected StaticDirInvalid for {dir:?}"
             );
         }
+    }
+
+    // --- TRUSTED_PROXIES ---
+
+    fn test_ip(text: &str) -> std::net::IpAddr {
+        text.parse().expect("test IP")
+    }
+
+    #[test]
+    fn trusted_proxies_unset_empty_or_blank_is_the_unset_value() {
+        for raw in [None, Some(""), Some("   "), Some("\t\n")] {
+            let resolved = resolve_trusted_proxies(raw.map(str::to_owned))
+                .unwrap_or_else(|err| panic!("{raw:?} must resolve, got {err:?}"));
+            assert!(resolved.is_unset(), "{raw:?} must be unset");
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_accepts_trimmed_cidrs_of_both_families() {
+        let resolved =
+            resolve_trusted_proxies(Some(" 10.0.0.0/8 ,2001:db8::/32".into())).expect("valid list");
+        assert!(!resolved.is_unset());
+        assert!(resolved.contains(test_ip("10.20.30.40")));
+        assert!(resolved.contains(test_ip("2001:db8::9")));
+        assert!(!resolved.contains(test_ip("192.168.1.1")));
+    }
+
+    #[test]
+    fn trusted_proxies_takes_a_bare_ip_as_a_host_route() {
+        let resolved =
+            resolve_trusted_proxies(Some("192.168.1.1, 2001:db8::1".into())).expect("valid list");
+        assert!(resolved.contains(test_ip("192.168.1.1")));
+        assert!(!resolved.contains(test_ip("192.168.1.2")));
+        assert!(resolved.contains(test_ip("2001:db8::1")));
+        assert!(!resolved.contains(test_ip("2001:db8::2")));
+    }
+
+    #[test]
+    fn trusted_proxies_refuses_a_bad_or_blank_entry_naming_it() {
+        for (raw, entry) in [
+            ("10.0.0.0/33", "10.0.0.0/33"),
+            ("10.0.0.0/8, example.com", "example.com"),
+            ("10.0.0.0/8,", ""),
+            (", 10.0.0.0/8", ""),
+            ("10.0.0.0/8,,192.168.0.0/16", ""),
+            (",", ""),
+        ] {
+            match resolve_trusted_proxies(Some(raw.into())) {
+                Err(ConfigError::InvalidTrustedProxies(got)) => {
+                    assert_eq!(got.trim(), entry, "the offending entry of {raw:?}")
+                }
+                other => panic!("expected InvalidTrustedProxies for {raw:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_refuses_a_zero_length_prefix_naming_it() {
+        for (raw, entry) in [
+            ("0.0.0.0/0", "0.0.0.0/0"),
+            ("::/0", "::/0"),
+            (" 0.0.0.0/0 ", "0.0.0.0/0"),
+            ("\t::/0\t", "::/0"),
+            ("10.0.0.0/8, 0.0.0.0/0", "0.0.0.0/0"),
+            ("::/0,10.0.0.0/8", "::/0"),
+            ("10.0.0.0/8 , ::/0 , 192.168.0.0/16", "::/0"),
+            ("10.1.2.3/0", "10.1.2.3/0"),
+            ("2001:db8::1/0", "2001:db8::1/0"),
+        ] {
+            match resolve_trusted_proxies(Some(raw.into())) {
+                Err(ConfigError::InvalidTrustedProxies(got)) => {
+                    assert_eq!(got.trim(), entry, "the offending entry of {raw:?}")
+                }
+                other => panic!("expected InvalidTrustedProxies for {raw:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_refuses_a_mapped_entry_that_covers_all_of_ipv4() {
+        for raw in ["::ffff:0.0.0.0/96", "::ffff:0:0/96", "::ffff:10.1.2.3/96"] {
+            match resolve_trusted_proxies(Some(raw.into())) {
+                Err(ConfigError::InvalidTrustedProxies(got)) => {
+                    assert_eq!(got, raw, "the offending entry")
+                }
+                other => panic!("expected InvalidTrustedProxies for {raw:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_still_accepts_the_shortest_non_zero_prefixes() {
+        // `::/1` would hold the mapped block, so the IPv6 /1 is the upper half.
+        let resolved =
+            resolve_trusted_proxies(Some("0.0.0.0/1, 8000::/1".into())).expect("a /1 is not a /0");
+        assert!(resolved.contains(test_ip("10.0.0.2")));
+        assert!(resolved.contains(test_ip("127.255.255.255")));
+        assert!(!resolved.contains(test_ip("128.0.0.0")));
+        assert!(resolved.contains(test_ip("8000::1")));
+        assert!(resolved.contains(test_ip("ffff::1")));
+        assert!(!resolved.contains(test_ip("2001:db8::1")));
+    }
+
+    #[test]
+    fn trusted_proxies_reads_a_mapped_cidr_as_its_ipv4_net() {
+        for raw in [
+            "::ffff:10.0.0.0/104",
+            "::ffff:a00:0/104",
+            "::ffff:10.9.8.7/104",
+        ] {
+            let resolved = resolve_trusted_proxies(Some(raw.into()))
+                .unwrap_or_else(|err| panic!("{raw:?} must resolve, got {err:?}"));
+            for inside in ["10.0.0.0", "10.0.0.2", "10.255.255.255"] {
+                assert!(resolved.contains(test_ip(inside)), "{raw:?} holds {inside}");
+                let mapped = format!("::ffff:{inside}");
+                assert!(
+                    resolved.contains(test_ip(&mapped)),
+                    "{raw:?} holds {mapped}"
+                );
+            }
+            for outside in ["9.255.255.255", "11.0.0.0", "192.0.2.10"] {
+                assert!(
+                    !resolved.contains(test_ip(outside)),
+                    "{raw:?} lacks {outside}"
+                );
+                let mapped = format!("::ffff:{outside}");
+                assert!(
+                    !resolved.contains(test_ip(&mapped)),
+                    "{raw:?} lacks {mapped}"
+                );
+            }
+            assert!(!resolved.contains(test_ip("2001:db8::1")));
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_reads_a_bare_mapped_ip_as_an_ipv4_host_route() {
+        for raw in ["::ffff:10.0.0.2", "::ffff:10.0.0.2/128", " ::ffff:a00:2 "] {
+            let resolved = resolve_trusted_proxies(Some(raw.into()))
+                .unwrap_or_else(|err| panic!("{raw:?} must resolve, got {err:?}"));
+            assert!(resolved.contains(test_ip("10.0.0.2")), "{raw:?}");
+            assert!(resolved.contains(test_ip("::ffff:10.0.0.2")), "{raw:?}");
+            for outside in ["10.0.0.3", "10.0.0.1", "::ffff:10.0.0.3", "::ffff:10.0.0.1"] {
+                assert!(
+                    !resolved.contains(test_ip(outside)),
+                    "{raw:?} lacks {outside}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_reads_a_mapped_entry_beside_plain_ones() {
+        let resolved = resolve_trusted_proxies(Some(
+            "192.168.0.0/16, ::ffff:10.0.0.0/104, 2001:db8::/32".into(),
+        ))
+        .expect("valid list");
+        assert!(resolved.contains(test_ip("192.168.1.1")));
+        assert!(resolved.contains(test_ip("10.20.30.40")));
+        assert!(resolved.contains(test_ip("::ffff:10.20.30.40")));
+        assert!(resolved.contains(test_ip("2001:db8::9")));
+        assert!(!resolved.contains(test_ip("172.16.0.1")));
+    }
+
+    #[test]
+    fn trusted_proxies_refuses_an_ipv6_entry_holding_the_mapped_block_naming_it() {
+        for (raw, entry) in [
+            ("::ffff:0:0/95", "::ffff:0:0/95"),
+            ("::fffe:0:0/95", "::fffe:0:0/95"),
+            ("::ffff:0:0/90", "::ffff:0:0/90"),
+            ("::/80", "::/80"),
+            ("::/64", "::/64"),
+            ("::/1", "::/1"),
+            ("2001:db8::/32, ::/64", "::/64"),
+            (" ::/80 ,10.0.0.0/8", "::/80"),
+        ] {
+            match resolve_trusted_proxies(Some(raw.into())) {
+                Err(ConfigError::InvalidTrustedProxies(got)) => {
+                    assert_eq!(got.trim(), entry, "the offending entry of {raw:?}")
+                }
+                other => panic!("expected InvalidTrustedProxies for {raw:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_ipv6_entry_beside_the_mapped_block_stays_a_plain_ipv6_net() {
+        for (raw, inside) in [
+            ("::/81", "::1"),
+            ("::/95", "::1"),
+            ("::fffe:0:0/96", "::fffe:0:1"),
+            ("::1:0:0:0/96", "::1:0:0:1"),
+            ("::a00:0/104", "::a00:1"),
+            ("2001:db8::/32", "2001:db8::1"),
+            ("8000::/1", "8000::1"),
+        ] {
+            let resolved = resolve_trusted_proxies(Some(raw.into()))
+                .unwrap_or_else(|err| panic!("{raw:?} must resolve, got {err:?}"));
+            assert!(resolved.contains(test_ip(inside)), "{raw:?} holds {inside}");
+            for v4 in ["0.0.0.0", "10.0.0.2", "192.0.2.10", "255.255.255.255"] {
+                assert!(!resolved.contains(test_ip(v4)), "{raw:?} lacks {v4}");
+                let mapped = format!("::ffff:{v4}");
+                assert!(
+                    !resolved.contains(test_ip(&mapped)),
+                    "{raw:?} lacks {mapped}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_boot_warning_is_due_exactly_when_trusted_proxies_is_unset() {
+        assert!(forwarded_headers_trusted_from_any_peer(
+            &TrustedProxies::unset()
+        ));
+        assert!(!forwarded_headers_trusted_from_any_peer(
+            &TrustedProxies::from_nets(vec!["10.0.0.0/8".parse().expect("test range")])
+        ));
+    }
+
+    #[test]
+    fn trusted_proxies_accepts_a_cidr_with_host_bits_as_its_network() {
+        let resolved = resolve_trusted_proxies(Some("10.89.250.1/24".into())).expect("valid entry");
+        assert!(resolved.contains(test_ip("10.89.250.200")));
+        assert!(!resolved.contains(test_ip("10.89.251.1")));
     }
 }

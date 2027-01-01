@@ -7,13 +7,13 @@ shape), `CONTRIBUTING.md` (the rules), `docs/reference/vocabulary.md` (the words
 
 - The toolchains live in the devcontainer: `devpod up .` from the repo root opens it.
 - Backend commands run through `scripts/dev-cargo.sh "<cargo command>"` from the repo root,
-  never a bare `cargo` on the host. The script mounts the repo and the Podman socket the
-  integration tests need.
+  never a bare `cargo` on the host. The script starts the run's PostgreSQL and passes its
+  address and the checkout to the command; the integration tests refuse to run without both.
 - Frontend commands run from `frontend/` on the host's Node: `npm test`,
   `npx --no-install oxlint`, `npm run build`.
 - Docs build with the pinned mkdocs-material image named in `CONTRIBUTING.md`, `--strict`.
-- Run gates one at a time, unpiped, and read each exit status. Never run two test suites at
-  once.
+- `scripts/gates.sh` runs the local gates and names the red ones with their logs. Read its exit
+  status unpiped. Never run two test suites at once, nor one beside it.
 
 ## Tests first
 

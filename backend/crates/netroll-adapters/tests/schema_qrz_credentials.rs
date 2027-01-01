@@ -5,40 +5,25 @@
 //! account deletion, against a real containerized Postgres. The repo moves
 //! opaque bytes only — it performs no crypto.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use netroll_adapters::pg::qrz_credentials::QrzCredentialRepo;
 use netroll_domain::qrz::SealedQrzCredentials;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_account(pool: &PgPool, email: &str) -> Uuid {
@@ -66,7 +51,7 @@ fn sample_sealed(tag: u8) -> SealedQrzCredentials {
 
 #[tokio::test]
 async fn set_then_get_round_trips_the_sealed_bytes() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let repo = QrzCredentialRepo::new(pool.clone());
     let account = insert_account(&pool, "op@example.com").await;
 
@@ -83,7 +68,7 @@ async fn set_then_get_round_trips_the_sealed_bytes() {
 
 #[tokio::test]
 async fn replace_keeps_one_row_and_swaps_the_ciphertext() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let repo = QrzCredentialRepo::new(pool.clone());
     let account = insert_account(&pool, "op@example.com").await;
 
@@ -113,7 +98,7 @@ async fn replace_keeps_one_row_and_swaps_the_ciphertext() {
 
 #[tokio::test]
 async fn delete_removes_the_row_and_clears_is_set() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let repo = QrzCredentialRepo::new(pool.clone());
     let account = insert_account(&pool, "op@example.com").await;
 
@@ -128,7 +113,7 @@ async fn delete_removes_the_row_and_clears_is_set() {
 
 #[tokio::test]
 async fn account_deletion_cascades_to_the_credential_row() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let repo = QrzCredentialRepo::new(pool.clone());
     let account = insert_account(&pool, "op@example.com").await;
     repo.set(account, &sample_sealed(10)).await.expect("set");
@@ -152,7 +137,7 @@ async fn account_deletion_cascades_to_the_credential_row() {
 
 #[tokio::test]
 async fn a_credential_row_requires_an_existing_account() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let repo = QrzCredentialRepo::new(pool.clone());
 
     let orphan = repo.set(Uuid::now_v7(), &sample_sealed(10)).await;

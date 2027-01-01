@@ -10,17 +10,20 @@
     "lint": "oxlint",
     "test": "vitest run",
     "test:e2e": "playwright test",
+    "test:smoke": "playwright test -c playwright.smoke.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {
     "@plausible-analytics/tracker": "~0.4.5",
     "react": "~19.2.7",
     "react-dom": "~19.2.7",
-    "react-router": "~8.3.0",
+    "react-router": "~8.5.3",
     "zustand": "~5.0.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.1",
@@ -28,6 +31,7 @@
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.3",
+    "@vitest/coverage-v8": "~4.1.12",
     "axe-core": "^4.12.1",
     "jsdom": "^29.1.1",
     "oxlint": "1.74.0",
@@ -35,5 +39,10 @@
     "vite": "~8.1.6",
     "vitest": "~4.1.12",
     "vitest-axe": "^0.1.0"
+  },
+  "overrides": {
+    "@stryker-mutator/core": {
+      "minimatch": "11.0.33"
+    }
   }
 }

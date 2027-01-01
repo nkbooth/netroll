@@ -90,6 +90,8 @@ const MESSAGES: Record<string, string> = {
     "That schedule needs fixing — check the highlighted field and try again.",
   "/errors/delivery-config-invalid":
     "Those delivery targets need fixing — check the highlighted field and try again.",
+  "/errors/delivery-recipient-not-staff":
+    "Summaries only go to this net's owners and to people given net control, logger or relay on one of its sessions, while their account is active. The highlighted addresses don't qualify. Remove them, or use the address each person signs in with.",
   "/errors/discovery-query-invalid":
     "That search filter isn't one we recognize — clear it and try again.",
   "/errors/callsign-required":
@@ -129,9 +131,24 @@ const MESSAGES: Record<string, string> = {
   "/errors/relayed-by-invalid":
     "That relaying station's callsign isn't valid — check it and try again.",
   "/errors/stale-version":
-    "This entry changed — reloading the latest.",
+    "This entry changed under you.",
   "/errors/lock-held":
     "Another operator is editing this entry.",
+  // Raised by the API client's own bound and, as a 503, by the server's. One
+  // line serves both, a read and a write, and a write that timed out may have
+  // landed, so it neither promises nor denies a change.
+  "/errors/request-timeout":
+    "The server didn't answer in time — check before trying again.",
+  // The roll-call refusals arrive without a `detail`. Nothing was applied, so
+  // the copy says what changed rather than asking for a retry.
+  "/errors/stale-cursor":
+    "Another operator moved the roll call on — nothing was changed here.",
+  "/errors/stale-order":
+    "The roster changed while you were moving a station — showing the current order.",
+  "/errors/station-gone":
+    "That station has left the roster, so the roll call can't step back to it.",
+  "/errors/cursor-set":
+    "A station is still being worked — finish it before starting the next round.",
   "/errors/session-paused":
     "This net is paused — net control dropped. Wait for it to resume, or take control.",
   "/errors/control-not-stalled":
@@ -187,7 +204,7 @@ const LOCK_HELD = "/errors/lock-held";
 // `http/problem.rs` to the `Display` it embeds. Re-verify rather than trust:
 // - `/errors/lock-held` — a BARE CALLSIGN ("K4ABC") with no sentence around
 // it (`http/problem.rs`, the `LockHeld` arm; constructed in
-// `http/net_sessions.rs`). Composed below instead of shown raw.
+// `http/net_sessions/`). Composed below instead of shown raw.
 // - `/errors/staying-invalid` — "unrecognized staying token: <echo>"
 // (`netroll-domain/src/check_in.rs:225-229`).
 // - `/errors/precedence-invalid` — "unrecognized precedence token: <echo>"

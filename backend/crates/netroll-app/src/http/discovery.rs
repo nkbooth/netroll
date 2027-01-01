@@ -10,10 +10,10 @@ use axum::Json;
 use axum::Router;
 use axum::extract::State;
 use axum::routing::get;
-use netroll_adapters::pg::discovery::DiscoveryUpcomingRow;
 use netroll_domain::net::discovery::{
     DiscoveryFilters, DiscoveryQuery, RawDiscoveryQuery, parse_discovery_query,
 };
+use netroll_domain::ports::nets::DiscoveryUpcomingRow;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,7 +21,8 @@ use netroll_domain::net::wire::NetConnectionWire;
 
 use super::net_definitions::connection_bodies;
 use super::problem::ApiError;
-use super::{AppQuery, AppState, rfc3339};
+use super::{AppQuery, rfc3339};
+use crate::state::{AppState, NetsState, RuntimeState};
 
 /// Result-set cap on one `upcoming` answer. A sane default ceiling — real
 /// cursor/offset pagination of the upcoming list is deferred;
@@ -33,7 +34,8 @@ pub const DISCOVERY_LIMIT: i64 = 100;
 
 /// Ceiling on one `activeNow` answer.
 ///
-/// NOT a page size. This collection takes no query and has no cursor, so a card
+/// NOT a page size. This collection has no cursor, and the query's filters are
+/// applied only AFTER the cut (live cards are judged once replayed), so a card
 /// past this bound is PERMANENTLY unreachable and no filter reveals it. The
 /// ceiling exists to stop a public read being UNBOUNDED, not to tune cost — the
 /// per-IP read governor does that — so it is set high enough that reaching it
@@ -164,7 +166,10 @@ fn discovery_net_body(row: DiscoveryUpcomingRow) -> DiscoveryNetBody {
     }
 }
 
-/// The filters and the ordering the server ACTUALLY applied to `upcoming`
+/// The filters and the ordering the server ACTUALLY applied.
+///
+/// The filters narrow BOTH collections. The ordering is `upcoming`'s alone:
+/// `activeNow` stays in `started_at` order, which its cut needs to be stable.
 ///
 /// Keyed by the QUERY-PARAM names, not the internal field names: `q` and `type`
 /// are renamed on the way in ([`DiscoveryParams`]), and an echo keyed
@@ -230,6 +235,12 @@ struct AppliedQuery {
     /// states nothing. A collection matching EXACTLY its bound is complete and is
     /// not named — the flag comes from an over-fetch, never from a length test.
     ///
+    /// The two collections are cut at different points. `upcoming` is cut AFTER
+    /// filtering, so naming it means more nets matched the filters. `activeNow`
+    /// is cut BEFORE filtering, so naming it means more nets were live than the
+    /// bound, and the filtered `activeNow` can be short or even empty while it is
+    /// named.
+    ///
     /// These are HAND-TYPED literals with no compile-time edge to the
     /// `rename_all = "camelCase"` that derives the envelope keys, and the client
     /// carries a third copy, so a `#[serde(rename = …)]` on the envelope would move
@@ -286,10 +297,10 @@ fn applied_query(query: DiscoveryQuery, truncated: Vec<&'static str>) -> Applied
 /// independent sources, not one derived from the other — plus the `applied`
 /// echo describing what shaped them.
 ///
-/// The echo's FILTERS and ORDERING describe `upcoming` only: `activeNow` takes no
-/// query, so every live Listed session is a candidate whatever the filters say.
-/// The TRUNCATION statement names the collections it applies to and can name
-/// either, since both are bounded. It rides `applied` rather than a second
+/// The echo's FILTERS describe both collections, applied to `upcoming` in SQL
+/// and to `activeNow` after each live card is replayed. Its ORDERING describes
+/// `upcoming` only. The TRUNCATION statement names the collections it applies
+/// to and can name either, since both are bounded. It rides `applied` rather than a second
 /// envelope, because two echoes on one response is how they come to disagree.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -322,14 +333,18 @@ struct DiscoveryResponse {
 /// public URL degrades visibly rather than breaking. The [`AppliedQuery`] doc
 /// above states the same distinction.
 async fn get_discovery(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     AppQuery(params): AppQuery<DiscoveryParams>,
 ) -> Result<Json<DiscoveryResponse>, ApiError> {
     let query = parse_discovery_query(params.into_raw())
         .map_err(|e| ApiError::DiscoveryQueryInvalid(e.to_string()))?;
-    let now = state.clock.now_epoch_millis();
-    let active = state.discovery.list_active_now(ACTIVE_NOW_LIMIT).await?;
-    let upcoming = state
+    let now = runtime.clock.now_epoch_millis();
+    let active = nets
+        .discovery
+        .list_active_now(&query, ACTIVE_NOW_LIMIT)
+        .await?;
+    let upcoming = nets
         .discovery
         .list_discovery_upcoming(&query, now, DISCOVERY_LIMIT)
         .await?;

@@ -16,18 +16,43 @@ Three crates live under `backend/crates/`.
   `pg/`, SMTP mail, the SSRF-guarded egress client, envelope encryption, callbook lookups. No
   business rules.
 - **`netroll-app`** is the binary and composition root: configuration, the axum routes under
-  `http/`, the WebSocket hub under `ws/`, middleware, the Content Security Policy, static
-  serving, and the background jobs (delivery, occurrence spawning, retention, presence).
+  `http/`, the WebSocket hub under `ws/`, the use cases under `use_cases/`, middleware, the
+  Content Security Policy, static serving, and the background jobs (delivery, occurrence
+  spawning, retention, presence).
 
 The **frontend** under `frontend/` is a Vite, React and TypeScript single-page app.
-`features/` compose the primitives in `ui/`. Its session store is the single owner of live
-session state and folds the same event kinds the backend emits.
+`features/` compose the primitives in `ui/`, and send every `fetch` through the client in `api/`,
+which gives up on a request the server does not answer in time. The session store is the single
+owner of live session state and folds the same event kinds the backend emits.
 
 ## The one rule
 
 Dependencies point inward: app depends on adapters, adapters depend on domain, and the domain
 depends on nothing. That decides where a change goes. If it needs a database or the network,
 it is an adapter. If it needs a rule, it is domain. If it needs a route or a job, it is app.
+
+Storage follows the same rule. Every repository the app uses is a trait under
+`netroll-domain/src/ports/`, and handlers and background jobs hold the trait, so they can be
+tested without a database. In the app's source only `AppState::new` names the PostgreSQL
+repositories, and only the composition root (`main`, `config::pool_options` and the two `AppState`
+constructors) names `sqlx`. A port reports a failure as a class and, when there is one, a
+SQLSTATE, never as the database's own text, which can carry the row it failed on.
+`netroll-app/tests/storage_boundary.rs` fails when anything else in the app's source names either.
+
+`AppState` is everything the server is put together from, in seven groups by subject. It belongs to
+the composition root and the routers. A handler takes the groups it reads, or a service that spans
+several, so its signature shows what it can reach. A handler never holds the publisher itself: what
+it does after a commit goes through `PostCommit`, which runs it on a task the request deadline
+cannot drop.
+`netroll-app/tests/state_boundary.rs` and `commit_publish_sites.rs` hold both rules.
+
+The three largest handlers have their work in `use_cases/`: adding a check-in, editing one, and what
+an owner socket reads and keeps. A use case holds the ports it reads, is tested against scripted
+fakes of them, and answers with data or a typed error. It knows nothing of HTTP, SQL, `AppState` or
+a client's connection. The handler reads the request, calls it, maps the answer to a status and
+reads the body it returns; the socket does the sending and closing.
+`netroll-app/tests/use_case_boundary.rs` lists what a use case may name and refuses any other name
+it can read in the source. Every other handler still does its own work.
 
 ## A request, end to end
 

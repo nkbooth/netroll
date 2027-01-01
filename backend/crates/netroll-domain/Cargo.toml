@@ -32,6 +32,9 @@ ip_network = { workspace = true }
 url = { workspace = true }
 # Scrubs the QRZ credential value types on drop (`ZeroizeOnDrop`). No I/O.
 zeroize = { workspace = true }
+# Derives `AvatarImageType`'s variant iteration so no hand-written list of
+# stored extensions can drift from the enum. No I/O.
+strum = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"

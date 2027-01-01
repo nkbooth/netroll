@@ -3,7 +3,7 @@ title: "Troubleshoot live sessions"
 description: "Fix NetRoll live session problems: rosters that stop updating, paused nets, rows locked by another operator, rejected edits, and check-ins that won't commit."
 docType: "troubleshooting"
 audience: ["operator", "participant"]
-lastVerified: "2026-09-14"
+lastVerified: "2027-01-01"
 ---
 
 # Troubleshoot live sessions
@@ -15,8 +15,8 @@ the system telling you something deliberately rather than failing.
 
 **Symptoms:** The banner says catching up and the connection pill reads *catching up*.
 
-**Cause:** Your connection dropped and reconnected. The client is replaying the events it missed
-from its last known `seq`.
+**Cause:** Your connection dropped. The page is reconnecting and fetching the events it missed
+since its last known `seq`.
 
 **Fix:**
 
@@ -27,9 +27,11 @@ from its last known `seq`.
 
 ---
 
-## "Lost the server — showing last known roster"
+## "Lost the server. Showing the last known roster."
 
-**Symptoms:** The banner offers a resync and the pill reads *out of sync*.
+**Symptoms:** The banner offers **Resync** and the pill reads *out of sync*. A screen reader
+says the banner's words about a second after it appears (later if another alert was just said),
+unless the connection comes back first.
 
 **Cause:** The client can't reach the server at all. What you're looking at is the last state it
 folded, held deliberately rather than blanked.
@@ -37,7 +39,7 @@ folded, held deliberately rather than blanked.
 **Fix:**
 
 1. Check your own network first.
-2. Use the resync the banner offers.
+2. Press **Resync** on the banner.
 3. If resync keeps failing, the instance is down. Nothing is lost — the event log is
    authoritative in Postgres and the roster rebuilds from it when the server returns.
 
@@ -47,18 +49,20 @@ folded, held deliberately rather than blanked.
 
 ## The net is paused and the roster is frozen
 
-**Symptoms:** Everyone sees a slate *net paused* status. Writes are refused.
+**Symptoms:** Everyone's status reads **Paused**. Writes are refused.
 
 **Cause:** This is not a connection problem. Net control's heartbeat stopped, so NetRoll paused
-the session to keep the log consistent.
+the session to keep the log consistent. A server restart, for an upgrade for example, pauses every
+live net the same way.
 
 **Fix:**
 
-1. If you're the NCS and you have reconnected, resume control.
-2. If you're a co-owner or logger and the NCS isn't coming back, claim control. The session
-   resumes under you.
-3. If nobody claims it, a background job closes the session after 15 minutes and produces its
-   summary.
+1. If you're the NCS and you have reconnected, wait: the session resumes by itself within about
+   30 seconds. If the strip still offers **Take control**, choose it.
+2. If you're an owner, another NCS or a Logger and the NCS isn't coming back, choose **Take
+   control**. The session resumes under you.
+3. If nobody takes control, a background job closes the session after 15 minutes and produces
+   its summary.
 
 **Verify:** The paused status clears and check-ins commit again.
 
@@ -66,18 +70,18 @@ See [hand off net control](../live-sessions/hand-off-net-control.md).
 
 ---
 
-## A row is read-only and says another operator is editing
+## A row's State says another operator is editing
 
-**Symptoms:** You can't edit an entry; it shows someone else's callsign as the editor.
+**Symptoms:** You can't edit a check-in; its State column says **editing**, and the tooltip names
+someone else.
 
-**Cause:** They hold the soft lock on that entry. Locks run on a roughly 15-second sliding lease
-renewed by activity.
+**Cause:** They hold the soft lock on that entry. It lasts as long as they keep the entry open.
 
 **Fix:**
 
 1. Wait for them to finish. The lock releases on its own.
-2. If they disconnected, the lock releases immediately when their heartbeat drops — no waiting
-   out the lease.
+2. If they close the entry or their page disconnects, the lock is released at once. If their
+   connection goes silent, it runs out within about 15 seconds.
 
 **Verify:** The row becomes editable.
 
@@ -89,6 +93,11 @@ renewed by activity.
 
 **Cause:** Two operators committed against the same version of that entry. NetRoll rejects the
 stale write rather than silently discarding someone's edit.
+
+A change you set from the now-working strip (report, staying status, precedence or traffic), or
+with **Set precedence…** or **Add traffic…** in the magic bar, is sent once more for you when the conflict came from a change to another field, such as the
+callbook filling in the name after the check-in. It is not resent when someone else changed the
+same field or the callsign; you then see the conflict.
 
 **Fix:**
 
@@ -108,12 +117,17 @@ stale write rather than silently discarding someone's edit.
 
 **Fix:**
 
-1. Check the connection pill. A pending entry that never settles means the write hasn't reached
-   the server.
-2. Check whether the net is paused. Writes are suspended while it is.
-3. Check whether the session is closed. A closed session accepts no further mutations.
-4. If you're checking yourself in, confirm you have a verified email and a reserved callsign.
-5. If you're logging for someone else, confirm your role allows it — see
+1. Check the connection pill. An entry that stays pending is waiting for the connection: it is
+   sent when the status is **Live** again.
+2. If the bar said the server didn't answer in time, NetRoll gave up waiting after 10 seconds.
+   The callsign and what you typed with it are back in the bar unless you had started typing
+   something else, but the check-in may still have landed: look for it on the roster before
+   you press `Enter` again. "No confirmation from the server yet" means the same: check the
+   roster first.
+3. Check whether the net is paused. Writes are suspended while it is.
+4. Check whether the session is closed. A closed session accepts no further mutations.
+5. If you're checking yourself in, confirm you have a verified email and a reserved callsign.
+6. If you're logging for someone else, confirm your role allows it — see
    [roles and permissions](../reference/roles-and-permissions.md).
 
 **Verify:** The entry appears in the roster with the correct source badge.
@@ -124,14 +138,14 @@ stale write rather than silently discarding someone's edit.
 
 **Symptoms:** Your console shows an entry that other people don't.
 
-**Cause:** Almost always the pending state working as designed. The client that made a change
-shows its own entry as pending immediately; viewers render authoritative events only, so nobody
-ever sees another client's unconfirmed write.
+**Cause:** Almost always the pending state working as designed. The client that added a check-in
+shows its own entry as pending immediately; viewers render authoritative events only, so nobody ever
+sees another client's unconfirmed write.
 
 **Fix:**
 
 1. Wait for the entry to settle from pending to confirmed.
-2. If it never settles, treat it as a check-in that won't commit, above.
+2. If it stays pending, treat it as a check-in that won't commit, above.
 
 **Verify:** The entry is present for everyone with the same `seq` ordering.
 
@@ -141,14 +155,14 @@ ever sees another client's unconfirmed write.
 
 **Symptoms:** Downloading CSV or ADIF returns HTTP 403.
 
-**Cause:** Export is an NCS and owner capability. It's also only available on a closed session.
+**Cause:** Only an owner or the NCS role can export. The download buttons appear once the session
+is closed.
 
 **Fix:**
 
-1. Confirm the session is closed.
-2. Confirm you hold the NCS or Owner role on it.
-3. If you need the log but not the role, ask an owner to
-   [configure delivery](../nets/configure-delivery.md) so summaries reach you automatically.
+1. Confirm you hold the NCS or Owner role on the session.
+2. If you need the log but not the role, ask an owner to [configure
+   delivery](../nets/configure-delivery.md) so summaries reach you automatically.
 
 **Verify:** The download starts and its row count matches the on-screen summary.
 

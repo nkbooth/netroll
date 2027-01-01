@@ -5,7 +5,12 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SESSION_STATE,
   fold,
+  outcomeFromWire,
   replay,
+  workedInAnyRound,
+  type OutcomeHistoryItem,
+  type SessionState,
+  type StationOutcome,
 } from "./sessionReducer";
 import type { ViaWire } from "../nets/connectionPresentation";
 import { buildRoster } from "./sessionStore";
@@ -116,6 +121,16 @@ function updated(
   };
 }
 
+function enriched(
+  seq: number,
+  at: string,
+  id: number,
+  payload: Partial<{ name: string; location: string; grid: string; source: "profile" | "roster-memory" | "qrz" | "hamcall" }> = {},
+): WireEvent {
+  // Server-minted: no actorId, ever.
+  return { seq, kind: "checkin.enriched", at, payload: { checkInId: uuid(id), ...payload } };
+}
+
 function removed(seq: number, at: string, id: number): WireEvent {
   return { seq, kind: "checkin.removed", actorId: uuid(300), at, payload: { checkInId: uuid(id) } };
 }
@@ -219,6 +234,8 @@ describe("sessionReducer.fold", () => {
       callsign: "W1AW",
       addedAt: "2026-07-16T00:00:02Z",
       addedBy: uuid(200),
+      // Stored at add for a staff add whose logger had a callsign; this add carried none.
+      addedByCallsign: null,
       source: "staff",
       signalReport: null,
       staying: "in-and-out",
@@ -239,7 +256,8 @@ describe("sessionReducer.fold", () => {
       // `relayed_by` is an add-time field too, and an add with no
       // key folds to null — NOT RELAYED.
       relayedBy: null,
-      worked: false,
+      outcome: null,
+      outcomeHistory: [],
       version: 1,
       corrections: [],
     });
@@ -430,6 +448,15 @@ describe("sessionReducer.fold", () => {
     expect(fold(base, freq(5, "z", hfWay().id, 7_200_000))).toBe(base);
   });
 
+  // A client built before the `next` frame routes every frame it does not know
+  // into this fold. The server labels the frame with the seq of a commit whose
+  // events it has already sent, so the guard above makes it inert.
+  it("folds a next frame at an already-applied seq to the same state", () => {
+    const base = fold(DEFAULT_SESSION_STATE, started(5, "a", 14_250_000));
+    const frame = { type: "next", seq: 5, next: null, roundComplete: false };
+    expect(fold(base, frame as unknown as WireEvent)).toBe(base);
+  });
+
   it("is total on illegal orderings — never throws, projects close-before-start", () => {
     const s = replay([closed(1, "x"), started(2, "y", 14_250_000)], 0);
     expect(s.closedAt).toBe("x");
@@ -530,6 +557,102 @@ describe("sessionReducer.replay", () => {
       // The delta a resuming client applies equals replay(log, since).
       expect(replay(log, since)).toEqual(replay(log.filter((e) => e.seq > since), 0));
     }
+  });
+});
+
+describe("sessionReducer.fold — checkin.enriched", () => {
+  const base = () =>
+    replay(
+      [
+        started(1, "2026-07-16T00:00:01Z", 14_250_000),
+        checkin(2, "2026-07-16T00:00:02Z", 42, "W1AW"),
+      ],
+      0,
+    );
+
+  it("fills only the still-empty fields, keeps an edit's value, bumps the version and derives nothing", () => {
+    const edited = fold(base(), updated(3, "2026-07-16T00:00:03Z", 42, { callsign: "W1AW", name: "Xavier" }));
+    const s = fold(
+      edited,
+      enriched(4, "2026-07-16T00:00:04Z", 42, { name: "Yolanda", location: "Lowell, MA", source: "qrz" }),
+    );
+    expect(s.roster[0].name).toBe("Xavier");
+    expect(s.roster[0].location).toBe("Lowell, MA");
+    expect(s.roster[0].grid).toBeNull();
+    expect(s.roster[0].version).toBe(3);
+    expect(s.roster[0].corrections).toHaveLength(1);
+    expect(s.roster[0].corrections[0].field).toBe("name");
+  });
+
+  it("fills an empty name and derives no correction", () => {
+    const before = base();
+    expect(before.roster[0].name).toBeNull();
+    const s = fold(before, enriched(3, "2026-07-16T00:00:03Z", 42, { name: "Yolanda" }));
+    expect(s.roster[0].name).toBe("Yolanda");
+    expect(s.roster[0].location).toBeNull();
+    expect(s.roster[0].version).toBe(2);
+    expect(s.roster[0].corrections).toEqual([]);
+  });
+
+  it("changes no field on a full entry and still bumps the version", () => {
+    const full: WireEvent = {
+      seq: 2,
+      kind: "checkin.added",
+      actorId: uuid(200),
+      at: "2026-07-16T00:00:02Z",
+      payload: { checkInId: uuid(42), callsign: "W1AW", name: "Ada", location: "Boston", grid: "FN42" },
+    };
+    const s = fold(
+      replay([started(1, "2026-07-16T00:00:01Z", 14_250_000), full], 0),
+      enriched(3, "2026-07-16T00:00:03Z", 42, { name: "Bob", location: "Cambridge", grid: "FN31" }),
+    );
+    expect(s.roster[0].name).toBe("Ada");
+    expect(s.roster[0].location).toBe("Boston");
+    expect(s.roster[0].grid).toBe("FN42");
+    expect(s.roster[0].version).toBe(2);
+    expect(s.roster[0].corrections).toEqual([]);
+  });
+
+  it("is a no-op for a removed id that still advances the cursor", () => {
+    const before = fold(
+      fold(base(), checkin(3, "2026-07-16T00:00:03Z", 43, "K2ABC")),
+      removed(4, "2026-07-16T00:00:04Z", 42),
+    );
+    const s = fold(before, enriched(5, "2026-07-16T00:00:05Z", 42, { name: "Gone", grid: "AA00" }));
+    expect(s.roster).toEqual(before.roster);
+    expect(s.lastSeq).toBe(5);
+  });
+
+  it("applies after the session closed", () => {
+    const s = fold(
+      fold(base(), closed(3, "2026-07-16T00:00:03Z")),
+      enriched(4, "2026-07-16T00:00:04Z", 42, { grid: "FN31pr" }),
+    );
+    expect(s.lifecycle).toBe("closed");
+    expect(s.roster[0].grid).toBe("FN31pr");
+    expect(s.roster[0].version).toBe(2);
+  });
+
+  it("moves no cursor, changes no order seq and no roll seq", () => {
+    const before = fold(
+      fold(base(), checkin(3, "2026-07-16T00:00:03Z", 43, "K2ABC")),
+      { seq: 4, kind: "station.worked-set", actorId: uuid(300), at: "2026-07-16T00:00:04Z", payload: { checkInId: uuid(43) } },
+    );
+    const s = fold(before, enriched(5, "2026-07-16T00:00:05Z", 42, { name: "Fred", location: "Scottsdale, AZ", grid: "DM32af" }));
+    expect(s.roster[0].version).toBe(2);
+    expect(s.workingCheckInId).toBe(before.workingCheckInId);
+    expect(s.orderSeq).toBe(before.orderSeq);
+    expect(s.rollSeq).toBe(before.rollSeq);
+    expect(s.roster.map((e) => e.checkInId)).toEqual(before.roster.map((e) => e.checkInId));
+  });
+
+  it("a PUBLIC delta carrying only the id fills nothing and bumps the version by one", () => {
+    const s = fold(base(), enriched(3, "2026-07-16T00:00:03Z", 42));
+    expect(s.roster[0].name).toBeNull();
+    expect(s.roster[0].location).toBeNull();
+    expect(s.roster[0].grid).toBeNull();
+    expect(s.roster[0].version).toBe(2);
+    expect(s.roster[0].corrections).toEqual([]);
   });
 });
 
@@ -812,7 +935,7 @@ describe("sessionReducer.fold — worked-station cursor + notes", () => {
 
   it("checkin.added defaults worked to false and notes to null", () => {
     const s = base();
-    expect(s.roster[0].worked).toBe(false);
+    expect(workedInAnyRound(s.roster[0])).toBe(false);
     expect(s.roster[0].notes).toBeNull();
     expect(s.workingCheckInId).toBeNull();
     expect(s.netNote).toBeNull();
@@ -821,7 +944,7 @@ describe("sessionReducer.fold — worked-station cursor + notes", () => {
   it("station.worked-set moves the cursor to an on-roster entry", () => {
     const s = fold(base(), workedSet(4, "2026-07-16T00:00:04Z", 42));
     expect(s.workingCheckInId).toBe(uuid(42));
-    expect(s.roster.every((e) => !e.worked)).toBe(true);
+    expect(s.roster.every((e) => !workedInAnyRound(e))).toBe(true);
     expect(s.lastSeq).toBe(4);
   });
 
@@ -829,22 +952,22 @@ describe("sessionReducer.fold — worked-station cursor + notes", () => {
     let s = fold(base(), workedSet(4, "d", 42));
     s = fold(s, workedSet(5, "e", 43));
     expect(s.workingCheckInId).toBe(uuid(43));
-    expect(s.roster.find((e) => e.checkInId === uuid(42))!.worked).toBe(true);
-    expect(s.roster.find((e) => e.checkInId === uuid(43))!.worked).toBe(false);
+    expect(workedInAnyRound(s.roster.find((e) => e.checkInId === uuid(42))!)).toBe(true);
+    expect(workedInAnyRound(s.roster.find((e) => e.checkInId === uuid(43))!)).toBe(false);
   });
 
   it("station.worked-set null clears the cursor and marks the prior worked", () => {
     let s = fold(base(), workedSet(4, "d", 42));
     s = fold(s, workedSet(5, "e", null));
     expect(s.workingCheckInId).toBeNull();
-    expect(s.roster.find((e) => e.checkInId === uuid(42))!.worked).toBe(true);
+    expect(workedInAnyRound(s.roster.find((e) => e.checkInId === uuid(42))!)).toBe(true);
   });
 
   it("an off-roster station.worked-set target is a no-op for the cursor", () => {
     let s = fold(base(), workedSet(4, "d", 42));
     s = fold(s, workedSet(5, "e", 999));
     expect(s.workingCheckInId).toBe(uuid(42));
-    expect(s.roster.find((e) => e.checkInId === uuid(42))!.worked).toBe(false);
+    expect(workedInAnyRound(s.roster.find((e) => e.checkInId === uuid(42))!)).toBe(false);
     expect(s.lastSeq).toBe(5);
   });
 
@@ -866,7 +989,7 @@ describe("sessionReducer.fold — worked-station cursor + notes", () => {
     s = fold(s, workedSet(6, "f", 43));
     s = fold(s, workedSet(7, "g", 44));
     expect(s.roster.map((e) => e.checkInId)).toEqual([uuid(42), uuid(43), uuid(44)]);
-    expect(s.roster.map((e) => e.worked)).toEqual([true, true, false]);
+    expect(s.roster.map(workedInAnyRound)).toEqual([true, true, false]);
   });
 
   it("station.worked-set never reorders, bumps version, or derives corrections", () => {
@@ -899,9 +1022,9 @@ describe("sessionReducer.fold — worked-station cursor + notes", () => {
   });
 
   it("a public viewer's worked-sink mode SURVIVES the public roster.order-mode-set delta", () => {
-    // The public snapshot now carries `rosterOrderMode`, and the public
-    // page's your-turn selector reads it. That is defeated by the very next
-    // frame unless the public DELTA carries the token too: the reducer above
+    // The public snapshot carries `rosterOrderMode`, so the public fold holds
+    // the mode in force. That is defeated by the very next frame unless the
+    // public DELTA carries the token too: the reducer above
     // folds an absent key to `manual`, so a `{}` public payload would silently
     // overwrite the correct snapshot value while the server kept sinking.
     //
@@ -930,7 +1053,7 @@ describe("sessionReducer.fold — worked-station cursor + notes", () => {
     s = fold(s, workedSet(5, "e", 42));
     s = fold(s, workedSet(6, "f", 43));
     expect(s.roster.map((e) => e.checkInId)).toEqual([uuid(42), uuid(43)]);
-    expect(s.roster.find((e) => e.checkInId === uuid(42))!.worked).toBe(true);
+    expect(workedInAnyRound(s.roster.find((e) => e.checkInId === uuid(42))!)).toBe(true);
   });
 
   it("removing the working entry clears the cursor", () => {
@@ -989,7 +1112,7 @@ describe("sessionReducer.fold — worked-station cursor + notes", () => {
     // The round-1 note survives untouched by later cursor moves.
     expect(s.roster.find((e) => e.checkInId === uuid(42))!.notes).toBe("passing NTS");
     // 43 was left behind, so it is worked.
-    expect(s.roster.find((e) => e.checkInId === uuid(43))!.worked).toBe(true);
+    expect(workedInAnyRound(s.roster.find((e) => e.checkInId === uuid(43))!)).toBe(true);
   });
 });
 
@@ -1051,6 +1174,16 @@ describe("control-status axis", () => {
     expect(s.controlState).toBe("active");
     expect(s.stalledAt).toBeNull();
     expect(s.activeNcsAccountId).toBe(uuid(100));
+  });
+
+  it("session.started after a stall returns control to active", () => {
+    // No command writes this order, but the fold projects any.
+    const stalledFirst = fold(DEFAULT_SESSION_STATE, stalled(1, "2026-07-17T00:01:30Z"));
+    expect(stalledFirst.controlState).toBe("stalled");
+    expect(stalledFirst.stalledAt).toBe("2026-07-17T00:01:30Z");
+    const s = fold(stalledFirst, started(2, "2026-07-17T00:02:00Z", 14_250_000));
+    expect(s.controlState).toBe("active");
+    expect(s.stalledAt).toBeNull();
   });
 
   it("control.handed-off moves the active NCS and returns to active", () => {
@@ -1301,6 +1434,24 @@ describe("`via` — which way in a station came in on", () => {
   });
 });
 
+describe("`addedByCallsign` — WHO logged a staff-entered check-in", () => {
+  it("folds the logging operator's callsign from the owner add onto the roster row", () => {
+    const state = fold(DEFAULT_SESSION_STATE, {
+      seq: 1,
+      kind: "checkin.added",
+      actorId: uuid(200),
+      at: "2026-09-02T00:00:00Z",
+      payload: { checkInId: uuid(1), callsign: "W1AW", source: "staff", addedByCallsign: "K0LOG" },
+    } as unknown as WireEvent);
+    expect(state.roster[0].addedByCallsign).toBe("K0LOG");
+  });
+
+  it("folds an add with no addedByCallsign key, a public one included, to null", () => {
+    const state = fold(DEFAULT_SESSION_STATE, checkin(1, "2026-09-02T00:00:00Z", 1, "W1AW"));
+    expect(state.roster[0].addedByCallsign).toBeNull();
+  });
+});
+
 describe("`relayedBy` — WHO passed a station's traffic", () => {
   function addedRelayed(seq: number, id: number, relayedBy: string): WireEvent {
     return {
@@ -1382,5 +1533,583 @@ describe("`relayedBy` — WHO passed a station's traffic", () => {
     expect(correction?.from).toBe("W3REL");
     expect(correction?.to).toBeNull();
     expect(state.roster[0].relayedBy).toBeNull();
+  });
+});
+
+describe("sessionReducer.fold — outcomes and the cursor are separate facts", () => {
+  const worked: StationOutcome = { kind: "worked" };
+  const noAnswer = (attempts: number): StationOutcome => ({ kind: "no-answer", attempts });
+
+  function outcomeSet(seq: number, id: number, outcome: StationOutcome | null): WireEvent {
+    return {
+      seq,
+      kind: "station.outcome-set",
+      actorId: uuid(300),
+      at: `t${seq}`,
+      payload: {
+        checkInId: uuid(id),
+        outcome: outcome === null ? "none" : outcome.kind,
+        attempts: outcome?.kind === "no-answer" ? outcome.attempts : 0,
+      },
+    };
+  }
+
+  function cursorMoved(seq: number, id: number | null): WireEvent {
+    return {
+      seq,
+      kind: "cursor.moved",
+      actorId: uuid(300),
+      at: `t${seq}`,
+      payload: { checkInId: id === null ? null : uuid(id) },
+    };
+  }
+
+  const twoOnTheRoster = (): SessionState =>
+    replay([started(1, "a", 0), checkin(2, "b", 42, "W1AW"), checkin(3, "c", 43, "N1CCK")], 0);
+
+  const outcomeOf = (state: SessionState, id: number): StationOutcome | null | undefined =>
+    state.roster.find((e) => e.checkInId === uuid(id))?.outcome;
+
+  const withoutLastSeq = ({ lastSeq: _cursor, ...rest }: SessionState) => rest;
+
+  it("derives worked from this round's outcome or any earlier round's", () => {
+    const cases: [StationOutcome | null, OutcomeHistoryItem[], boolean][] = [
+      [null, [], false],
+      [worked, [], true],
+      [noAnswer(2), [], false],
+      [null, [{ round: 1, outcome: noAnswer(1) }], false],
+      [null, [{ round: 1, outcome: worked }], true],
+      [noAnswer(2), [{ round: 1, outcome: worked }], true],
+      [
+        noAnswer(2),
+        [
+          { round: 1, outcome: noAnswer(1) },
+          { round: 2, outcome: noAnswer(3) },
+        ],
+        false,
+      ],
+      [
+        null,
+        [
+          { round: 1, outcome: noAnswer(1) },
+          { round: 2, outcome: worked },
+        ],
+        true,
+      ],
+    ];
+    expect(
+      cases.map(([outcome, outcomeHistory]) => workedInAnyRound({ outcome, outcomeHistory })),
+    ).toEqual(cases.map(([, , expected]) => expected));
+  });
+
+  it("parses the wire's outcome tokens into the fold's value", () => {
+    expect(outcomeFromWire("worked", 0)).toEqual(worked);
+    expect(outcomeFromWire("no-answer", 2)).toEqual(noAnswer(2));
+    expect(outcomeFromWire("none", 0)).toBeNull();
+    expect(outcomeFromWire(undefined, undefined)).toBeNull();
+  });
+
+  it("checkin.added starts an entry with no outcome", () => {
+    expect(outcomeOf(twoOnTheRoster(), 42)).toBeNull();
+  });
+
+  it("station.outcome-set stores the outcome it carries, whatever was there", () => {
+    const cases: [StationOutcome | null, StationOutcome | null][] = [
+      [null, worked],
+      [worked, noAnswer(1)],
+      [noAnswer(3), noAnswer(1)],
+      [noAnswer(1), noAnswer(2)],
+      [worked, null],
+      [noAnswer(2), null],
+    ];
+    for (const [before, after] of cases) {
+      let s = twoOnTheRoster();
+      if (before !== null) {
+        s = fold(s, outcomeSet(4, 42, before));
+      }
+      s = fold(s, outcomeSet(5, 42, after));
+      expect(outcomeOf(s, 42)).toEqual(after);
+      expect(outcomeOf(s, 43)).toBeNull();
+    }
+  });
+
+  it("station.outcome-set moves no cursor, reorders nothing and bumps no version", () => {
+    const before = fold(twoOnTheRoster(), workedSet(4, "d", 43));
+    const after = fold(before, outcomeSet(5, 42, noAnswer(1)));
+    expect(after.workingCheckInId).toBe(before.workingCheckInId);
+    expect(after.roster.map((e) => [e.checkInId, e.version, e.corrections])).toEqual(
+      before.roster.map((e) => [e.checkInId, e.version, e.corrections]),
+    );
+  });
+
+  it("station.outcome-set on an off-roster id changes nothing but the cursor seq", () => {
+    const before = twoOnTheRoster();
+    const after = fold(before, outcomeSet(4, 999, worked));
+    expect(withoutLastSeq(after)).toEqual(withoutLastSeq(before));
+    expect(after.lastSeq).toBe(4);
+  });
+
+  it("the public station.outcome-set payload, which carries nothing, is an advancing no-op", () => {
+    const before = twoOnTheRoster();
+    const publicDelta: WireEvent = {
+      seq: 4,
+      kind: "station.outcome-set",
+      at: "t4",
+      payload: {},
+    };
+    const after = fold(before, publicDelta);
+    expect(withoutLastSeq(after)).toEqual(withoutLastSeq(before));
+    expect(after.lastSeq).toBe(4);
+  });
+
+  it("cursor.moved moves the cursor and marks neither end", () => {
+    let s = fold(twoOnTheRoster(), cursorMoved(4, 42));
+    s = fold(s, cursorMoved(5, 43));
+    expect(s.workingCheckInId).toBe(uuid(43));
+    expect(outcomeOf(s, 42)).toBeNull();
+    expect(outcomeOf(s, 43)).toBeNull();
+  });
+
+  it("cursor.moved to null clears the cursor and marks nothing", () => {
+    let s = fold(twoOnTheRoster(), cursorMoved(4, 43));
+    s = fold(s, cursorMoved(5, null));
+    expect(s.workingCheckInId).toBeNull();
+    expect(outcomeOf(s, 43)).toBeNull();
+  });
+
+  it("cursor.moved leaves the outcome of the entry it leaves as it was", () => {
+    let s = fold(twoOnTheRoster(), cursorMoved(4, 42));
+    s = fold(s, outcomeSet(5, 42, noAnswer(1)));
+    s = fold(s, cursorMoved(6, 43));
+    expect(outcomeOf(s, 42)).toEqual(noAnswer(1));
+  });
+
+  it("cursor.moved to the current cursor moves only the roll seq", () => {
+    const before = fold(twoOnTheRoster(), cursorMoved(4, 42));
+    const after = fold(before, cursorMoved(5, 42));
+    // The write applied, so the stale-check token moves even though the cursor
+    // did not, as in the Rust fold.
+    expect(after.rollSeq).toBe(5);
+    expect({ ...withoutLastSeq(after), rollSeq: before.rollSeq }).toEqual(withoutLastSeq(before));
+  });
+
+  it("cursor.moved to an off-roster or removed id leaves the cursor", () => {
+    let s = fold(twoOnTheRoster(), cursorMoved(4, 42));
+    s = fold(s, cursorMoved(5, 999));
+    expect(s.workingCheckInId).toBe(uuid(42));
+    s = fold(s, removed(6, "f", 43));
+    s = fold(s, cursorMoved(7, 43));
+    expect(s.workingCheckInId).toBe(uuid(42));
+  });
+
+  it("station.worked-set records a no-answer it moves off as worked, and leaves one it moves onto", () => {
+    let s = fold(twoOnTheRoster(), workedSet(4, "d", 42));
+    s = fold(s, outcomeSet(5, 42, noAnswer(1)));
+    s = fold(s, outcomeSet(6, 43, noAnswer(2)));
+    s = fold(s, workedSet(7, "g", 43));
+    expect(outcomeOf(s, 42)).toEqual(worked);
+    expect(outcomeOf(s, 43)).toEqual(noAnswer(2));
+    s = fold(s, workedSet(8, "h", null));
+    expect(outcomeOf(s, 43)).toEqual(worked);
+  });
+
+  it("both kinds fold on a closed session, and closing leaves every outcome alone", () => {
+    let s = fold(twoOnTheRoster(), outcomeSet(4, 42, noAnswer(1)));
+    s = fold(s, closed(5, "e"));
+    expect(outcomeOf(s, 42)).toEqual(noAnswer(1));
+    s = fold(s, outcomeSet(6, 43, worked));
+    s = fold(s, cursorMoved(7, 42));
+    expect(s.lifecycle).toBe("closed");
+    expect(outcomeOf(s, 43)).toEqual(worked);
+    expect(s.workingCheckInId).toBe(uuid(42));
+  });
+});
+
+describe("sessionReducer.fold — rounds are explicit and keep their history", () => {
+  const worked: StationOutcome = { kind: "worked" };
+  const noAnswer = (attempts: number): StationOutcome => ({ kind: "no-answer", attempts });
+  const U32_MAX = 4_294_967_295;
+
+  function outcomeSet(seq: number, id: number, outcome: StationOutcome | null): WireEvent {
+    return {
+      seq,
+      kind: "station.outcome-set",
+      actorId: uuid(300),
+      at: `t${seq}`,
+      payload: {
+        checkInId: uuid(id),
+        outcome: outcome === null ? "none" : outcome.kind,
+        attempts: outcome?.kind === "no-answer" ? outcome.attempts : 0,
+      },
+    };
+  }
+
+  function cursorMoved(seq: number, id: number): WireEvent {
+    return {
+      seq,
+      kind: "cursor.moved",
+      actorId: uuid(300),
+      at: `t${seq}`,
+      payload: { checkInId: uuid(id) },
+    };
+  }
+
+  function roundStarted(seq: number, round: number): WireEvent {
+    return { seq, kind: "round.started", actorId: uuid(300), at: `t${seq}`, payload: { round } };
+  }
+
+  // One worked, one a no-answer, one uncalled, and the cursor on the uncalled
+  // one: everything an applied round start moves.
+  const aRoundInProgress = (): SessionState =>
+    replay(
+      [
+        started(1, "a", 0),
+        checkin(2, "b", 42, "W1AW"),
+        checkin(3, "c", 43, "N1CCK"),
+        checkin(4, "d", 44, "K1XYZ"),
+        outcomeSet(5, 42, worked),
+        outcomeSet(6, 43, noAnswer(2)),
+        cursorMoved(7, 44),
+      ],
+      0,
+    );
+
+  const entryOf = (state: SessionState, id: number) => {
+    const entry = state.roster.find((e) => e.checkInId === uuid(id));
+    if (entry === undefined) {
+      throw new Error(`entry ${id} is not on the roster`);
+    }
+    return entry;
+  };
+
+  const withoutLastSeq = ({ lastSeq: _cursor, ...rest }: SessionState) => rest;
+
+  function expectIgnored(before: SessionState, event: WireEvent): void {
+    const after = fold(before, event);
+    expect(after.lastSeq).toBe(event.seq);
+    expect(withoutLastSeq(after)).toEqual(withoutLastSeq(before));
+  }
+
+  it("a session with no round started is in round one", () => {
+    expect(DEFAULT_SESSION_STATE.round).toBe(1);
+    expect(aRoundInProgress().round).toBe(1);
+  });
+
+  it("an applied round start moves each outcome into history, tagged with the round that ended", () => {
+    const s = fold(aRoundInProgress(), roundStarted(8, 2));
+    expect(entryOf(s, 42).outcomeHistory).toEqual([{ round: 1, outcome: worked }]);
+    expect(entryOf(s, 43).outcomeHistory).toEqual([{ round: 1, outcome: noAnswer(2) }]);
+    expect(entryOf(s, 44).outcomeHistory).toEqual([]);
+    expect([42, 43, 44].map((id) => entryOf(s, id).outcome)).toEqual([null, null, null]);
+    expect(s.workingCheckInId).toBeNull();
+    expect(s.round).toBe(2);
+  });
+
+  it("an applied round start bumps no version, derives nothing, reorders nothing and keeps the lifecycle", () => {
+    const before = aRoundInProgress();
+    const after = fold(before, roundStarted(8, 2));
+    expect(after.roster.map((e) => [e.checkInId, e.version, e.corrections])).toEqual(
+      before.roster.map((e) => [e.checkInId, e.version, e.corrections]),
+    );
+    expect(after.lifecycle).toBe(before.lifecycle);
+  });
+
+  it("a second round start appends to history in round order", () => {
+    let s = fold(aRoundInProgress(), roundStarted(8, 2));
+    s = fold(s, outcomeSet(9, 43, worked));
+    s = fold(s, outcomeSet(10, 44, noAnswer(1)));
+    s = fold(s, roundStarted(11, 3));
+    expect(entryOf(s, 42).outcomeHistory).toEqual([{ round: 1, outcome: worked }]);
+    expect(entryOf(s, 43).outcomeHistory).toEqual([
+      { round: 1, outcome: noAnswer(2) },
+      { round: 2, outcome: worked },
+    ]);
+    expect(entryOf(s, 44).outcomeHistory).toEqual([{ round: 2, outcome: noAnswer(1) }]);
+    expect(s.round).toBe(3);
+  });
+
+  it("worked survives the reset, and a no-answer history alone is not worked", () => {
+    const s = fold(aRoundInProgress(), roundStarted(8, 2));
+    expect([42, 43, 44].map((id) => workedInAnyRound(entryOf(s, id)))).toEqual([
+      true,
+      false,
+      false,
+    ]);
+  });
+
+  it("a round start naming round zero, one, a skip or the top of the range is ignored", () => {
+    for (const round of [0, 1, 3, U32_MAX]) {
+      expectIgnored(aRoundInProgress(), roundStarted(8, round));
+    }
+  });
+
+  it("a repeat of the current round or a skip past the next is ignored", () => {
+    let s = fold(aRoundInProgress(), roundStarted(8, 2));
+    s = fold(s, outcomeSet(9, 42, worked));
+    s = fold(s, cursorMoved(10, 43));
+    expect(s.round).toBe(2);
+    expectIgnored(s, roundStarted(11, 2));
+    expectIgnored(s, roundStarted(11, 4));
+  });
+
+  it("the public round.started payload, which carries nothing, is an advancing no-op", () => {
+    const publicDelta: WireEvent = { seq: 8, kind: "round.started", at: "t8", payload: {} };
+    expectIgnored(aRoundInProgress(), publicDelta);
+  });
+});
+
+describe("sessionReducer.fold — the roll seq moves exactly when a roll-call case applies", () => {
+  function outcomeSet(seq: number, id: number, outcome: "worked" | "none"): WireEvent {
+    return {
+      seq,
+      kind: "station.outcome-set",
+      actorId: uuid(300),
+      at: `t${seq}`,
+      payload: { checkInId: uuid(id), outcome, attempts: 0 },
+    };
+  }
+
+  function cursorMoved(seq: number, id: number | null): WireEvent {
+    return {
+      seq,
+      kind: "cursor.moved",
+      actorId: uuid(300),
+      at: `t${seq}`,
+      payload: { checkInId: id === null ? null : uuid(id) },
+    };
+  }
+
+  function roundStarted(seq: number, round: number): WireEvent {
+    return { seq, kind: "round.started", actorId: uuid(300), at: `t${seq}`, payload: { round } };
+  }
+
+  // Ends with an applied cursor.moved at seq 5, so the roll seq is 5.
+  const working = (): SessionState =>
+    replay(
+      [
+        started(1, "a", 0),
+        checkin(2, "b", 42, "W1AW"),
+        checkin(3, "c", 43, "N1CCK"),
+        checkin(4, "d", 44, "K1XYZ"),
+        cursorMoved(5, 44),
+      ],
+      0,
+    );
+
+  it("starts at zero", () => {
+    expect(DEFAULT_SESSION_STATE.rollSeq).toBe(0);
+    expect(replay([started(1, "a", 0), checkin(2, "b", 42, "W1AW")], 0).rollSeq).toBe(0);
+  });
+
+  it("moves to the event's seq for each roll kind whose case applies", () => {
+    for (const event of [
+      workedSet(20, "t", 42),
+      workedSet(20, "t", null),
+      outcomeSet(20, 43, "worked"),
+      outcomeSet(20, 42, "none"),
+      cursorMoved(20, 43),
+      cursorMoved(20, null),
+      cursorMoved(20, 44),
+      roundStarted(20, 2),
+    ]) {
+      expect(fold(working(), event).rollSeq, event.kind).toBe(20);
+    }
+  });
+
+  it("stays put for a roll kind its case ignores, including a public payload", () => {
+    for (const event of [
+      workedSet(20, "t", 999),
+      outcomeSet(20, 999, "worked"),
+      cursorMoved(20, 999),
+      roundStarted(20, 3),
+      roundStarted(20, 1),
+      { seq: 20, kind: "station.outcome-set", at: "t", payload: {} } as WireEvent,
+      { seq: 20, kind: "round.started", at: "t", payload: {} } as WireEvent,
+    ]) {
+      expect(fold(working(), event).rollSeq, event.kind).toBe(5);
+    }
+  });
+
+  it("stays put when removing the working entry clears the cursor", () => {
+    const s = fold(working(), removed(20, "t", 44));
+    expect(s.workingCheckInId).toBeNull();
+    expect(s.rollSeq).toBe(5);
+  });
+
+  it("stays put for a close, a check-in and a net note", () => {
+    for (const event of [
+      closed(20, "t"),
+      checkin(20, "t", 45, "N1XYZ"),
+      noteSet(20, "t", "net note"),
+    ]) {
+      expect(fold(working(), event).rollSeq, event.kind).toBe(5);
+    }
+  });
+});
+
+describe("the arrangement and the order seq", () => {
+  const outcomeSet = (seq: number, id: number, outcome: "worked"): WireEvent => ({
+    seq,
+    kind: "station.outcome-set",
+    at: "t",
+    payload: { checkInId: uuid(id), outcome, attempts: 0 },
+  });
+  const cursorMoved = (seq: number, id: number): WireEvent => ({
+    seq,
+    kind: "cursor.moved",
+    at: "t",
+    payload: { checkInId: uuid(id) },
+  });
+  const roundStarted = (seq: number, round: number): WireEvent => ({
+    seq,
+    kind: "round.started",
+    at: "t",
+    payload: { round },
+  });
+
+  function arranged(seq: number, order: number[], byNcs?: boolean): WireEvent {
+    const payload = byNcs === undefined
+      ? { order: order.map(uuid) }
+      : { order: order.map(uuid), arranged: byNcs };
+    return { seq, kind: "roster.arranged", actorId: uuid(300), at: "t", payload };
+  }
+
+  // Live; stations 1, 2, 3 in check-in order; the last add is seq 4.
+  const three = (): SessionState =>
+    replay(
+      [
+        started(1, "a", 0),
+        checkin(2, "b", 1, "W1AAA"),
+        checkin(3, "c", 2, "W2BBB"),
+        checkin(4, "d", 3, "W3CCC"),
+      ],
+      0,
+    );
+
+  const base = (s: SessionState): string[] => s.roster.map((e) => e.checkInId);
+
+  it("sets the base order and marks it arranged, and a precedence arrangement clears it", () => {
+    const s = fold(three(), arranged(5, [3, 1, 2], true));
+    expect(base(s)).toEqual([3, 1, 2].map(uuid));
+    expect(s.arranged).toBe(true);
+    const cleared = fold(s, arranged(6, [1, 2, 3], false));
+    expect(base(cleared)).toEqual([1, 2, 3].map(uuid));
+    expect(cleared.arranged).toBe(false);
+  });
+
+  it("folds an arrangement as totally as a reorder", () => {
+    for (const order of [[3, 99, 1], [2], [], [99]]) {
+      expect(fold(three(), arranged(5, order, true)).roster).toEqual(
+        fold(three(), reordered(5, "t", order)).roster,
+      );
+    }
+  });
+
+  it("applies a public-shaped arrangement's order and leaves the flag alone", () => {
+    const s = fold(three(), arranged(5, [3, 1, 2]));
+    expect(base(s)).toEqual([3, 1, 2].map(uuid));
+    expect(s.arranged).toBe(false);
+    const kept = fold(fold(three(), arranged(5, [2, 1, 3], true)), arranged(6, [1, 2, 3]));
+    expect(kept.arranged).toBe(true);
+  });
+
+  it("keeps the flag through a reorder, a check-in, a removal, the mode, a round and close", () => {
+    const s = fold(three(), arranged(5, [3, 1, 2], true));
+    for (const event of [
+      reordered(6, "t", [2, 3, 1]),
+      checkin(6, "t", 4, "N4DDD"),
+      removed(6, "t", 1),
+      removed(6, "t", 99),
+      orderModeSet(6, "t", "worked-sink"),
+      roundStarted(6, 2),
+      closed(6, "t"),
+    ]) {
+      expect(fold(s, event).arranged, event.kind).toBe(true);
+    }
+    const joined = fold(s, checkin(6, "t", 4, "N4DDD"));
+    expect(base(joined)).toEqual([3, 1, 2, 4].map(uuid));
+    expect(fold(three(), reordered(6, "t", [3, 2, 1])).arranged).toBe(false);
+  });
+
+  it("moves the order seq on every change to membership or order", () => {
+    expect(DEFAULT_SESSION_STATE.orderSeq).toBe(0);
+    expect(three().orderSeq).toBe(4);
+    for (const event of [
+      checkin(20, "t", 4, "N4DDD"),
+      removed(20, "t", 2),
+      arranged(20, [3, 1, 2], true),
+      arranged(20, [1, 2, 3], false),
+      arranged(20, [1, 2, 3], true),
+      arranged(20, [2, 1, 3]),
+      reordered(20, "t", [2, 1, 3]),
+      reordered(20, "t", [1, 2, 3]),
+    ]) {
+      expect(fold(three(), event).orderSeq, event.kind).toBe(20);
+    }
+  });
+
+  it("leaves the order seq for an event that changes no membership or order", () => {
+    for (const event of [
+      checkin(20, "t", 2, "W2BBB"),
+      removed(20, "t", 99),
+      noteSet(20, "t", "net note"),
+      orderModeSet(20, "t", "worked-sink"),
+      workedSet(20, "t", 1),
+      outcomeSet(20, 1, "worked"),
+      cursorMoved(20, 2),
+      roundStarted(20, 2),
+      closed(20, "t"),
+    ]) {
+      expect(fold(three(), event).orderSeq, event.kind).toBe(4);
+    }
+  });
+});
+
+describe("`activeNcsCallsign` — net control's callsign, stored on the control events", () => {
+  const startedBy = (seq: number, ncsCallsign?: string): WireEvent =>
+    ({
+      seq,
+      kind: "session.started",
+      actorId: uuid(100),
+      at: "2026-07-17T00:00:00Z",
+      payload: { definitionId: uuid(7), definitionVersion: 3, ...(ncsCallsign === undefined ? {} : { ncsCallsign }) },
+    }) as unknown as WireEvent;
+  const handedTo = (seq: number, newNcs: number, newNcsCallsign?: string): WireEvent =>
+    ({
+      seq,
+      kind: "control.handed-off",
+      actorId: uuid(100),
+      at: "2026-07-17T00:05:00Z",
+      payload: {
+        newNcsAccountId: uuid(newNcs),
+        ...(newNcsCallsign === undefined ? {} : { newNcsCallsign }),
+      },
+    }) as unknown as WireEvent;
+
+  it("starts with nobody named", () => {
+    expect(DEFAULT_SESSION_STATE.activeNcsCallsign).toBeNull();
+  });
+
+  it("names the starter from session.started's stored callsign", () => {
+    const s = replay([startedBy(1, "W1AW")], 0);
+    expect(s.activeNcsCallsign).toBe("W1AW");
+  });
+
+  it("moves to the callsign a hand-off or claim stored, and keeps it through the close", () => {
+    const s = replay([startedBy(1, "W1AW"), handedTo(2, 555, "K0NEW"), closed(3, "2026-07-17T00:15:00Z")], 0);
+    expect(s.activeNcsCallsign).toBe("K0NEW");
+    expect(s.lifecycle).toBe("closed");
+  });
+
+  it("names nobody after a hand-off that stored no callsign, never the previous NCS", () => {
+    const s = replay([startedBy(1, "W1AW"), handedTo(2, 555)], 0);
+    expect(s.activeNcsCallsign).toBeNull();
+    expect(s.activeNcsAccountId).toBe(uuid(555));
+  });
+
+  it("names nobody for a start written before the callsign was stored", () => {
+    const s = replay([startedBy(1)], 0);
+    expect(s.activeNcsCallsign).toBeNull();
+    expect(s.activeNcsAccountId).toBe(uuid(100));
   });
 });

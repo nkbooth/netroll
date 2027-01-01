@@ -1,220 +1,29 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for participant self-check-in and the widened self-edit /
-//! self-checkout paths: real router, real Postgres (testcontainers),
+//! self-checkout paths: real router, real Postgres (a database of its own),
 //! capturing fake mailer. Asserts status codes, problem+json `type` slugs, body
 //! values, the `source` discriminator, and log side-effects — never message
 //! prose (house TDD rule).
 
-use std::sync::Arc;
-use std::sync::Mutex;
+mod support;
 
-use axum::Router;
+use netroll_adapters::pg::accounts::AccountRepo;
+use std::time::{Duration, Instant};
+
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use axum::http::{Request, StatusCode};
+use netroll_app::http::net_sessions::EDITABLE_CHECK_IN_FIELDS;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::{sign_in_consent, sign_in_consent_callsign};
+use support::app::{TestApp, test_app};
+use support::http::send_json;
+use support::nets::{add_check_in, create_net, start_session};
 use tower::ServiceExt;
 
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-/// Signs in, consents, and claims a callsign — the fully-gated participant.
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let cookie = sign_in_consent(app, email).await;
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
-/// Signs in and consents but claims NO callsign — an ungated (for self-check-in)
-/// participant.
-async fn sign_in_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    cookie
-}
+// Bounds the wait for two requests to reach a held row.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 async fn set_profile(app: &TestApp, cookie: &str, display_name: &str, location: &str) {
     let (status, _) = send_json(
@@ -235,30 +44,6 @@ async fn my_account_id(app: &TestApp, cookie: &str) -> String {
     body["id"].as_str().expect("account id").to_owned()
 }
 
-fn full_definition_json() -> Value {
-    json!({
-        "title": "Sunday Traffic Net",
-        "connections": [
-            { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-        ],
-        "netCategory": "traffic",
-        "netType": "open"
-    })
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(full_definition_json()),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("definition id").to_owned()
-}
-
 /// The id of the session's FIRST frozen connection — the only ids a `via` may
 /// name, and the reason the write path 404s a stranger.
 async fn first_connection_id(app: &TestApp, cookie: &str, session_id: &str) -> String {
@@ -275,19 +60,6 @@ async fn first_connection_id(app: &TestApp, cookie: &str, session_id: &str) -> S
         .as_str()
         .expect("a session connection id")
         .to_owned()
-}
-
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("session id").to_owned()
 }
 
 /// The owner's view of the roster (the owner holds `ViewConsole`).
@@ -333,28 +105,6 @@ async fn self_check_in(
         .iter()
         .find(|e| e["source"] == "self")
         .expect("the self row")["checkInId"]
-        .as_str()
-        .expect("checkInId")
-        .to_owned()
-}
-
-/// A staff operator adds a check-in and returns its `checkInId`.
-async fn staff_add(app: &TestApp, cookie: &str, session_id: &str, callsign: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        &format!("/api/net-sessions/{session_id}/check-ins"),
-        Some(json!({ "callsign": callsign })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["roster"]
-        .as_array()
-        .expect("roster")
-        .iter()
-        .find(|e| e["callsign"] == callsign)
-        .expect("the added row")["checkInId"]
         .as_str()
         .expect("checkInId")
         .to_owned()
@@ -407,13 +157,41 @@ async fn a_participant_toggles_their_own_staying_and_the_summary_folds_it() {
 }
 
 #[tokio::test]
+async fn a_participant_toggles_their_own_staying_with_a_body_that_names_every_field() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let participant = sign_in_consent_callsign(&app, "maria@example.com", "w2bcd").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    let check_in_id = self_check_in(&app, &participant, &session_id, "w2bcd").await;
+
+    let mut every_field = json!({ "callsign": "w2bcd", "expectedVersion": 1 });
+    for field in EDITABLE_CHECK_IN_FIELDS {
+        every_field[*field] = Value::Null;
+    }
+    every_field["staying"] = json!("staying-for-comments");
+
+    let (status, body) = send_json(
+        app.router(),
+        "PUT",
+        &format!("/api/net-sessions/{session_id}/check-ins/{check_in_id}"),
+        Some(every_field),
+        Some(&participant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let roster = body["roster"].as_array().expect("roster");
+    assert_eq!(row(roster, &check_in_id)["staying"], "staying-for-comments");
+}
+
+#[tokio::test]
 async fn a_participant_cannot_edit_a_staff_entered_entry() {
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let participant = sign_in_consent_callsign(&app, "maria@example.com", "w2bcd").await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
-    let staff_entry = staff_add(&app, &owner, &session_id, "W9XYZ").await;
+    let staff_entry = add_check_in(&app, &owner, &session_id, "W9XYZ").await;
 
     let (status, body) = send_json(
         app.router(),
@@ -548,7 +326,7 @@ async fn a_participant_cannot_remove_another_stations_entry() {
     let participant = sign_in_consent_callsign(&app, "maria@example.com", "w2bcd").await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
-    let staff_entry = staff_add(&app, &owner, &session_id, "W9XYZ").await;
+    let staff_entry = add_check_in(&app, &owner, &session_id, "W9XYZ").await;
 
     let (status, body) = send_json(
         app.router(),
@@ -572,7 +350,7 @@ async fn the_public_live_view_carries_source_but_never_added_by_or_definition_id
     let participant = sign_in_consent_callsign(&app, "maria@example.com", "w2bcd").await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
-    staff_add(&app, &owner, &session_id, "W9XYZ").await;
+    add_check_in(&app, &owner, &session_id, "W9XYZ").await;
     self_check_in(&app, &participant, &session_id, "w2bcd").await;
 
     let (status, raw) = get_raw(&app, &format!("/api/net-sessions/{session_id}/live")).await;
@@ -816,12 +594,13 @@ async fn the_public_roster_carries_neither_location_nor_grid() {
     // key-set assertion on purpose. Relaxing it to `contains_key` checks would
     // disarm the one line in the tree that fails when an UNPLANNED field joins
     // the public projection. Four keys became eight by explicit ruling
-    // (2026-08-27); the next unplanned one must still fail here.
+    // (2026-08-27) and nine by another (2026-11-22, `version`); the next
+    // unplanned one must still fail here.
     let app = test_app().await;
     let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
-    let check_in_id = staff_add(&app, &owner, &session_id, "W9XYZ").await;
+    let check_in_id = add_check_in(&app, &owner, &session_id, "W9XYZ").await;
     let (status, body) = send_json(
         app.router(),
         "PUT",
@@ -875,6 +654,12 @@ async fn the_public_roster_carries_neither_location_nor_grid() {
             "source",
             "staying",
             "traffic",
+            // The entry's applied-edit count, which every public
+            // `checkin.updated` and `checkin.enriched` already implies: not an
+            // identity, not a location. The participant's own staying toggle
+            // sends it back, so a page loaded after an edit no longer sends a
+            // version the server has moved past.
+            "version",
             // WHICH way in the station came in on: the roster's `via` is the
             // visible payoff of this epic on
             // the public view, the connection id is a snapshot-local identifier
@@ -883,6 +668,10 @@ async fn the_public_roster_carries_neither_location_nor_grid() {
             // for the NEXT per-check-in field here is still NO.
             "via",
         ]
+    );
+    assert_eq!(
+        entry["version"], 2,
+        "the server's version, not a browser-made counter"
     );
     assert!(!raw.contains("FN31pr"), "the grid never leaks: {raw}");
     assert!(!raw.contains("Hartford"), "the location never leaks: {raw}");
@@ -1355,6 +1144,93 @@ async fn a_second_self_add_for_the_same_account_is_an_idempotent_no_op() {
     assert_eq!(roster[0]["source"], "self");
 }
 
+// Waits until exactly two statements on this test's database wait on a lock:
+// one would leave a request that may not have passed the handler's own check.
+async fn two_blocked_on_a_lock(pool: &PgPool) {
+    let deadline = Instant::now() + LOCK_WAIT;
+    while Instant::now() < deadline {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("both check-ins block on the held session row within {LOCK_WAIT:?}");
+}
+
+// Sends `bodies` as two self check-ins by one account that both pass the
+// handler's own check before either writes, and asserts that one is recorded.
+async fn assert_racing_self_check_ins_record_one(bodies: [Value; 2]) {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let participant = sign_in_consent_callsign(&app, "maria@example.com", "w2bcd").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    let session: uuid::Uuid = session_id.parse().expect("session uuid");
+
+    // Held, the row lets each request read an empty roster and stops its write.
+    let mut held = app.pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM net_sessions WHERE id = $1 FOR UPDATE")
+        .bind(session)
+        .execute(&mut *held)
+        .await
+        .expect("lock the session row");
+    let posts = bodies.map(|body| {
+        let router = app.router();
+        let uri = format!("/api/net-sessions/{session_id}/check-ins");
+        let cookie = participant.clone();
+        tokio::spawn(
+            async move { send_json(router, "POST", &uri, Some(body), Some(&cookie)).await },
+        )
+    });
+    two_blocked_on_a_lock(&app.pool).await;
+    held.commit().await.expect("release the session row");
+
+    let mut statuses = Vec::new();
+    let mut check_in_ids = Vec::new();
+    for post in posts {
+        let (status, body) = post.await.expect("the request task did not panic");
+        statuses.push(status);
+        let roster = body["roster"].as_array().expect("roster");
+        assert_eq!(roster.len(), 1, "one row for one participant: {roster:?}");
+        check_in_ids.push(
+            roster[0]["checkInId"]
+                .as_str()
+                .expect("checkInId")
+                .to_owned(),
+        );
+    }
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+    assert_eq!(check_in_ids[0], check_in_ids[1]);
+    let added: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM session_events WHERE session_id = $1 AND kind = 'checkin.added'",
+    )
+    .bind(session)
+    .fetch_one(&app.pool)
+    .await
+    .expect("count check-ins");
+    assert_eq!(added, 1);
+}
+
+#[tokio::test]
+async fn two_racing_self_check_ins_with_different_client_event_ids_record_one() {
+    let body = || json!({ "callsign": "w2bcd", "clientEventId": uuid::Uuid::now_v7() });
+    assert_racing_self_check_ins_record_one([body(), body()]).await;
+}
+
+#[tokio::test]
+async fn two_racing_self_check_ins_without_client_event_ids_record_one() {
+    let body = || json!({ "callsign": "w2bcd" });
+    assert_racing_self_check_ins_record_one([body(), body()]).await;
+}
+
 #[tokio::test]
 async fn the_self_check_in_write_is_per_account_rate_limited_while_staff_is_unaffected() {
     let app = test_app().await;
@@ -1627,4 +1503,146 @@ async fn the_public_roster_carries_no_relaying_station() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(owned["roster"][0]["relayedBy"], "K7ZZQ");
+}
+
+// --- Who logged it: `addedByCallsign` on the owner wire only ---------------
+
+#[tokio::test]
+async fn the_owner_roster_names_the_operator_who_logged_each_staff_check_in() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    let relay = sign_in_consent_callsign(&app, "relay@example.com", "n1cck").await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/roles"),
+        Some(json!({ "callsign": "n1cck", "role": "relay" })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let by_owner = add_check_in(&app, &owner, &session_id, "K0ABC").await;
+    let by_relay = add_check_in(&app, &relay, &session_id, "K0XYZ").await;
+
+    let roster = owner_roster(&app, &owner, &session_id).await;
+    assert_eq!(row(&roster, &by_owner)["addedByCallsign"], "W1AW");
+    assert_eq!(row(&roster, &by_relay)["addedByCallsign"], "N1CCK");
+}
+
+#[tokio::test]
+async fn a_self_check_in_names_no_logging_operator_on_the_owner_roster() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    let participant = sign_in_consent_callsign(&app, "p@example.com", "k0slf").await;
+    let own = self_check_in(&app, &participant, &session_id, "K0SLF").await;
+
+    let roster = owner_roster(&app, &owner, &session_id).await;
+    assert!(
+        !row(&roster, &own)
+            .as_object()
+            .expect("obj")
+            .contains_key("addedByCallsign")
+    );
+}
+
+#[tokio::test]
+async fn the_owner_catch_up_names_the_logger_and_the_public_catch_up_does_not() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    add_check_in(&app, &owner, &session_id, "K0ABC").await;
+
+    let (status, owner_events) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-sessions/{session_id}/events?since=0"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let owner_add = owner_events
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|e| e["kind"] == "checkin.added")
+        .expect("the owner add");
+    assert_eq!(owner_add["payload"]["addedByCallsign"], "W1AW");
+
+    let (status, raw) = get_raw(
+        &app,
+        &format!("/api/net-sessions/{session_id}/live/events?since=0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let public: Value = serde_json::from_str(&raw).expect("json");
+    let public_add = public
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|e| e["kind"] == "checkin.added")
+        .expect("the public add");
+    assert!(
+        !public_add["payload"]
+            .as_object()
+            .expect("payload")
+            .contains_key("addedByCallsign")
+    );
+    // The logger's callsign is nowhere in the public bytes: W1AW logged K0ABC and is no station.
+    assert!(!raw.contains("W1AW"));
+}
+
+#[tokio::test]
+async fn the_logging_operator_stays_named_after_their_account_is_deleted() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let definition_id = create_net(&app, &owner).await;
+    let session_id = start_session(&app, &owner, &definition_id).await;
+    let relay = sign_in_consent_callsign(&app, "relay@example.com", "n1cck").await;
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/roles"),
+        Some(json!({ "callsign": "n1cck", "role": "relay" })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let by_relay = add_check_in(&app, &relay, &session_id, "K0XYZ").await;
+
+    // The Relay deletes their account and the grace window passes.
+    let (status, _) = send_json(
+        app.router(),
+        "DELETE",
+        "/api/accounts/me",
+        None,
+        Some(&relay),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_millis(),
+    )
+    .expect("fits");
+    let finalized = AccountRepo::new(app.pool.clone())
+        .finalize_deletions(
+            now + 2 * netroll_domain::deletion::DELETION_GRACE_MILLIS,
+            netroll_domain::deletion::DELETION_GRACE_MILLIS,
+        )
+        .await
+        .expect("finalize");
+    assert_eq!(finalized, 1);
+
+    // Stored when the check-in was added, so it outlives the account.
+    let roster = owner_roster(&app, &owner, &session_id).await;
+    assert_eq!(row(&roster, &by_relay)["addedByCallsign"], "N1CCK");
 }

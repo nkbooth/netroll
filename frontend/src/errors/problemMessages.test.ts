@@ -27,7 +27,26 @@ describe("problemMessages mapping", () => {
     expect(new Set(messages).size).toBe(KNOWN_TYPES.length);
     for (const message of messages) {
       expect(message).not.toBe(GENERIC_PROBLEM_MESSAGE);
+      // An empty line would leave a role="alert" announcing nothing.
+      expect(message.trim()).not.toBe("");
     }
+  });
+
+  it("gives each roll-call refusal its own copy, never the fallback", () => {
+    // The server sends these three with no `detail`, so the map is the only
+    // copy an operator ever sees for them.
+    for (const type of ["/errors/stale-cursor", "/errors/station-gone", "/errors/cursor-set"]) {
+      expect(KNOWN_TYPES).toContain(type);
+      expect(messageForProblem({ type, status: 409 })).not.toBe(GENERIC_PROBLEM_MESSAGE);
+    }
+  });
+
+  it("gives a request that timed out its own line, never the fallback", () => {
+    // The client's own bound raises this slug with no response behind it, and the
+    // server's 503 carries the same one, so the map holds the line for both.
+    expect(KNOWN_TYPES).toContain("/errors/request-timeout");
+    expect(messageForProblem({ type: "/errors/request-timeout", status: 0 })).not.toBe(GENERIC_PROBLEM_MESSAGE);
+    expect(messageForProblem({ type: "/errors/request-timeout", status: 0 }).trim()).not.toBe("");
   });
 
   it("falls back to the generic message for unknown or missing types", () => {

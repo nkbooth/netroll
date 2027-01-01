@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: RPL-1.5
+# Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
+# nextest runs each mutant's test binaries concurrently; measured faster than
+# cargo test on an unmutated baseline in a cargo-mutants copy.
+test_tool = "nextest"

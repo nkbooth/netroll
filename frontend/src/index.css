@@ -15,10 +15,13 @@
 /* No-horizontal-scroll discipline: the body itself never grows a
    horizontal scrollbar, regardless of what a future descendant does; wide
    list content scrolls inside its own ResponsiveList container instead. The
-   media max-width rule below is defense in depth, not the only guarantee. */
+   media max-width rule below is defense in depth, not the only guarantee.
+   `clip`, not `hidden`: `hidden` on both makes body a scroll container that
+   never scrolls, and every `position: sticky` descendant then sticks to body
+   instead of the viewport, which is to say never. */
 html,
 body {
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 img,
@@ -29,8 +32,23 @@ video {
 
 /* DESIGN.md form pattern: 2px accent focus ring on every focusable. */
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+/* A field the server or the form refused carries aria-invalid, and its error
+   names "the highlighted field", so it must look different, not only read
+   differently. A box-shadow ring rather than a border colour: every control sets
+   its border inline, which an author stylesheet cannot override without
+   `!important`, and no control sets a shadow. The ring covers the first 2px
+   outside the border and the focus outline the 2px after its 1px offset, so
+   the two overlap by 1px. The outline paints over the shadow, so the whole
+   outline stays visible and the ring's inner pixel shows inside it, which
+   keeps focus and invalid distinguishable together. */
+input[aria-invalid="true"],
+select[aria-invalid="true"],
+textarea[aria-invalid="true"] {
+  box-shadow: 0 0 0 2px var(--warn);
 }
 
 /* A discovery title is a link, and this hover is its ONLY affordance on a
@@ -41,10 +59,8 @@ video {
    inline object had already fixed, and no title ever changed on hover.
 
    `color: inherit` rather than a token: it beats the UA's link blue and
-   visited purple (author beats UA), and it keeps each of the four sites at the
-   resting colour it had BEFORE it became a link — `--text` under `body` for
-   the three in the lists, `--text-muted` inherited from `nextUpStyle` in the
-   next-up strip. A token here would silently un-mute the strip.
+   visited purple (author beats UA), and it keeps each Discovery timeline title
+   at the resting colour of the row it sits in.
 
    `accent-ink` on hover, never pure `accent`: DESIGN.md reserves accent for
    live/brand and it fails AA as text on white. */

@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! The database half of the liveness probe.
 
+use netroll_domain::ports::storage::{HealthStore, StorageFuture};
 use sqlx::PgPool;
+
+use super::fault::storage_error;
 
 /// Answers whether the database is reachable through the shared pool.
 #[derive(Clone)]
@@ -21,5 +24,11 @@ impl HealthRepo {
     pub async fn ping(&self) -> Result<(), sqlx::Error> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
+    }
+}
+
+impl HealthStore for HealthRepo {
+    fn ping(&self) -> StorageFuture<'_, ()> {
+        Box::pin(async move { self.ping().await.map_err(storage_error) })
     }
 }

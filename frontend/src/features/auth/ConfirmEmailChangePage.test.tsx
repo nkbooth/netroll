@@ -7,16 +7,7 @@ import { RouterProvider, createMemoryRouter } from "react-router";
 
 import { ConfirmEmailChangePage } from "./ConfirmEmailChangePage";
 import { messageForProblemType } from "../../errors/problemMessages";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
+import { jsonResponse } from "../../test/fetchStubs";
 
 function renderConfirm(fetchMock: ReturnType<typeof vi.fn>) {
   vi.stubGlobal("fetch", fetchMock);

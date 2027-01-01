@@ -25,7 +25,7 @@ import type { OwnedNet } from "./netsApi";
 /**
  * One tab's accumulated list. `rows` grows by appending each
  * fetched page; `nextCursor` is `null` once the walk is done — the
- * `ProfilePage` check-in-history shape.
+ * shape Profile's check-in history has, in `useCheckInHistory.ts`.
  */
 type ListState<T> =
   | { status: "loading" }
@@ -134,10 +134,8 @@ const tabMessageStyle: CSSProperties = {
 };
 
 const labelStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
 };
 
@@ -577,7 +575,7 @@ function OwnedNetCard({
  * The paging lifecycle one tab owns: the first page's
  * loading → success/error, then "Load more" appending pages until `nextCursor`
  * is `null`. Local to this file because both tabs need it and nothing else does
- * — `ProfilePage` and the admin tabs carry their own copies, and migrating those
+ * — `useCheckInHistory` and the admin tabs carry their own copies, and migrating those
  * is a separate change. Kept unexported so the file still exports only
  * components.
  *

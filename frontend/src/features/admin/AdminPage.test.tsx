@@ -11,6 +11,7 @@ import {
   GENERIC_PROBLEM_MESSAGE,
   messageForProblemType,
 } from "../../errors/problemMessages";
+import { jsonResponse } from "../../test/fetchStubs";
 
 const ADMIN = {
   id: "acct-admin",
@@ -27,16 +28,6 @@ const ADMIN = {
   qrzCredentialsSet: false,
   isAdmin: true,
 };
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
 
 interface RouteStubs {
   /** Responses for `/api/admin/abuse-reports` GETs, in call order. */

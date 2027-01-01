@@ -10,10 +10,12 @@ pub mod accounts;
 pub mod admin_search;
 pub mod audit_log;
 pub mod consents;
+mod decode;
 pub mod delivery_configs;
 pub mod delivery_jobs;
 pub mod discovery;
 pub mod email_changes;
+mod fault;
 pub mod favorites;
 pub mod health;
 pub mod magic_links;
@@ -29,37 +31,30 @@ pub mod sessions;
 
 use chrono::{DateTime, Utc};
 use netroll_domain::admin::PageCursor;
+use netroll_domain::ports::storage::Page;
 
-/// A stored session record this version of NetRoll can no longer read.
-///
-/// Boxed inside `sqlx::Error::Decode`, which is what makes it recoverable: the
-/// HTTP layer's `From<sqlx::Error> for ApiError` downcasts to this type, so the
-/// refusal cannot be swallowed into the generic "storage failed" 500 that every
-/// other decode fault becomes. That distinction is the whole reason this type
-/// exists rather than another formatted string.
-///
-/// It marks exactly two record shapes, both written before the connection set: a
-/// `net_sessions.definition_snapshot` with no `connections` key, and a
-/// `session_events.payload` for `session.started`/`frequency.changed` written
-/// when a session had ONE frequency rather than a set of connections. Neither
-/// is translated — there is no connection in such a record to attribute a
-/// frequency to, and inventing one would publish a way to reach a net that
-/// nobody declared.
-///
-/// **Exactly those two, and the writers check for them by name.** Mapping every
-/// decode failure here would be wrong in a way the operator cannot see past:
-/// this error's user-facing copy says *"Nothing you do will bring it back"*, and
-/// genuine corruption, a writer regression, or a row written by a NEWER deploy
-/// that a rollback is now reading are all recoverable. Those answer as ordinary
-/// storage failures instead.
-///
-/// `Display`/`Error` are hand-written rather than derived so this crate does not
-/// grow a `thiserror` dependency for one six-line impl.
+// A stored session record this version of NetRoll can no longer read. Boxed
+// inside `sqlx::Error::Decode` so that `fault::storage_error` can downcast to it
+// and the refusal is not swallowed into the generic storage failure.
+//
+// It marks exactly two record shapes, both written before the connection set: a
+// `net_sessions.definition_snapshot` with no `connections` key, and a
+// `session_events.payload` for `session.started`/`frequency.changed` written
+// when a session had one frequency. Neither is translated: such a record has no
+// connection to attribute a frequency to, and inventing one would publish a way
+// to reach a net that nobody declared.
+//
+// Mapping every decode failure here would be wrong. The operator is told that
+// nothing will bring the log back, and corruption, a writer regression or a row
+// written by a newer deploy are all recoverable, so those answer as ordinary
+// storage failures.
+//
+// `Display` and `Error` are written by hand so this crate needs no `thiserror`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreplayableLog {
-    /// The stored column that could not be read, for the server log only —
-    /// never for the operator, who is told what happened, not which column.
-    pub what: String,
+struct UnreplayableLog {
+    // The stored column that could not be read. No log line or answer carries it
+    // today.
+    what: &'static str,
 }
 
 impl std::fmt::Display for UnreplayableLog {
@@ -73,35 +68,6 @@ impl std::fmt::Display for UnreplayableLog {
 }
 
 impl std::error::Error for UnreplayableLog {}
-
-/// Whether a storage error is the one PERMANENT refusal.
-///
-/// Reads the boxed marker straight off `sqlx::Error::Decode`. Lives beside the
-/// marker rather than in each caller: the WebSocket handlers, the on-close
-/// delivery task and anything else holding a raw `sqlx::Error` all have to ask
-/// the same question, and three hand-rolled `matches!`/downcast pairs are three
-/// chances for one of them to answer differently. Callers holding an `ApiError`
-/// have its own variant and do not need this.
-pub fn is_unreplayable_log(error: &sqlx::Error) -> bool {
-    matches!(
-        error,
-        sqlx::Error::Decode(inner) if inner.downcast_ref::<UnreplayableLog>().is_some()
-    )
-}
-
-/// One page of a keyset-paginated read.
-///
-/// `next` is `Some` only when the underlying table actually held another row —
-/// the repo probes for it by fetching `limit + 1` and discarding the extra — so
-/// a caller can offer "load more" without a wasted round trip that returns
-/// nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page<T> {
-    /// The rows for this page, at most `limit` of them, in the read's own order.
-    pub rows: Vec<T>,
-    /// Where the next page resumes, or `None` when this page is the last.
-    pub next: Option<PageCursor>,
-}
 
 /// Splits an over-fetched `limit + 1` result into a page plus its next cursor.
 ///

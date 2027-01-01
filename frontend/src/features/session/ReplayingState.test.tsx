@@ -4,6 +4,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import { alertText } from "./alertQueue";
 import { ReplayingState } from "./ReplayingState";
 import { expectNoAxeViolations } from "../../test/axe";
 
@@ -22,21 +23,33 @@ describe("ReplayingState", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("shows a status banner without a resync button while catching-up", () => {
-    render(<ReplayingState connection="catching-up" onResync={vi.fn()} />);
-    expect(screen.getByRole("status")).toBeInTheDocument();
+  // Visual only: channel 3 speaks catching up and channel 4 Lost the server,
+  // so a live role here would say each twice.
+  const LIVE = '[role="status"], [role="alert"], [aria-live]';
+
+  it("shows a banner with no live role and no resync button while catching-up", () => {
+    const { container } = render(<ReplayingState connection="catching-up" onResync={vi.fn()} />);
+    expect(container).not.toBeEmptyDOMElement();
+    expect(container.querySelector(LIVE)).toBeNull();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("shows an alert banner with a resync button when out-of-sync", async () => {
+  it("shows a banner with no live role when out-of-sync, its resync button outside every live region", async () => {
     const onResync = vi.fn();
     const user = userEvent.setup();
-    render(<ReplayingState connection="out-of-sync" onResync={onResync} />);
+    const { container } = render(<ReplayingState connection="out-of-sync" onResync={onResync} />);
 
-    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(container.querySelector(LIVE)).toBeNull();
     const button = screen.getByRole("button");
+    expect(button.closest(LIVE)).toBeNull();
     await user.click(button);
     expect(onResync).toHaveBeenCalledTimes(1);
+  });
+
+  it("says out-of-sync in the alert channel's own words", () => {
+    const { container } = render(<ReplayingState connection="out-of-sync" onResync={vi.fn()} />);
+    const text = alertText({ emergencies: null, lostServer: true });
+    expect(container.textContent).toContain(text);
   });
 
   it("never prompts a manual page refresh", () => {

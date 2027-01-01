@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn a_multi_line_description_is_accepted_and_crlf_normalizes_to_lf() {
         // The net-definition form hands the owner a `<textarea>`
-        // (NetDefinitionFormPage.tsx) — a newline is the field's own
+        // (DefinitionFields.tsx) — a newline is the field's own
         // affordance, not a stray control character to refuse. A pasted
         // Windows-style CRLF description normalizes to plain `\n` so the
         // stored value is identical whatever line-ending convention the

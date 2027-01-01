@@ -5,39 +5,24 @@
 //! CASCADEs (keeping a single `DELETE FROM accounts` unblocked), both FKs
 //! reject orphan rows, and `created_at` defaults to `now()`.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_account(pool: &PgPool, email: &str) -> Uuid {
@@ -103,7 +88,7 @@ async fn insert_favorite(
 async fn favorite_has_a_composite_pk_rejecting_duplicate_rows() {
     // The (account_id, net_definition_id) PK is the idempotency key an
     // ON CONFLICT DO NOTHING favorite relies on.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "fav@example.com").await;
 
@@ -121,7 +106,7 @@ async fn favorite_has_a_composite_pk_rejecting_duplicate_rows() {
 async fn deleting_the_account_cascades_the_favorite_away() {
     // The account-deletion contract: a single DELETE FROM accounts must not be blocked by
     // this FK — it cascades. The net definition itself survives.
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "departing@example.com").await;
     insert_favorite(&pool, account_id, def_id)
@@ -155,7 +140,7 @@ async fn deleting_the_account_cascades_the_favorite_away() {
 
 #[tokio::test]
 async fn deleting_the_definition_cascades_its_favorites_away() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "keeper@example.com").await;
     insert_favorite(&pool, account_id, def_id)
@@ -182,7 +167,7 @@ async fn deleting_the_definition_cascades_its_favorites_away() {
 
 #[tokio::test]
 async fn favorite_requires_an_existing_account_and_definition() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "real@example.com").await;
 
@@ -201,7 +186,7 @@ async fn favorite_requires_an_existing_account_and_definition() {
 
 #[tokio::test]
 async fn favorite_created_at_defaults_to_now() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let def_id = insert_definition(&pool).await;
     let account_id = insert_account(&pool, "timed@example.com").await;
     insert_favorite(&pool, account_id, def_id)

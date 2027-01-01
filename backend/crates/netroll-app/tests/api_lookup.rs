@@ -1,69 +1,29 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Service-level integration tests for the provider-abstracted callbook lookup:
-//! a real `LookupService` over a testcontainers Postgres, a known-KEK
+//! a real `LookupService` over a Postgres database of its own, a known-KEK
 //! `EnvelopeCipher`, the credential repo and a scripted `FakeEgress`. Asserts
 //! observable behaviour — provider fallthrough, safe degradation, positive
 //! caching, rate-limit skip — never storage internals or log strings.
+
+mod support;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use base64::Engine;
-use netroll_adapters::crypto::{EnvelopeCipher, InstanceKek};
-use netroll_app::http::AppState;
-use netroll_app::lookup::LookupService;
+use netroll_adapters::crypto::EnvelopeCipher;
+use netroll_app::lookup::{LookupOutcome, LookupService};
 use netroll_domain::egress::{Egress, EgressError, EgressRequest, EgressResponse};
 use netroll_domain::lookup::{CallsignRecord, LookupError, LookupSource};
-use netroll_domain::ports::{BoxFuture, CredentialCipher, LookupProvider, MailError, Mailer};
+use netroll_domain::ports::{BoxFuture, CredentialCipher, LookupProvider};
 use netroll_domain::qrz::{QrzCredentials, parse_qrz_password, parse_qrz_username};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::app::{TestApp, test_app_configured};
+use support::callbook::{PASSWORD, Reply, SESSION_KEY, USERNAME, login_ok, qrz_hit, test_kek};
 use uuid::Uuid;
 
-// --- Test KEK + mailer -------------------------------------------------------
-
-fn test_kek() -> InstanceKek {
-    let b64 = base64::engine::general_purpose::STANDARD.encode([42u8; 32]);
-    InstanceKek::from_base64(&b64).expect("32-byte test KEK")
-}
-
-#[derive(Default)]
-struct NoopMailer;
-impl Mailer for NoopMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        _to: &'a str,
-        _link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        _to: &'a str,
-        _link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        _to: &'a str,
-        _new: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 // --- Scripted, capturing FakeEgress -----------------------------------------
-
-enum Reply {
-    Ok(u16, Vec<u8>),
-    Err(EgressError),
-}
 
 struct FakeEgress {
     queue: Mutex<VecDeque<Reply>>,
@@ -134,32 +94,6 @@ impl Egress for FakeEgress {
 
 // --- Canned QRZ / hamcall bodies --------------------------------------------
 
-const SESSION_KEY: &str = "SECRETKEY789ABCDEF";
-const USERNAME: &str = "SECRETUSER123";
-const PASSWORD: &str = "SECRETPASS456";
-
-fn login_ok() -> Reply {
-    Reply::Ok(
-        200,
-        format!(
-            r#"<QRZDatabase version="1.34" xmlns="http://xmldata.qrz.com">
-               <Session><Key>{SESSION_KEY}</Key></Session></QRZDatabase>"#
-        )
-        .into_bytes(),
-    )
-}
-
-fn qrz_hit() -> Reply {
-    Reply::Ok(
-        200,
-        br#"<QRZDatabase xmlns="http://xmldata.qrz.com"><Callsign>
-            <call>AA7BQ</call><fname>FRED</fname><name>LLOYD</name>
-            <addr2>SCOTTSDALE</addr2><state>AZ</state><grid>DM32af</grid>
-            </Callsign><Session><Key>SECRETKEY789ABCDEF</Key></Session></QRZDatabase>"#
-            .to_vec(),
-    )
-}
-
 fn qrz_not_found() -> Reply {
     Reply::Ok(
         200,
@@ -184,47 +118,17 @@ const HAMCALL_HIT: &str =
 
 // --- Harness -----------------------------------------------------------------
 
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    pool: PgPool,
-}
-
 /// Assertions in this file read only observable behavior via `egress` call
 /// counts and returned records, never storage internals, so they survive a
 /// future Valkey swap.
 async fn test_app(egress: Arc<FakeEgress>, with_kek: bool) -> TestApp {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let kek = if with_kek { Some(test_kek()) } else { None };
-    let state = AppState::new(
-        pool.clone(),
-        Arc::new(NoopMailer),
-        "http://localhost:5173".into(),
-    )
-    .with_credential_cipher(Arc::new(EnvelopeCipher::new(kek)))
-    .with_egress_for_tests(egress.clone());
-
-    TestApp {
-        _container: container,
-        state,
-        pool,
-    }
+    let kek = with_kek.then(test_kek);
+    test_app_configured(|state| {
+        state
+            .with_credential_cipher(Arc::new(EnvelopeCipher::new(kek)))
+            .with_egress(egress)
+    })
+    .await
 }
 
 fn creds() -> QrzCredentials {
@@ -302,10 +206,10 @@ async fn the_service_composes_with_hand_written_fake_providers_behind_the_trait(
     let service = LookupService::new(
         Arc::new(AlwaysMiss),
         Arc::new(AlwaysHit(fake_record.clone())),
-        app.state.qrz_credentials.clone(),
-        app.state.credential_cipher.clone(),
-        app.state.lookup_cache.clone(),
-        app.state.lookup_limiter.clone(),
+        app.state.lookup.qrz_credentials.clone(),
+        app.state.lookup.credential_cipher.clone(),
+        app.state.lookup.lookup_cache.clone(),
+        app.state.lookup.lookup_limiter.clone(),
     );
 
     let result = service.lookup(account, "AA7BQ").await;
@@ -472,6 +376,91 @@ async fn an_over_threshold_burst_degrades_to_no_lookup() {
         30,
         "over-threshold lookups issued no upstream call"
     );
+}
+
+// --- Lookup outcome: found, not found, unavailable ---------------------
+
+#[tokio::test]
+async fn a_cache_hit_is_found_without_an_upstream_call() {
+    let egress = FakeEgress::scripted(vec![login_ok(), qrz_hit()]);
+    let app = test_app(egress.clone(), true).await;
+    let account = store_credentials(&app.pool).await;
+    let service = app.state.lookup_service();
+    let warmed = service.lookup(account, "AA7BQ").await.expect("hit");
+
+    let outcome = service.lookup_outcome(account, "AA7BQ").await;
+
+    assert_eq!(outcome, LookupOutcome::Found(warmed));
+    assert_eq!(egress.call_count(), 2, "the cache answered, no new call");
+}
+
+#[tokio::test]
+async fn rejected_qrz_credentials_then_a_hamcall_miss_is_not_found() {
+    let egress = FakeEgress::scripted(vec![qrz_bad_creds(), Reply::Ok(404, b"no".to_vec())]);
+    let app = test_app(egress.clone(), true).await;
+    let account = store_credentials(&app.pool).await;
+
+    let outcome = app
+        .state
+        .lookup_service()
+        .lookup_outcome(account, "AA7BQ")
+        .await;
+
+    assert_eq!(outcome, LookupOutcome::NotFound);
+    assert!(egress.urls().last().unwrap().contains("hamcall.dev"));
+}
+
+#[tokio::test]
+async fn qrz_unavailable_then_a_hamcall_error_is_unavailable() {
+    let egress = FakeEgress::scripted(vec![
+        login_ok(),
+        Reply::Err(EgressError::Timeout),
+        Reply::Err(EgressError::Timeout),
+    ]);
+    let app = test_app(egress.clone(), true).await;
+    let account = store_credentials(&app.pool).await;
+
+    let outcome = app
+        .state
+        .lookup_service()
+        .lookup_outcome(account, "AA7BQ")
+        .await;
+
+    assert_eq!(outcome, LookupOutcome::Unavailable);
+}
+
+#[tokio::test]
+async fn a_rate_limited_lookup_is_unavailable() {
+    let egress = FakeEgress::always(404, "not found");
+    let app = test_app(egress.clone(), true).await;
+    let account = Uuid::now_v7();
+    let service = app.state.lookup_service();
+    for n in 0..30 {
+        assert_eq!(
+            service.lookup_outcome(account, &format!("W{n}AAA")).await,
+            LookupOutcome::NotFound
+        );
+    }
+
+    let outcome = service.lookup_outcome(account, "W99AAA").await;
+
+    assert_eq!(outcome, LookupOutcome::Unavailable);
+    assert_eq!(egress.call_count(), 30, "the limited lookup asked no one");
+}
+
+#[tokio::test]
+async fn no_credentials_and_a_hamcall_miss_is_not_found() {
+    let egress = FakeEgress::always(404, "not found");
+    let app = test_app(egress.clone(), true).await;
+
+    let outcome = app
+        .state
+        .lookup_service()
+        .lookup_outcome(Uuid::now_v7(), "AA7BQ")
+        .await;
+
+    assert_eq!(outcome, LookupOutcome::NotFound);
+    assert_eq!(egress.call_count(), 1, "hamcall answered the miss");
 }
 
 // --- Never-logged secrets ---------------------------------------------

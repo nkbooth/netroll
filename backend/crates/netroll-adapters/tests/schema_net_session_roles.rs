@@ -4,38 +4,23 @@
 //! Postgres: one role per (session, account), both FKs cascade, role is NOT
 //! NULL.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-/// The container must stay alive as long as the pool, so both are returned.
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+/// The database is dropped with its handle, so the handle is returned with the pool.
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
 
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
 
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-
-    (container, pool)
+    (database, pool)
 }
 
 async fn insert_account(pool: &PgPool, email: &str) -> Uuid {
@@ -127,7 +112,7 @@ async fn insert_role(
 
 #[tokio::test]
 async fn one_role_row_per_session_and_account() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let owner = insert_account(&pool, "owner@example.com").await;
     let staff = insert_account(&pool, "staff@example.com").await;
     let session = insert_session(&pool, owner).await;
@@ -144,7 +129,7 @@ async fn one_role_row_per_session_and_account() {
 
 #[tokio::test]
 async fn a_grant_requires_an_existing_session() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let account = insert_account(&pool, "staff@example.com").await;
 
     let orphan = insert_role(&pool, Uuid::now_v7(), account, "logger").await;
@@ -156,7 +141,7 @@ async fn a_grant_requires_an_existing_session() {
 
 #[tokio::test]
 async fn a_grant_requires_an_existing_account() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let owner = insert_account(&pool, "owner@example.com").await;
     let session = insert_session(&pool, owner).await;
 
@@ -169,7 +154,7 @@ async fn a_grant_requires_an_existing_account() {
 
 #[tokio::test]
 async fn deleting_the_account_cascades_its_grants() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let owner = insert_account(&pool, "owner@example.com").await;
     let staff = insert_account(&pool, "staff@example.com").await;
     let session = insert_session(&pool, owner).await;
@@ -196,7 +181,7 @@ async fn deleting_the_account_cascades_its_grants() {
 
 #[tokio::test]
 async fn deleting_the_session_cascades_its_grants() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let owner = insert_account(&pool, "owner@example.com").await;
     let staff = insert_account(&pool, "staff@example.com").await;
     let session = insert_session(&pool, owner).await;
@@ -221,7 +206,7 @@ async fn deleting_the_session_cascades_its_grants() {
 
 #[tokio::test]
 async fn a_role_is_mandatory() {
-    let (_container, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let owner = insert_account(&pool, "owner@example.com").await;
     let staff = insert_account(&pool, "staff@example.com").await;
     let session = insert_session(&pool, owner).await;

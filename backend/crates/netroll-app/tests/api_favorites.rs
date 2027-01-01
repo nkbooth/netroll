@@ -1,227 +1,27 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for favorites / "My Nets": real router,
-//! real Postgres (testcontainers), capturing fake mailer. Asserts status
+//! real Postgres (a database of its own), capturing fake mailer. Asserts status
 //! codes, problem+json `type` slugs, body values, and DB side-effects — never
 //! message prose (house TDD rule). The redaction and account-isolation
 //! tests are the highest-value tests here.
 
-use std::sync::{Arc, Mutex};
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
+use axum::http::{StatusCode, header};
+use netroll_adapters::pg::net_definitions::NetDefinitionRepo;
 use netroll_domain::admin::MAX_PAGE_LIMIT;
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
 use netroll_domain::net::connection::{NetConnection, NetConnectionKind, NetConnectionSet};
 use netroll_domain::net::enums::{Band, Mode, Visibility};
 use netroll_domain::net::validation::{
     NetDefinitionFields, RawNetDefinition, parse_net_definition_fields,
 };
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
-use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use serde_json::Value;
+use support::accounts::sign_in_consent;
+use support::app::{TestApp, test_app};
+use support::clock::wall_now_millis;
+use support::http::{send_json, send_raw};
 use uuid::Uuid;
-
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let (status, _headers, value) = send_capture(router, method, uri, body, cookie).await;
-    (status, value)
-}
-
-/// Like [`send_json`] but also returns the response headers (for `Retry-After`).
-async fn send_capture(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, axum::http::HeaderMap, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, headers, json)
-}
-
-/// Signs in a fresh email and records consent (favoriting is gated on
-/// `ConsentedAccount` — consent but NOT a callsign). Returns the cookie.
-async fn sign_in_and_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    cookie
-}
 
 /// The one connection every fixture net is born with: a
 /// definition carries no connection fact of its own, so `create` takes the set
@@ -257,8 +57,9 @@ fn sample_fields() -> NetDefinitionFields {
 /// Seeds an account directly (bypassing the sign-in flow), returning its id.
 async fn seed_account(app: &TestApp, email: &str) -> Uuid {
     app.state
+        .identity
         .accounts
-        .create_verified_and_attach(email, now_millis())
+        .create_verified_and_attach(email, wall_now_millis())
         .await
         .expect("seed account")
         .id
@@ -268,20 +69,17 @@ async fn seed_account(app: &TestApp, email: &str) -> Uuid {
 async fn seed_net(app: &TestApp, owner: Uuid, token: &str, visibility: Visibility) -> Uuid {
     let mut fields = sample_fields();
     fields.visibility = visibility;
-    app.state
-        .net_definitions
-        .create(&fields, &sample_connections(), owner, token, now_millis())
+    NetDefinitionRepo::new(app.pool.clone())
+        .create(
+            &fields,
+            &sample_connections(),
+            owner,
+            token,
+            wall_now_millis(),
+        )
         .await
         .expect("seed net")
         .id
-}
-
-fn now_millis() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_millis() as u64
 }
 
 async fn favorite_count(app: &TestApp, account_id: Uuid) -> i64 {
@@ -295,7 +93,7 @@ async fn favorite_count(app: &TestApp, account_id: Uuid) -> i64 {
 #[tokio::test]
 async fn favorite_happy_path_returns_204_and_writes_the_row() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let owner = seed_account(&app, "owner@example.com").await;
     let net = seed_net(&app, owner, "tok-happy", Visibility::Listed).await;
     let me = current_account_id(&app, &cookie).await;
@@ -319,7 +117,7 @@ async fn favorite_happy_path_returns_204_and_writes_the_row() {
 #[tokio::test]
 async fn re_favorite_is_idempotent_still_204_still_one_row() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let owner = seed_account(&app, "owner@example.com").await;
     let net = seed_net(&app, owner, "tok-idem", Visibility::Listed).await;
     let me = current_account_id(&app, &cookie).await;
@@ -345,7 +143,7 @@ async fn re_favorite_is_idempotent_still_204_still_one_row() {
 #[tokio::test]
 async fn unfavorite_removes_the_row_and_absent_unfavorite_is_still_204() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let owner = seed_account(&app, "owner@example.com").await;
     let net = seed_net(&app, owner, "tok-rm", Visibility::Listed).await;
     let me = current_account_id(&app, &cookie).await;
@@ -417,8 +215,8 @@ async fn favorite_without_a_cookie_is_401_and_writes_nothing() {
 #[tokio::test]
 async fn favorites_are_account_isolated() {
     let app = test_app().await;
-    let cookie_a = sign_in_and_consent(&app, "alice@example.com").await;
-    let cookie_b = sign_in_and_consent(&app, "bob@example.com").await;
+    let cookie_a = sign_in_consent(&app, "alice@example.com").await;
+    let cookie_b = sign_in_consent(&app, "bob@example.com").await;
     let owner = seed_account(&app, "owner@example.com").await;
     let net = seed_net(&app, owner, "tok-iso", Visibility::Listed).await;
 
@@ -454,15 +252,14 @@ async fn favorites_are_account_isolated() {
 #[tokio::test]
 async fn list_surfaces_unlisted_and_archived_favorites_with_indicator_and_token() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let owner = seed_account(&app, "owner@example.com").await;
 
     let listed = seed_net(&app, owner, "tok-listed", Visibility::Listed).await;
     let unlisted = seed_net(&app, owner, "tok-unlisted", Visibility::Unlisted).await;
     let archived = seed_net(&app, owner, "tok-archived", Visibility::Listed).await;
-    app.state
-        .net_definitions
-        .archive(archived, now_millis())
+    NetDefinitionRepo::new(app.pool.clone())
+        .archive(archived, wall_now_millis())
         .await
         .expect("archive");
 
@@ -529,7 +326,7 @@ async fn a_favorited_net_whose_connection_rows_are_gone_is_skipped_not_fatal() {
     // skip; splitting after it would drop the row the over-fetch probe had
     // pushed off the page (the failure mode).
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let me = current_account_id(&app, &cookie).await;
     let owner = seed_account(&app, "owner@example.com").await;
 
@@ -589,7 +386,7 @@ async fn the_favorites_read_refuses_what_it_does_not_recognise() {
     // limiter, the unauthenticated one stops at `require_session`, and only the
     // garbage-cursor request spends a token (its cursor parses inside the body).
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "strict@example.com").await;
+    let cookie = sign_in_consent(&app, "strict@example.com").await;
 
     for uri in [
         "/api/favorites?limitt=5",
@@ -597,7 +394,7 @@ async fn the_favorites_read_refuses_what_it_does_not_recognise() {
         "/api/favorites?cursor=garbage",
     ] {
         let (status, headers, problem) =
-            send_capture(app.router(), "GET", uri, None, Some(&cookie)).await;
+            send_raw(app.router(), "GET", uri, None, Some(&cookie)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} is a 400: {problem}");
         assert_eq!(
             headers
@@ -621,13 +418,14 @@ async fn list_never_leaks_owner_account_ids() {
     // Highest-value security test: a co-owned favorited net's owner ids must be
     // absent from the raw response. The projection has no owner column.
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let owner_a = seed_account(&app, "ownera@example.com").await;
     let owner_b = seed_account(&app, "ownerb@example.com").await;
     let net = seed_net(&app, owner_a, "tok-coowned", Visibility::Listed).await;
     app.state
+        .nets
         .net_definitions
-        .add_owner(net, owner_b, now_millis(), usize::MAX)
+        .add_owner(net, owner_b, wall_now_millis(), usize::MAX)
         .await
         .expect("add co-owner");
 
@@ -666,7 +464,7 @@ async fn list_never_leaks_owner_account_ids() {
 #[tokio::test]
 async fn favoriting_a_nonexistent_net_is_404_and_writes_no_orphan_row() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let ghost = Uuid::now_v7();
 
     let (status, body) = send_json(
@@ -690,7 +488,7 @@ async fn favoriting_a_nonexistent_net_is_404_and_writes_no_orphan_row() {
 #[tokio::test]
 async fn favorite_writes_are_rate_limited_per_account_with_429() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "fav@example.com").await;
+    let cookie = sign_in_consent(&app, "fav@example.com").await;
     let owner = seed_account(&app, "owner@example.com").await;
 
     // The per-account favorite burst is 20 (rate_limit::FAVORITE_BURST). Drive
@@ -714,7 +512,7 @@ async fn favorite_writes_are_rate_limited_per_account_with_429() {
     }
 
     let net = seed_net(&app, owner, "tok-rl-over", Visibility::Listed).await;
-    let (status, headers, body) = send_capture(
+    let (status, headers, body) = send_raw(
         app.router(),
         "PUT",
         &format!("/api/favorites/{net}"),
@@ -733,7 +531,7 @@ async fn favorite_writes_are_rate_limited_per_account_with_429() {
 #[tokio::test]
 async fn favorites_reads_are_rate_limited_per_account_with_429() {
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "reader@example.com").await;
+    let cookie = sign_in_consent(&app, "reader@example.com").await;
 
     // The per-account favorites-READ burst is 30 (rate_limit::FAVORITES_READ_BURST),
     // a SEPARATE bucket from the favorite-WRITE limiter. The replenish period
@@ -746,7 +544,7 @@ async fn favorites_reads_are_rate_limited_per_account_with_429() {
     let mut saw_slug = false;
     for _ in 0..70 {
         let (status, headers, body) =
-            send_capture(app.router(), "GET", "/api/favorites", None, Some(&cookie)).await;
+            send_raw(app.router(), "GET", "/api/favorites", None, Some(&cookie)).await;
         if status == StatusCode::TOO_MANY_REQUESTS {
             saw_429 = true;
             saw_retry_after |= headers.contains_key(header::RETRY_AFTER);
@@ -764,8 +562,8 @@ async fn favorites_reads_are_rate_limited_per_account_with_429() {
 #[tokio::test]
 async fn favorites_read_limit_is_account_keyed_not_shared() {
     let app = test_app().await;
-    let noisy = sign_in_and_consent(&app, "noisy@example.com").await;
-    let quiet = sign_in_and_consent(&app, "quiet@example.com").await;
+    let noisy = sign_in_consent(&app, "noisy@example.com").await;
+    let quiet = sign_in_consent(&app, "quiet@example.com").await;
 
     // Exhaust the noisy account's read budget — loop comfortably past the
     // burst (not an exact Nth request) to dodge the same real-wall-clock
@@ -805,11 +603,12 @@ async fn seed_favorites_at(
     owner: Uuid,
     millis: &[u64],
 ) -> Vec<(u64, Uuid)> {
-    let base = now_millis();
+    let base = wall_now_millis();
     let mut seeded = Vec::with_capacity(millis.len());
     for (i, offset) in millis.iter().enumerate() {
         let net = seed_net(app, owner, &format!("tok-walk-{i}"), Visibility::Listed).await;
         app.state
+            .nets
             .favorites
             .add(me, net, base + offset)
             .await
@@ -873,7 +672,7 @@ async fn membership_answers_exactly_the_asked_ids_this_account_favorited() {
     // favorites, never an id that was not asked about, and an unknown or
     // unfavorited id simply does not appear.
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "member@example.com").await;
+    let cookie = sign_in_consent(&app, "member@example.com").await;
     let me = current_account_id(&app, &cookie).await;
     let owner = seed_account(&app, "owner@example.com").await;
     let other = seed_account(&app, "other@example.com").await;
@@ -882,9 +681,10 @@ async fn membership_answers_exactly_the_asked_ids_this_account_favorited() {
     let mine_b = seed_net(&app, owner, "tok-m-b", Visibility::Unlisted).await;
     let not_mine = seed_net(&app, owner, "tok-m-c", Visibility::Listed).await;
     let unasked = seed_net(&app, owner, "tok-m-d", Visibility::Listed).await;
-    let now = now_millis();
+    let now = wall_now_millis();
     for net in [mine_a, mine_b, unasked] {
         app.state
+            .nets
             .favorites
             .add(me, net, now)
             .await
@@ -893,6 +693,7 @@ async fn membership_answers_exactly_the_asked_ids_this_account_favorited() {
     // Another account favorites the net I did NOT — account scoping is the
     // whole answer here, so it must be in the fixture.
     app.state
+        .nets
         .favorites
         .add(other, not_mine, now)
         .await
@@ -932,7 +733,7 @@ async fn membership_is_strict_and_refuses_more_ids_than_the_page_cap() {
     // refuses rather than truncates, because truncating would answer "not
     // favorited" for every id past it. Exactly `MAX_PAGE_LIMIT` ids is accepted.
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "strict-member@example.com").await;
+    let cookie = sign_in_consent(&app, "strict-member@example.com").await;
     let ids: Vec<Uuid> = (0..MAX_PAGE_LIMIT).map(|_| Uuid::now_v7()).collect();
     let at_cap: Vec<String> = ids.iter().map(Uuid::to_string).collect();
 
@@ -943,7 +744,7 @@ async fn membership_is_strict_and_refuses_more_ids_than_the_page_cap() {
         format!("/api/favorites/membership?ids={},abc", at_cap[0]),
     ] {
         let (status, headers, problem) =
-            send_capture(app.router(), "GET", &uri, None, Some(&cookie)).await;
+            send_raw(app.router(), "GET", &uri, None, Some(&cookie)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} is a 400: {problem}");
         assert_eq!(
             headers
@@ -988,7 +789,7 @@ async fn membership_spends_the_same_read_budget_as_the_favorites_list() {
     // a single call landing exactly on a refill could read 200 for the wrong
     // reason; two back-to-back calls cannot both be fed by one refill.
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "budget@example.com").await;
+    let cookie = sign_in_consent(&app, "budget@example.com").await;
     let net = Uuid::now_v7();
 
     let mut list_saw_429 = false;
@@ -1019,7 +820,7 @@ async fn the_favorites_read_pages_through_every_favorite_without_gap_or_repeat()
     // millisecond, seeded so that with limit=2 the pair STRADDLES the first page
     // edge — exactly where a timestamp-only cursor skips one or serves one twice.
     let app = test_app().await;
-    let cookie = sign_in_and_consent(&app, "walker@example.com").await;
+    let cookie = sign_in_consent(&app, "walker@example.com").await;
     let me = current_account_id(&app, &cookie).await;
     let owner = seed_account(&app, "owner@example.com").await;
     let seeded = seed_favorites_at(&app, me, owner, &[1_000, 2_000, 3_000, 3_000, 4_000]).await;

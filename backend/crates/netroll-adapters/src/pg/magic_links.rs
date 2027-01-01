@@ -4,9 +4,12 @@
 //! token is ever written; the raw token lives solely in the emailed link.
 
 use netroll_domain::auth::MagicLinkToken;
+use netroll_domain::ports::identity::MagicLinkStore;
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::{millis_from_utc, utc_from_millis};
 
 /// Postgres repository for `magic_link_tokens`.
@@ -117,5 +120,40 @@ impl MagicLinkRepo {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+}
+
+impl MagicLinkStore for MagicLinkRepo {
+    fn issue<'a>(
+        &'a self,
+        email: &'a str,
+        token_hash: [u8; 32],
+        expires_at_millis: u64,
+    ) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            self.issue(email, token_hash, expires_at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn find(&self, token_hash: [u8; 32]) -> StorageFuture<'_, Option<MagicLinkToken>> {
+        Box::pin(async move { self.find(token_hash).await.map_err(storage_error) })
+    }
+
+    fn consume(&self, token_hash: [u8; 32], now_millis: u64) -> StorageFuture<'_, Option<String>> {
+        Box::pin(async move {
+            self.consume(token_hash, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn prune_expired(&self, now_millis: u64, retention_millis: u64) -> StorageFuture<'_, u64> {
+        Box::pin(async move {
+            self.prune_expired(now_millis, retention_millis)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

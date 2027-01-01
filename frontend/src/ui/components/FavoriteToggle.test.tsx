@@ -40,6 +40,28 @@ describe("FavoriteToggle", () => {
     expect(onToggle).toHaveBeenCalledWith(true);
   });
 
+  it("keeps focus on the button while a write is pending, and ignores a second press", async () => {
+    let settle: () => void = () => {};
+    const onToggle = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          settle = resolve;
+        }),
+    );
+    render(<FavoriteToggle favorited={false} onToggle={onToggle} />);
+    const button = screen.getByRole("button");
+
+    await userEvent.click(button);
+    expect(button).toHaveFocus();
+    expect(button).toBeEnabled();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(button);
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    settle();
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled", "true"));
+  });
+
   it("surfaces the mapped problem and leaves state unchanged on failure", async () => {
     const onToggle = vi
       .fn()

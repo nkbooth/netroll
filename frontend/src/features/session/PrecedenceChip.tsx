@@ -92,10 +92,8 @@ const chipStyle: CSSProperties = {
   borderRadius: "var(--rounded-sm)",
   borderStyle: "solid",
   borderWidth: "1px",
-  fontSize: tokens.typography.microCaps.fontSize,
-  fontWeight: tokens.typography.microCaps.fontWeight,
-  letterSpacing: tokens.typography.microCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
 };
 
 export interface PrecedenceChipProps {

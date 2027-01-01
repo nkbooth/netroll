@@ -24,6 +24,7 @@ axum = { workspace = true, features = ["multipart", "ws"] }
 # spawned, so a panic still unwinds here exactly as `join!` did.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tower-http = { workspace = true }
 thiserror = { workspace = true }
 sqlx = { workspace = true }
@@ -41,6 +42,11 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 governor = { workspace = true }
 tower_governor = { workspace = true }
+# `TRUSTED_PROXIES` ranges. Already in the lock through reqwest.
+ipnet = { workspace = true }
+# Unset `TRUSTED_PROXIES` keeps the governors' old `Forwarded` reading, so it
+# parses with the crate tower_governor itself uses.
+forwarded-header-value = { workspace = true }
 # Scrubs the raw base64 KEK env string in `config::resolve_kek`, which would
 # otherwise sit in a plain heap `String`.
 zeroize = { workspace = true }
@@ -50,9 +56,11 @@ askama = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
-testcontainers-modules = { version = "0.15", features = ["postgres"] }
 # WS test client only — drives a real WebSocket against a real bound test
 # server (`tower::oneshot` cannot upgrade). Dev-only; the app crate itself adds
 # zero production WS dependencies (axum's built-in `ws` feature is used).
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
 futures-util = "0.3"
+# Real HTTP against a bound test server: a graceful shutdown cannot be driven
+# through `tower::oneshot`. Already built for the adapters, so no new package.
+reqwest = { workspace = true }

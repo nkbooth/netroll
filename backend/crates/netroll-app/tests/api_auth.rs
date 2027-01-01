@@ -1,174 +1,31 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for magic-link auth: real router, real
-//! Postgres (testcontainers), capturing fake mailer. Asserts status codes,
+//! Postgres (a database of its own), capturing fake mailer. Asserts status codes,
 //! problem+json `type` slugs, cookie attributes, and storage effects — never
 //! message strings.
 
-use std::sync::{Arc, Mutex};
+mod support;
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use netroll_app::bot_mitigation::BotMitigation;
 use netroll_app::config::resolve_bot_mitigation_secret;
-use netroll_app::http::{AppState, api_router};
+use netroll_app::http::api_router;
+use netroll_app::state::AppState;
 use netroll_domain::auth::hash_token;
-use netroll_domain::bot_mitigation::issue_form_token;
 use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::{sign_in, token_from_link};
+use support::app::{TestApp, test_app, test_app_configured};
+use support::bot_mitigation::{BOT_SECRET_RAW, human_form_token};
+use support::clock::FakeClock;
+use support::http::send_json_with_cookie;
 use tower::ServiceExt;
-
-/// Mailer that records sends instead of speaking SMTP.
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-
-    /// Number of mails sent — the side-effect witness the bot-mitigation tests
-    /// assert on (a silently-dropped signup sends none).
-    fn sent_count(&self) -> usize {
-        self.sent.lock().expect("mailer lock").len()
-    }
-}
-
-/// The bot-mitigation secret the enabled test instances key on. The trimmed
-/// bytes (`b"test-bot-mitigation-secret"`) are what [`issue_form_token`] must
-/// sign with. Long enough to clear the config-level minimum-secret-length
-/// floor.
-const BOT_SECRET_RAW: &str = "test-bot-mitigation-secret";
-const BOT_SECRET_BYTES: &[u8] = b"test-bot-mitigation-secret";
-
-/// Current wall-clock millis, matching the `SystemClock` the handler reads.
-fn wall_now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("after epoch")
-        .as_millis() as u64
-}
-
-/// A form token backdated far enough to clear the min-fill floor while staying
-/// well within the TTL — i.e. a plausible human fill.
-fn human_form_token() -> String {
-    issue_form_token(BOT_SECRET_BYTES, wall_now_millis() - 5_000)
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("mailer lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    /// The container's pool, so a test can assert storage effects directly
-    /// (a capped request must write NO `magic_link_tokens` row) and
-    /// build a SECOND `AppState` over the same database.
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    test_app_configured(|state| state).await
-}
-
-/// Builds a test app whose `AppState` is passed through `customize` before use —
-/// the seam the bot-mitigation tests use to install an enabled control.
-async fn test_app_configured(customize: impl FnOnce(AppState) -> AppState) -> TestApp {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = customize(AppState::new(
-        pool.clone(),
-        mailer.clone(),
-        "http://localhost:5173".into(),
-    ));
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
 
 /// A test app with bot mitigation ENABLED under [`BOT_SECRET_RAW`].
 async fn bot_mitigated_app() -> TestApp {
@@ -179,51 +36,6 @@ async fn bot_mitigated_app() -> TestApp {
         state.with_bot_mitigation(BotMitigation::with_secret(secret))
     })
     .await
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Option<String>, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let set_cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .map(|v| v.to_str().expect("cookie header is ascii").to_owned());
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("read body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, set_cookie, json)
-}
-
-fn token_from_link(link: &str) -> String {
-    link.split_once("token=")
-        .expect("link carries a token query param")
-        .1
-        .to_owned()
 }
 
 fn cookie_pair(set_cookie: &str) -> String {
@@ -238,7 +50,7 @@ fn cookie_pair(set_cookie: &str) -> String {
 async fn requesting_a_link_returns_202_with_no_enumeration_oracle() {
     let app = test_app().await;
 
-    let (status_unknown, _, body_unknown) = send_json(
+    let (status_unknown, _, body_unknown) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -251,7 +63,7 @@ async fn requesting_a_link_returns_202_with_no_enumeration_oracle() {
     // Register the first email fully, then request another link for it: a
     // known account must be indistinguishable from an unknown one.
     let token = token_from_link(&app.mailer.last_link());
-    let (created, _, _) = send_json(
+    let (created, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -261,7 +73,7 @@ async fn requesting_a_link_returns_202_with_no_enumeration_oracle() {
     .await;
     assert_eq!(created, StatusCode::CREATED);
 
-    let (status_known, _, body_known) = send_json(
+    let (status_known, _, body_known) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -290,7 +102,7 @@ async fn invalid_email_shape_is_a_400_validation_problem() {
         "a@b.",
         overlong.as_str(),
     ] {
-        let (status, _, body) = send_json(
+        let (status, _, body) = send_json_with_cookie(
             app.router(),
             "POST",
             "/api/magic-links",
@@ -336,14 +148,12 @@ async fn mail_delivery_failure_still_returns_202_and_no_oracle() {
     }
 
     let app = test_app().await;
-    let state = AppState {
-        mailer: Arc::new(FailingMailer),
-        ..app.state.clone()
-    };
+    let mut state = app.state.clone();
+    state.delivery.mailer = Arc::new(FailingMailer);
 
     // A delivery failure must be indistinguishable from success on the wire:
     // a 5xx here is exactly the enumeration/probing channel to avoid.
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         api_router(state),
         "POST",
         "/api/magic-links",
@@ -402,7 +212,7 @@ async fn full_loop_sign_in_me_second_use_rejected_sign_out() {
     let app = test_app().await;
 
     // Request a link; the mail goes to the normalized address.
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -416,7 +226,7 @@ async fn full_loop_sign_in_me_second_use_rejected_sign_out() {
 
     // Consume: 201, session cookie with the pinned attributes, verified email.
     let token = token_from_link(&link);
-    let (status, set_cookie, body) = send_json(
+    let (status, set_cookie, body) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -442,13 +252,13 @@ async fn full_loop_sign_in_me_second_use_rejected_sign_out() {
     // Authenticated /me round-trips the account.
     let cookie = cookie_pair(&set_cookie);
     let (status, _, me) =
-        send_json(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
+        send_json_with_cookie(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(me["id"], body["id"]);
     assert_eq!(me["email"], "op@example.com");
 
     // Second use of the same link is rejected as consumed.
-    let (status, _, problem) = send_json(
+    let (status, _, problem) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -460,7 +270,7 @@ async fn full_loop_sign_in_me_second_use_rejected_sign_out() {
     assert_eq!(problem["type"], "/errors/magic-link-consumed");
 
     // Sign out: 204, session revoked server-side, cookie cleared.
-    let (status, clear_cookie, _) = send_json(
+    let (status, clear_cookie, _) = send_json_with_cookie(
         app.router(),
         "DELETE",
         "/api/sessions/current",
@@ -474,9 +284,44 @@ async fn full_loop_sign_in_me_second_use_rejected_sign_out() {
 
     // The same cookie no longer authenticates — revocation is server-side.
     let (status, _, problem) =
-        send_json(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
+        send_json_with_cookie(app.router(), "GET", "/api/accounts/me", None, Some(&cookie)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(problem["type"], "/errors/unauthenticated");
+}
+
+#[tokio::test]
+async fn an_authenticated_request_refreshes_the_idle_cursor_once_it_is_over_a_minute_old() {
+    const SIGNED_IN_AT: u64 = 1_800_000_000_000;
+    let clock = FakeClock::new(SIGNED_IN_AT);
+    let app = test_app_configured(|mut state| {
+        state.runtime.clock = Arc::new(clock.clone());
+        state
+    })
+    .await;
+    let (cookie, _) = sign_in(&app, "op@example.com").await;
+
+    let last_seen_after_a_request_at = async |now: u64| -> i64 {
+        clock.set(now);
+        let (status, _, _) =
+            send_json_with_cookie(app.router(), "GET", "/api/accounts/me", None, Some(&cookie))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM last_seen_at) * 1000)::bigint FROM sessions")
+            .fetch_one(&app.pool)
+            .await
+            .expect("the one session")
+    };
+
+    assert_eq!(
+        last_seen_after_a_request_at(SIGNED_IN_AT + 60_000).await,
+        SIGNED_IN_AT as i64,
+        "a cursor exactly a minute old is not rewritten"
+    );
+    assert_eq!(
+        last_seen_after_a_request_at(SIGNED_IN_AT + 60_001).await,
+        (SIGNED_IN_AT + 60_001) as i64,
+        "an older one is, so a session in use does not idle out"
+    );
 }
 
 #[tokio::test]
@@ -489,6 +334,7 @@ async fn expired_link_is_a_401_expired_problem() {
     let hash = hash_token(raw);
     let past = 1_000; // epoch + 1s, long past
     app.state
+        .identity
         .magic_links
         .issue("op@example.com", hash, past)
         .await
@@ -496,7 +342,7 @@ async fn expired_link_is_a_401_expired_problem() {
 
     use base64::Engine;
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-    let (status, _, problem) = send_json(
+    let (status, _, problem) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -514,7 +360,7 @@ async fn unknown_or_malformed_tokens_are_401_invalid_problems() {
     let app = test_app().await;
 
     for bad in ["%%%not-base64%%%", "aGVsbG8"] {
-        let (status, _, problem) = send_json(
+        let (status, _, problem) = send_json_with_cookie(
             app.router(),
             "POST",
             "/api/sessions",
@@ -532,7 +378,7 @@ async fn per_email_rate_limit_rejects_the_fourth_request_before_sending() {
     let app = test_app().await;
 
     for n in 1..=3 {
-        let (status, _, _) = send_json(
+        let (status, _, _) = send_json_with_cookie(
             app.router(),
             "POST",
             "/api/magic-links",
@@ -566,13 +412,13 @@ async fn per_email_rate_limit_rejects_the_fourth_request_before_sending() {
 
     // The limit fired BEFORE issuing a token or sending mail.
     assert_eq!(
-        app.mailer.sent.lock().expect("mailer lock").len(),
+        app.mailer.sent_count(),
         3,
         "no mail may be sent for the rejected request"
     );
 
     // A different email is unaffected.
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -665,7 +511,8 @@ async fn ip_layer_keys_on_the_forwarded_client_ip_behind_a_proxy() {
 async fn me_without_a_session_is_401_unauthenticated() {
     let app = test_app().await;
 
-    let (status, _, problem) = send_json(app.router(), "GET", "/api/accounts/me", None, None).await;
+    let (status, _, problem) =
+        send_json_with_cookie(app.router(), "GET", "/api/accounts/me", None, None).await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(problem["type"], "/errors/unauthenticated");
@@ -679,7 +526,7 @@ async fn bot_mitigation_disabled_signup_needs_no_token_and_still_mails() {
     // before — a tokenless request issues a link.
     let app = test_app().await;
 
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -698,7 +545,7 @@ async fn bot_mitigation_drops_a_filled_honeypot_signup_with_no_mail() {
     // token is issued and no mail is sent — indistinguishable from success.
     let app = bot_mitigated_app().await;
 
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -721,7 +568,7 @@ async fn bot_mitigation_drops_a_tokenless_signup_with_no_mail() {
     // silently (202, no mail).
     let app = bot_mitigated_app().await;
 
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -740,7 +587,7 @@ async fn bot_mitigation_lets_a_valid_human_signup_through() {
     // and mails the link.
     let app = bot_mitigated_app().await;
 
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -837,7 +684,7 @@ async fn disable_account(pool: &PgPool, email: &str) {
 
 /// Requests a magic link for `email` and returns the status.
 async fn request_link(app: &TestApp, email: &str) -> StatusCode {
-    let (status, _, _) = send_json(
+    let (status, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/magic-links",
@@ -965,7 +812,7 @@ async fn a_returning_user_still_signs_in_while_the_cap_is_saturated() {
         StatusCode::ACCEPTED
     );
     let token = token_from_link(&app.mailer.last_link());
-    let (created, _, _) = send_json(
+    let (created, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -1016,7 +863,7 @@ async fn having_an_account_is_not_what_exempts_an_address_from_the_cap() {
         StatusCode::ACCEPTED
     );
     let token = token_from_link(&app.mailer.last_link());
-    let (created, _, _) = send_json(
+    let (created, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -1036,7 +883,7 @@ async fn having_an_account_is_not_what_exempts_an_address_from_the_cap() {
     .with_magic_link_reserve_cap(1);
     let router = || api_router(restarted.clone());
     let saturate = |n: usize| {
-        send_json(
+        send_json_with_cookie(
             router(),
             "POST",
             "/api/magic-links",
@@ -1107,7 +954,7 @@ async fn total_mail_stays_bounded_even_when_every_requesting_address_is_proven()
     for address in proven {
         assert_eq!(request_link(&app, address).await, StatusCode::ACCEPTED);
         let token = token_from_link(&app.mailer.last_link());
-        let (created, _, _) = send_json(
+        let (created, _, _) = send_json_with_cookie(
             app.router(),
             "POST",
             "/api/sessions",
@@ -1151,7 +998,7 @@ async fn a_proven_address_draws_the_general_pool_before_the_reserve() {
         StatusCode::ACCEPTED
     );
     let token = token_from_link(&app.mailer.last_link());
-    let (created, _, _) = send_json(
+    let (created, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -1197,7 +1044,7 @@ async fn a_disabled_account_gains_no_reserve_access_by_redeeming_a_link() {
         StatusCode::ACCEPTED
     );
     let token = token_from_link(&app.mailer.last_link());
-    let (created, _, _) = send_json(
+    let (created, _, _) = send_json_with_cookie(
         app.router(),
         "POST",
         "/api/sessions",
@@ -1221,7 +1068,7 @@ async fn a_disabled_account_gains_no_reserve_access_by_redeeming_a_link() {
     let router = || api_router(restarted.clone());
 
     // The disabled abuser redeems a fresh, valid link and is refused.
-    send_json(
+    send_json_with_cookie(
         router(),
         "POST",
         "/api/magic-links",
@@ -1230,7 +1077,7 @@ async fn a_disabled_account_gains_no_reserve_access_by_redeeming_a_link() {
     )
     .await;
     let token = token_from_link(&app.mailer.last_link());
-    let (refused, _, problem) = send_json(
+    let (refused, _, problem) = send_json_with_cookie(
         router(),
         "POST",
         "/api/sessions",
@@ -1247,7 +1094,7 @@ async fn a_disabled_account_gains_no_reserve_access_by_redeeming_a_link() {
 
     // Drain the rest of the general pool.
     let before_drain = app.mailer.sent_count();
-    send_json(
+    send_json_with_cookie(
         router(),
         "POST",
         "/api/magic-links",
@@ -1264,7 +1111,7 @@ async fn a_disabled_account_gains_no_reserve_access_by_redeeming_a_link() {
     // Now the abuser asks again with the general pool empty. If the refused
     // redemption had marked it proven, it would reach the reserve and be mailed.
     let before_probe = app.mailer.sent_count();
-    send_json(
+    send_json_with_cookie(
         router(),
         "POST",
         "/api/magic-links",
@@ -1333,7 +1180,7 @@ async fn the_per_address_quota_is_evaluated_before_the_aggregate_cap() {
 async fn form_token_endpoint_issues_a_token_when_enabled_and_null_when_disabled() {
     let enabled = bot_mitigated_app().await;
     let (status, _, body) =
-        send_json(enabled.router(), "GET", "/api/form-tokens", None, None).await;
+        send_json_with_cookie(enabled.router(), "GET", "/api/form-tokens", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         body["formToken"].is_string(),
@@ -1342,10 +1189,282 @@ async fn form_token_endpoint_issues_a_token_when_enabled_and_null_when_disabled(
 
     let disabled = test_app().await;
     let (status, _, body) =
-        send_json(disabled.router(), "GET", "/api/form-tokens", None, None).await;
+        send_json_with_cookie(disabled.router(), "GET", "/api/form-tokens", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         body["formToken"].is_null(),
         "a disabled instance issues no token"
+    );
+}
+
+/// A test app whose `TRUSTED_PROXIES` resolves from `raw`, as boot would.
+async fn trusting_app(raw: &str) -> TestApp {
+    let proxies = netroll_app::config::resolve_trusted_proxies(Some(raw.to_owned()))
+        .expect("valid TRUSTED_PROXIES");
+    test_app_configured(|state| state.with_trusted_proxies(proxies)).await
+}
+
+/// POSTs a magic-link request through `router` from `peer` with the given
+/// `X-Forwarded-For`, returning the status.
+async fn magic_link_from(
+    router: Router,
+    peer: std::net::SocketAddr,
+    forwarded_for: &str,
+    n: usize,
+) -> StatusCode {
+    use axum::extract::ConnectInfo;
+
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/magic-links")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", forwarded_for.to_owned())
+        .body(Body::from(
+            json!({"email": format!("trust{n}@example.com")}).to_string(),
+        ))
+        .expect("build request");
+    request.extensions_mut().insert(ConnectInfo(peer));
+    router
+        .oneshot(request)
+        .await
+        .expect("route request")
+        .status()
+}
+
+#[tokio::test]
+async fn ip_layer_ignores_forwarded_for_from_a_peer_outside_trusted_proxies() {
+    use std::net::SocketAddr;
+
+    let app = trusting_app("10.0.0.0/8").await;
+    let router = netroll_app::http::api_router_ip_limited(app.state.clone());
+    // A client reaching the app directly, outside the trusted range, naming a
+    // fresh "client" on every request.
+    let direct_peer = SocketAddr::from(([192, 0, 2, 10], 40_000));
+
+    let mut statuses = Vec::new();
+    for n in 0..11 {
+        statuses
+            .push(magic_link_from(router.clone(), direct_peer, &format!("203.0.113.{n}"), n).await);
+    }
+    assert!(
+        statuses[..10].iter().all(|s| *s == StatusCode::ACCEPTED),
+        "the burst is admitted: {statuses:?}"
+    );
+    assert_eq!(
+        statuses[10],
+        StatusCode::TOO_MANY_REQUESTS,
+        "a spoofed header must not buy a fresh bucket"
+    );
+}
+
+#[tokio::test]
+async fn ip_layer_keys_on_the_rightmost_hop_behind_a_trusted_proxy() {
+    use std::net::SocketAddr;
+
+    let app = trusting_app("10.0.0.0/8").await;
+    let router = netroll_app::http::api_router_ip_limited(app.state.clone());
+    let proxy_peer = SocketAddr::from(([10, 0, 0, 2], 40_000));
+
+    // Fifteen real clients, every one behind the SAME forged leftmost hop:
+    // keying on the forged hop would trip at the eleventh.
+    for n in 0..15 {
+        let status = magic_link_from(
+            router.clone(),
+            proxy_peer,
+            &format!("198.51.100.66, 203.0.113.{n}"),
+            n,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "distinct real clients get distinct buckets (client {n})"
+        );
+    }
+
+    // One real client behind a different forged prefix every time still
+    // trips its own bucket.
+    let mut last = StatusCode::ACCEPTED;
+    for n in 100..111 {
+        last = magic_link_from(
+            router.clone(),
+            proxy_peer,
+            &format!("192.0.2.{n}, 198.51.100.7"),
+            n,
+        )
+        .await;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+// ---- One client's share of the general pool ------------------------------
+
+/// The ruled per-client share, read from the limiter rather than restated.
+const SHARE: usize = netroll_app::http::rate_limit::MAGIC_LINK_SHARE_PER_HOUR as usize;
+
+/// POSTs a magic-link request for `email` arriving from `client` as the TCP
+/// peer. `TRUSTED_PROXIES` is unset and no forwarded header is sent, so the
+/// peer is the client the share keys on.
+async fn link_from_client(app: &TestApp, client: &str, email: &str) -> StatusCode {
+    use axum::extract::ConnectInfo;
+
+    let peer = std::net::SocketAddr::new(client.parse().expect("test client IP"), 40_000);
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/magic-links")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "email": email }).to_string()))
+        .expect("build request");
+    request.extensions_mut().insert(ConnectInfo(peer));
+    app.router()
+        .oneshot(request)
+        .await
+        .expect("route request")
+        .status()
+}
+
+/// Spends `client`'s whole share on distinct unknown addresses, asserting each
+/// one mailed. Distinct addresses keep the per-address quota out of it.
+///
+/// Every boundary in these tests is literal: the share refills one cell every
+/// six minutes, so no cell comes back inside a test.
+async fn spend_share(app: &TestApp, client: &str, prefix: &str) {
+    for n in 0..SHARE {
+        let before = app.mailer.sent_count();
+        assert_eq!(
+            link_from_client(app, client, &format!("{prefix}{n}@example.com")).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            app.mailer.sent_count(),
+            before + 1,
+            "draw {n} is within the share"
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_client_draws_its_share_of_the_general_pool_and_then_gets_silence() {
+    // A general pool far larger than the share, so only the share can refuse.
+    let app = two_tier_capped_app(100, 1).await;
+    spend_share(&app, "192.0.2.10", "first").await;
+
+    let before = app.mailer.sent_count();
+    assert_eq!(
+        link_from_client(&app, "192.0.2.10", "excess@example.com").await,
+        StatusCode::ACCEPTED,
+        "a share refusal is the uniform 202"
+    );
+    assert_eq!(app.mailer.sent_count(), before, "no mail past the share");
+    assert_eq!(token_rows_for(&app.pool, "excess@example.com").await, 0);
+
+    assert_eq!(
+        link_from_client(&app, "192.0.2.20", "other@example.com").await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        app.mailer.sent_count(),
+        before + 1,
+        "another client keeps its own share"
+    );
+}
+
+#[tokio::test]
+async fn ipv6_clients_share_one_bucket_per_64() {
+    let app = two_tier_capped_app(100, 1).await;
+    spend_share(&app, "2001:db8:1:2::1", "six").await;
+
+    let before = app.mailer.sent_count();
+    assert_eq!(
+        link_from_client(&app, "2001:db8:1:2::ffff", "same64@example.com").await,
+        StatusCode::ACCEPTED,
+        "a refusal by the /64's spent share is the uniform 202"
+    );
+    assert_eq!(
+        app.mailer.sent_count(),
+        before,
+        "another host in the same /64 draws on the spent bucket"
+    );
+
+    assert_eq!(
+        link_from_client(&app, "2001:db8:1:3::1", "next64@example.com").await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        app.mailer.sent_count(),
+        before + 1,
+        "a different /64 has its own share"
+    );
+}
+
+#[tokio::test]
+async fn a_known_address_the_share_refuses_is_served_from_the_reserve() {
+    let app = two_tier_capped_app(100, 1).await;
+    // Proving control is the only way an address becomes known: request a link
+    // and complete the sign-in. That request carries no client address.
+    assert_eq!(
+        request_link(&app, "known@example.com").await,
+        StatusCode::ACCEPTED
+    );
+    let token = token_from_link(&app.mailer.last_link());
+    let (created, _, _) = send_json_with_cookie(
+        app.router(),
+        "POST",
+        "/api/sessions",
+        Some(json!({ "token": token })),
+        None,
+    )
+    .await;
+    assert_eq!(created, StatusCode::CREATED);
+
+    spend_share(&app, "192.0.2.30", "busy").await;
+    let before = app.mailer.sent_count();
+    link_from_client(&app, "192.0.2.30", "stranger@example.com").await;
+    assert_eq!(
+        app.mailer.sent_count(),
+        before,
+        "an unknown address past the share gets nothing"
+    );
+
+    link_from_client(&app, "192.0.2.30", "known@example.com").await;
+    assert_eq!(
+        app.mailer.sent_count(),
+        before + 1,
+        "a returning user behind a busy address still signs in"
+    );
+    let last_recipient = app.mailer.of_kind("magic-link").pop().map(|mail| mail.to);
+    assert_eq!(last_recipient.as_deref(), Some("known@example.com"));
+
+    // The reserve's one cell is spent and the share still refuses; the general
+    // pool has room, but a known address does not get to skip the share.
+    link_from_client(&app, "192.0.2.30", "known@example.com").await;
+    assert_eq!(
+        app.mailer.sent_count(),
+        before + 1,
+        "a known address past its client's share draws only the reserve"
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_share_refuses_spends_no_general_cell() {
+    // The general pool holds the first client's share plus five. Were the
+    // refused request to draw it, the second client would get four.
+    const REMAINDER: usize = 5;
+    let app = two_tier_capped_app((SHARE + REMAINDER) as u32, 1).await;
+    spend_share(&app, "192.0.2.40", "first").await;
+    link_from_client(&app, "192.0.2.40", "refused@example.com").await;
+    assert_eq!(
+        app.mailer.sent_count(),
+        SHARE,
+        "the share refused the extra request"
+    );
+
+    for n in 0..SHARE {
+        link_from_client(&app, "192.0.2.50", &format!("second{n}@example.com")).await;
+    }
+    assert_eq!(
+        app.mailer.sent_count(),
+        SHARE + REMAINDER,
+        "the second client gets exactly what the pool has left"
     );
 }

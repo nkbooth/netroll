@@ -7,10 +7,13 @@
 //! `WHERE col = $n` is always in-vocabulary; free text is trimmed and bounded.
 
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::profile::{ProfileError, parse_bounded_text};
 
-use super::connection::NetConnectionKindToken;
+use super::connection::{
+    NetConnection, NetConnectionKind, NetConnectionKindToken, NetConnectionSet,
+};
 use super::enums::{Band, Mode, NetCategory, NetType};
 
 /// Max characters (post-trim) for the free-text title substring filter —
@@ -223,9 +226,10 @@ pub struct RawDiscoveryQuery {
     pub sort: Option<String>,
 }
 
-/// The validated discovery filters the adapter binds as `$n` parameters. Enum
-/// filters are typed variants; free-text filters are trimmed strings. Every
-/// `None` means "this dimension is not filtered".
+/// The validated discovery filters: bound as `$n` parameters by the upcoming
+/// SQL, and judged by [`match_discovery_filters`] for live cards. Enum filters
+/// are typed variants; free-text filters are trimmed strings. Every `None`
+/// means "this dimension is not filtered".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscoveryFilters {
     /// Case-insensitive title substring.
@@ -370,6 +374,135 @@ pub fn parse_discovery_query(
         sort,
         sort_unavailable,
     })
+}
+
+/// One discoverable net as the discovery filters read it: the definition's
+/// title, geography and taxonomy beside the connection set the card serves.
+///
+/// Borrowed, because the caller already holds the card it is about to serve;
+/// the filters judge that card and nothing reconstructed beside it.
+#[derive(Debug, Clone, Copy)]
+pub struct DiscoverableNet<'a> {
+    /// Net title.
+    pub title: &'a str,
+    /// Country, or `None`.
+    pub country: Option<&'a str>,
+    /// State/province, or `None`.
+    pub state: Option<&'a str>,
+    /// Canonical Maidenhead grid, or `None`.
+    pub grid: Option<&'a str>,
+    /// Net category.
+    pub net_category: NetCategory,
+    /// Net type.
+    pub net_type: NetType,
+    /// Every way the net can be reached, in the owner's order.
+    pub connections: &'a NetConnectionSet,
+}
+
+/// The discovery filters' verdict on one net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryMatch {
+    /// At least one applied filter rejects the net.
+    Excluded,
+    /// Every applied filter accepts the net.
+    Included {
+        /// The lowest-position connection satisfying the band, mode and kind
+        /// filters together; `None` when none of the three was applied.
+        matched_connection_id: Option<Uuid>,
+    },
+}
+
+/// Judges one net against the validated filters, exactly as the upcoming
+/// discovery SQL judges a definition: every applied filter must hold, band,
+/// mode and kind together on ONE connection, and the matched connection is
+/// the lowest-position one that satisfies them.
+///
+/// It exists so a read that cannot filter in SQL (the live cards, which are
+/// only knowable after replay) gives the same answer the SQL would; the
+/// shared parity table in `tests/fixtures` holds the two to that.
+pub fn match_discovery_filters(
+    filters: &DiscoveryFilters,
+    net: &DiscoverableNet<'_>,
+) -> DiscoveryMatch {
+    let DiscoveryFilters {
+        name,
+        band,
+        mode,
+        kind,
+        country,
+        state,
+        grid,
+        net_category,
+        net_type,
+    } = filters;
+    let connection_filtered = band.is_some() || mode.is_some() || kind.is_some();
+    let matched_connection_id = net
+        .connections
+        .connections()
+        .iter()
+        .find(|connection| connection_satisfies(connection, *band, *mode, *kind))
+        .map(|connection| connection.id);
+    let included = name
+        .as_deref()
+        .is_none_or(|term| fold_case(net.title).contains(&fold_case(term)))
+        && (!connection_filtered || matched_connection_id.is_some())
+        && text_equals_folded(net.country, country.as_deref())
+        && text_equals_folded(net.state, state.as_deref())
+        && text_equals_folded(net.grid, grid.as_deref())
+        && net_category.is_none_or(|wanted| wanted == net.net_category)
+        && net_type.is_none_or(|wanted| wanted == net.net_type);
+    if !included {
+        return DiscoveryMatch::Excluded;
+    }
+    DiscoveryMatch::Included {
+        matched_connection_id: matched_connection_id.filter(|_| connection_filtered),
+    }
+}
+
+fn connection_satisfies(
+    connection: &NetConnection,
+    band: Option<Band>,
+    mode: Option<Mode>,
+    kind: Option<ConnectionKindFilter>,
+) -> bool {
+    // A connection with no band or mode (every internet-carried kind) fails an
+    // applied band or mode filter, as `c.band = $3` does on a NULL column.
+    // Exhaustive, not `_`: a new RF kind must not fall silently into the
+    // no-band arm while SQL matches its band column.
+    let (connection_band, connection_mode) = match &connection.kind {
+        NetConnectionKind::Hf { band, mode, .. }
+        | NetConnectionKind::Repeater { band, mode, .. } => (Some(*band), Some(*mode)),
+        NetConnectionKind::EchoLink { .. }
+        | NetConnectionKind::AllStar { .. }
+        | NetConnectionKind::Dmr { .. }
+        | NetConnectionKind::DStar { .. }
+        | NetConnectionKind::Ysf { .. }
+        | NetConnectionKind::Urf { .. }
+        | NetConnectionKind::Other { .. } => (None, None),
+    };
+    band.is_none_or(|wanted| connection_band == Some(wanted))
+        && mode.is_none_or(|wanted| connection_mode == Some(wanted))
+        && kind.is_none_or(|wanted| connection.kind.token() == wanted.token())
+}
+
+// `None` on the net never satisfies an applied filter: SQL's
+// `lower(NULL) = lower($n)` is not true.
+fn text_equals_folded(value: Option<&str>, wanted: Option<&str>) -> bool {
+    match wanted {
+        None => true,
+        Some(wanted) => value.is_some_and(|value| fold_case(value) == fold_case(wanted)),
+    }
+}
+
+// Postgres `lower()` (and so `ILIKE`) maps each character on its own; Rust's
+// `str::to_lowercase` does not: it turns U+0130 into two characters and applies
+// the word-final sigma rule. Taking each character's first lowercase scalar is
+// the per-character mapping Postgres applies, which the parity table's dotted-I
+// and sigma rows pin.
+fn fold_case(text: &str) -> String {
+    text.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
 }
 
 #[cfg(test)]
@@ -706,6 +839,176 @@ mod tests {
                 ..Default::default()
             }),
             Err(DiscoveryQueryError::SortUnknown)
+        );
+    }
+}
+
+#[cfg(test)]
+mod parity_fixture {
+    //! The predicate's half of the shared parity table; the SQL's half is
+    //! `netroll-adapters/tests/pg_discovery_filter_parity.rs`, over the same file.
+
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::net::wire::{NetConnectionWire, connection_set_from_wire};
+
+    const TABLE: &str = include_str!("../../tests/fixtures/discovery_filter_parity.json");
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Row {
+        case: String,
+        net: FixtureNet,
+        filter: FixtureFilter,
+        matches: bool,
+        matched_connection_id: Option<Uuid>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct FixtureNet {
+        title: String,
+        country: Option<String>,
+        state: Option<String>,
+        grid: Option<String>,
+        category: String,
+        #[serde(rename = "type")]
+        net_type: String,
+        connections: Vec<NetConnectionWire>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureFilter {
+        q: Option<String>,
+        band: Option<String>,
+        mode: Option<String>,
+        kind: Option<String>,
+        country: Option<String>,
+        state: Option<String>,
+        grid: Option<String>,
+        category: Option<String>,
+        #[serde(rename = "type")]
+        net_type: Option<String>,
+    }
+
+    fn table() -> Vec<Row> {
+        serde_json::from_str(TABLE).expect("the parity table parses")
+    }
+
+    fn filters_of(row: &Row) -> DiscoveryFilters {
+        let f = &row.filter;
+        parse_discovery_query(RawDiscoveryQuery {
+            name: f.q.clone(),
+            band: f.band.clone(),
+            mode: f.mode.clone(),
+            kind: f.kind.clone(),
+            country: f.country.clone(),
+            state: f.state.clone(),
+            grid: f.grid.clone(),
+            net_category: f.category.clone(),
+            net_type: f.net_type.clone(),
+            sort: None,
+        })
+        .unwrap_or_else(|e| panic!("{}: the endpoint would refuse this filter: {e}", row.case))
+        .filters
+    }
+
+    // Destructured exhaustively so a tenth filter cannot compile until the
+    // table is made to cover it.
+    fn applied_dimensions(filters: &DiscoveryFilters) -> [(&'static str, bool); 9] {
+        let DiscoveryFilters {
+            name,
+            band,
+            mode,
+            kind,
+            country,
+            state,
+            grid,
+            net_category,
+            net_type,
+        } = filters;
+        [
+            ("title", name.is_some()),
+            ("band", band.is_some()),
+            ("mode", mode.is_some()),
+            ("kind", kind.is_some()),
+            ("country", country.is_some()),
+            ("state", state.is_some()),
+            ("grid", grid.is_some()),
+            ("category", net_category.is_some()),
+            ("type", net_type.is_some()),
+        ]
+    }
+
+    #[test]
+    fn the_table_has_a_match_and_a_lone_refusal_for_every_filter_dimension() {
+        let rows = table();
+        let judged: Vec<(bool, [(&'static str, bool); 9])> = rows
+            .iter()
+            .map(|row| (row.matches, applied_dimensions(&filters_of(row))))
+            .collect();
+        let dimensions = applied_dimensions(&DiscoveryFilters::default()).map(|(name, _)| name);
+        for (index, dimension) in dimensions.iter().enumerate() {
+            let positive = judged
+                .iter()
+                .any(|(matches, applied)| *matches && applied[index].1);
+            // A refusal only counts when this dimension is the one applied, so
+            // it cannot be another filter doing the refusing.
+            let lone_negative = judged.iter().any(|(matches, applied)| {
+                !*matches && applied[index].1 && applied.iter().filter(|(_, on)| *on).count() == 1
+            });
+            assert!(positive, "no matching row applies the {dimension} filter");
+            assert!(
+                lone_negative,
+                "no refused row applies the {dimension} filter alone"
+            );
+        }
+    }
+
+    #[test]
+    fn the_domain_predicate_agrees_with_every_row_of_the_parity_table() {
+        let rows = table();
+        let mut executed = 0usize;
+        let mut disagreements: Vec<String> = Vec::new();
+        for row in &rows {
+            let connections = connection_set_from_wire(&row.net.connections)
+                .unwrap_or_else(|_| panic!("{}: connections must read back", row.case));
+            let net = DiscoverableNet {
+                title: &row.net.title,
+                country: row.net.country.as_deref(),
+                state: row.net.state.as_deref(),
+                grid: row.net.grid.as_deref(),
+                net_category: NetCategory::try_from(row.net.category.as_str())
+                    .unwrap_or_else(|()| panic!("{}: category", row.case)),
+                net_type: NetType::try_from(row.net.net_type.as_str())
+                    .unwrap_or_else(|()| panic!("{}: type", row.case)),
+                connections: &connections,
+            };
+            let expected = if row.matches {
+                DiscoveryMatch::Included {
+                    matched_connection_id: row.matched_connection_id,
+                }
+            } else {
+                DiscoveryMatch::Excluded
+            };
+            let actual = match_discovery_filters(&filters_of(row), &net);
+            executed += 1;
+            if actual != expected {
+                disagreements.push(format!(
+                    "{}: expected {expected:?}, got {actual:?}",
+                    row.case
+                ));
+            }
+        }
+        assert!(executed > 0, "the parity table ran no rows");
+        assert_eq!(executed, rows.len(), "every row of the table is run");
+        assert!(
+            disagreements.is_empty(),
+            "the predicate disagrees with the table on {} row(s):\n{}",
+            disagreements.len(),
+            disagreements.join("\n")
         );
     }
 }

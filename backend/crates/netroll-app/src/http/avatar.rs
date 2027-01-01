@@ -10,11 +10,15 @@ use axum::Router;
 use axum::extract::{Extension, Multipart, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use netroll_domain::avatar::{MAX_AVATAR_BYTES, is_stored_avatar_path, validate_avatar};
+use netroll_domain::avatar::{
+    MAX_AVATAR_BYTES, is_owned_avatar_path, is_stored_avatar_path, validate_avatar,
+};
 use netroll_domain::model::account::ProfileFields;
 use netroll_domain::ports::{AvatarStore, AvatarStoreError, BoxFuture};
 
-use super::{AppState, account_body};
+use crate::state::{AppState, IdentityState, LookupState, RuntimeState};
+
+use super::account_body;
 use crate::http::problem::ApiError;
 use crate::middleware::session::CurrentAccount;
 
@@ -90,7 +94,9 @@ async fn read_upload(mut multipart: Multipart) -> Result<Vec<u8>, ApiError> {
 /// storage failure never leaves the account pointing at bytes that do not
 /// exist. The reverse order could render a broken image for every viewer.
 async fn upload_avatar(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(lookup): State<LookupState>,
+    State(runtime): State<RuntimeState>,
     Extension(current): Extension<CurrentAccount>,
     multipart: Multipart,
 ) -> Result<Response, ApiError> {
@@ -99,13 +105,13 @@ async fn upload_avatar(
     let validated =
         validate_avatar(&account_id, &bytes).map_err(|e| ApiError::AvatarInvalid(e.to_string()))?;
 
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
 
-    state
+    runtime
         .avatar_store
         .put(&validated.file_name, &bytes)
         .await
@@ -116,12 +122,15 @@ async fn upload_avatar(
         })?;
 
     // A different sniffed type means a different extension, so the previous
-    // file is NOT the one just written and would otherwise linger forever.
+    // file is NOT the one just written and would otherwise linger forever. Only
+    // the caller's own file is removed: a row naming another account's file is
+    // overwritten below either way, and that file is not this account's to
+    // delete.
     if let Some(previous) = account.avatar_url.as_deref()
-        && is_stored_avatar_path(previous)
+        && is_owned_avatar_path(previous, current.account_id)
         && previous != validated.stored_path()
         && let Some(stale) = previous.strip_prefix(netroll_domain::avatar::AVATAR_PATH_PREFIX)
-        && let Err(err) = state.avatar_store.delete(stale).await
+        && let Err(err) = runtime.avatar_store.delete(stale).await
     {
         // Not fatal: the new avatar is live and correct. A leaked file is an
         // operator cleanup problem, not a reason to fail the user's upload.
@@ -134,8 +143,8 @@ async fn upload_avatar(
         grid: account.grid.clone(),
         avatar_url: Some(validated.stored_path()),
     };
-    let now = state.clock.now_epoch_millis();
-    state
+    let now = runtime.clock.now_epoch_millis();
+    identity
         .accounts
         .update_profile(current.account_id, &fields, now)
         .await?;
@@ -147,12 +156,12 @@ async fn upload_avatar(
         "avatar uploaded"
     );
 
-    let updated = state
+    let updated = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
-    Ok(axum::Json(account_body(&state, &updated).await?).into_response())
+    Ok(axum::Json(account_body(&identity, &lookup, &updated).await?).into_response())
 }
 
 /// `DELETE /api/accounts/me/avatar` — removes an uploaded avatar, falling the
@@ -161,11 +170,17 @@ async fn upload_avatar(
 /// Only clears the profile reference when it points at a file THIS instance
 /// stores: an account whose avatar is an external `https://` URL has nothing
 /// here to delete, and silently blanking their URL would be a surprise.
+///
+/// The file itself is deleted only when the caller owns it. A reference to
+/// another account's file is cleared without touching that file, which is how
+/// an account holding such a reference gets out of it.
 async fn remove_avatar(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(lookup): State<LookupState>,
+    State(runtime): State<RuntimeState>,
     Extension(current): Extension<CurrentAccount>,
 ) -> Result<Response, ApiError> {
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
@@ -177,8 +192,16 @@ async fn remove_avatar(
         .filter(|url| is_stored_avatar_path(url));
 
     if let Some(path) = stored {
-        if let Some(file_name) = path.strip_prefix(netroll_domain::avatar::AVATAR_PATH_PREFIX)
-            && let Err(err) = state.avatar_store.delete(file_name).await
+        if !is_owned_avatar_path(path, current.account_id) {
+            // Never the path: it names another account's file. Only a row
+            // written before ownership was checked can hold one.
+            tracing::warn!(
+                account_id = %current.account_id,
+                "avatar reference to another account's file cleared; no file removed"
+            );
+        } else if let Some(file_name) =
+            path.strip_prefix(netroll_domain::avatar::AVATAR_PATH_PREFIX)
+            && let Err(err) = runtime.avatar_store.delete(file_name).await
         {
             tracing::warn!(account_id = %current.account_id, error = %err, "avatar file not removed");
         }
@@ -188,18 +211,18 @@ async fn remove_avatar(
             grid: account.grid.clone(),
             avatar_url: None,
         };
-        let now = state.clock.now_epoch_millis();
-        state
+        let now = runtime.clock.now_epoch_millis();
+        identity
             .accounts
             .update_profile(current.account_id, &fields, now)
             .await?;
         tracing::info!(account_id = %current.account_id, "avatar removed");
     }
 
-    let updated = state
+    let updated = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
-    Ok(axum::Json(account_body(&state, &updated).await?).into_response())
+    Ok(axum::Json(account_body(&identity, &lookup, &updated).await?).into_response())
 }

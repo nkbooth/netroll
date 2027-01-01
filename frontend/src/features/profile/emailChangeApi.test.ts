@@ -3,22 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { confirmEmailChange, requestEmailChange } from "./emailChangeApi";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(status === 202 ? null : JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
-
-function stubFetch(response: Response): ReturnType<typeof vi.fn> {
-  const mock = vi.fn().mockResolvedValue(response);
-  vi.stubGlobal("fetch", mock);
-  return mock;
-}
+import { jsonResponse, stubFetch } from "../../test/fetchStubs";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -26,7 +11,7 @@ afterEach(() => {
 
 describe("requestEmailChange", () => {
   it("POSTs the new email with same-origin credentials and resolves on 202", async () => {
-    const mock = stubFetch(jsonResponse(202, null));
+    const mock = stubFetch(new Response(null, { status: 202 }));
 
     await expect(requestEmailChange("new@example.com")).resolves.toBeUndefined();
 

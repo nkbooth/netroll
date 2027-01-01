@@ -6,124 +6,35 @@
 //! same-session appends serialize and a rollback keeps the sequence gapless.
 //! `payload` holds only the body's own fields; the envelope lives in columns.
 
-use netroll_domain::callsign::{Callsign, parse_callsign};
+use netroll_domain::admin::PageCursor;
+use netroll_domain::callsign::parse_callsign;
 use netroll_domain::check_in::{
-    CheckInSource, Location, Name, Precedence, SignalReport, StayingStatus, parse_location,
-    parse_name, parse_note, parse_signal_report, parse_traffic_count,
+    CheckInSource, EnrichmentSource, Precedence, StayingStatus, parse_location, parse_name,
+    parse_note, parse_signal_report, parse_traffic_count,
 };
 use netroll_domain::event::{SessionEvent, SessionEventBody};
 use netroll_domain::fold::{
-    FrequencyMove, RosterOrderMode, frequencies_as_at, overlay_frequencies,
+    FrequencyMove, RosterOrderMode, StationOutcome, frequencies_as_at, overlay_frequencies,
 };
 use netroll_domain::net::connection::{Via, parse_via_text};
 use netroll_domain::net::wire::{
     NetConnectionWire, ViaDisplay, ViaWire, resolve_via, via_from_wire, via_label, via_of,
 };
+use netroll_domain::ports::live::{SelfCheckIn, SelfCheckInEntry, SessionEventStore};
+use netroll_domain::ports::storage::{Page, StorageFuture};
 use netroll_domain::profile::parse_grid;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use netroll_domain::admin::PageCursor;
-
-use super::{Page, into_page, millis_from_utc, utc_from_millis};
+use super::decode::decode_error;
+use super::fault::storage_error;
+use super::{into_page, millis_from_utc, utc_from_millis};
 
 /// Postgres repository for the append-only `session_events` log.
 #[derive(Clone)]
 pub struct SessionEventLog {
     pool: PgPool,
-}
-
-/// One SELF check-in in an account's personal-data export: a session the
-/// account checked ITSELF into (`source = self`), with the
-/// session's snapshotted net title and the check-in's own fields. Staff-entered
-/// check-ins the account logged for OTHER stations are deliberately excluded —
-/// see [`SessionEventLog::self_check_ins`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelfCheckIn {
-    /// The session the account checked into.
-    pub session_id: Uuid,
-    /// The net's title, snapshotted onto the session at start.
-    pub net_title: String,
-    /// The account's own logged callsign.
-    pub callsign: Callsign,
-    /// The mode-shaped signal report, or `None`.
-    pub signal_report: Option<SignalReport>,
-    /// The staying status at check-in.
-    pub staying: StayingStatus,
-    /// The prefilled operator name, or `None`.
-    pub name: Option<Name>,
-    /// The prefilled free-text location, or `None`.
-    pub location: Option<Location>,
-    /// WHICH way in the account came in on, as its LABEL, or `None`
-    /// when nobody recorded one.
-    ///
-    /// The LABEL and not the id: this is the account's own copy of its own data,
-    /// read by a person, and a snapshot-local UUID is not a fact anybody outside
-    /// this database can use. An unresolvable one still says so in words rather
-    /// than going blank — going blank would make it indistinguishable from "not
-    /// recorded", which is a different fact.
-    ///
-    /// Resolved against the way in AS IT STOOD when this check-in was logged
-    /// — an RF label's frequency is the one in force at
-    /// this row's own `seq`, not the planned one and not the one the net later
-    /// moved to.
-    pub via: Option<String>,
-    /// When the check-in was logged, epoch millis.
-    pub checked_in_at_millis: u64,
-}
-
-/// One entry in the account's OWN check-in history, shaped for the profile
-/// widget rather than for a bulk export.
-///
-/// Deliberately not [`SelfCheckIn`]. The two answer the same ownership question
-/// but publish different contracts, and widening the export's row type to serve
-/// a widget would widen the export itself — which AC pins.
-///
-/// Every field here is stable AT ADD TIME. That is the selection rule, not an
-/// accident: this read serves `checkin.added` rows and folds neither
-/// `checkin.updated` nor `checkin.removed`, so any operator-editable field
-/// (signal report, staying, name, location) would be rendered stale with no way
-/// for the reader to tell. `callsign` is exempt because the self path forces it
-/// from the account profile and ignores any client value; `net_title`/`band`/
-/// `mode` are exempt because they come from the session's frozen
-/// `definition_snapshot`, which by construction never changes after start.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelfCheckInEntry {
-    /// The event row's id. Carried even though the widget never renders it,
-    /// because it is the keyset tiebreak WITHIN a shared `created_at` — without
-    /// it a page boundary landing inside a tie skips or repeats a row.
-    pub id: Uuid,
-    /// The session the account checked into.
-    pub session_id: Uuid,
-    /// The net's title, snapshotted onto the session at start.
-    pub net_title: String,
-    /// The band of the connection THIS check-in came in on, or `None`.
-    ///
-    /// It was once the net's FIRST connection's
-    /// band, which is a fact about the net and not about the check-in: on a
-    /// cross-mode net it told every EchoLink participant they had been on 20m.
-    /// It is now derived from the entry's own `via`, and a check-in whose `via`
-    /// is unrecorded, unresolvable or free text reports NO band rather than
-    /// position zero's — the substitution is the defect, and an absent band is
-    /// already a shape this widget renders (an internet-only net has none).
-    pub band: Option<String>,
-    /// The mode of the connection this check-in came in on — see [`Self::band`].
-    pub mode: Option<String>,
-    /// WHICH way in this check-in came in on, as its LABEL, or
-    /// `None` when nobody recorded one. The reader's actual answer when `band`
-    /// and `mode` are absent because the way in carries neither.
-    ///
-    /// The label is of the way in AS IT STOOD when this check-in was logged
-    /// — an RF frequency in it is the one in force at
-    /// this row's own `seq`. Still stable at add time, which is this read's
-    /// selection rule: the log before a row does not change after it.
-    pub via: Option<String>,
-    /// The callsign the account was logged under — meaningful in its own right
-    /// for an account that has since changed callsigns.
-    pub callsign: Callsign,
-    /// When the check-in was logged, epoch millis.
-    pub checked_in_at_millis: u64,
 }
 
 // The camelCase payload DTOs — one per body variant. Only the variant's OWN
@@ -141,6 +52,10 @@ pub struct SelfCheckInEntry {
 struct SessionStartedPayload {
     definition_id: Uuid,
     definition_version: i32,
+    // The starter's callsign, stored at start. Omitted when absent, so a start
+    // written before the field stays byte-identical; re-parsed through `parse_callsign`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    ncs_callsign: Option<String>,
 }
 
 /// `connection_id` is REQUIRED and has no `default`. An older
@@ -215,6 +130,11 @@ struct CheckinAddedPayload {
     // byte-indistinguishable from one written before it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     relayed_by: Option<String>,
+    // The logging operator's callsign on a staff add, stored at add so the owner
+    // payload stays these bytes. Omitted when absent, as `relayed_by` is, so an
+    // older or self add stays byte-identical; re-parsed through `parse_callsign`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    added_by_callsign: Option<String>,
 }
 
 /// A stored `via`, read back TOTALLY.
@@ -374,6 +294,92 @@ struct StationWorkedSetPayload {
     check_in_id: Option<Uuid>,
 }
 
+/// The `station.outcome-set` payload. `outcome` is always a token, never
+/// omitted or `null` (`none` is the cleared case), and `attempts` is always
+/// present so the stored shape never depends on the outcome. Decoded strictly,
+/// because an outcome is roll-call data: a degraded one records a false fact.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StationOutcomeSetPayload {
+    check_in_id: Uuid,
+    outcome: String,
+    attempts: u8,
+}
+
+/// The `cursor.moved` payload: the cursor target, or `null` to clear it.
+/// PRESENT valued `null` on a clear, exactly like [`StationWorkedSetPayload`].
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorMovedPayload {
+    check_in_id: Option<Uuid>,
+}
+
+/// The `round.started` payload: the round that starts. Any `u32` decodes, an
+/// out-of-order one included, because the fold already ignores it; refusing it
+/// here would make the whole session's log unreadable over a harmless row.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoundStartedPayload {
+    round: u32,
+}
+
+/// An outcome's stored and wire form: its token (`worked`, `no-answer` or
+/// `none`) and its attempt count, 0 unless the token is `no-answer`.
+///
+/// `pub` so the owner roster body speaks the event payload's own tokens, and the
+/// browser parses one vocabulary for both.
+pub fn outcome_wire(outcome: Option<StationOutcome>) -> (&'static str, u8) {
+    match outcome {
+        None => ("none", 0),
+        Some(no_answer @ StationOutcome::NoAnswer { attempts }) => (no_answer.as_str(), attempts),
+        Some(worked @ StationOutcome::Worked) => (worked.as_str(), 0),
+    }
+}
+
+/// One earlier round's outcome on the owner wire: the round it was recorded in,
+/// and [`outcome_wire`]'s token and attempt count for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutcomeHistoryItemWire {
+    /// The round that ended with this outcome.
+    pub round: u32,
+    /// `worked` or `no-answer`; history never holds `none`.
+    pub outcome: &'static str,
+    /// No-answers that round; 0 unless `outcome` is `no-answer`.
+    pub attempts: u8,
+}
+
+/// An entry's outcome history in wire form, oldest first as the fold keeps it.
+///
+/// `pub` for the same reason as [`outcome_wire`]: the owner roster body and the
+/// browser-parity seam must encode history through one function.
+pub fn outcome_history_wire(history: &[(u32, StationOutcome)]) -> Vec<OutcomeHistoryItemWire> {
+    history
+        .iter()
+        .map(|(round, outcome)| {
+            let (outcome, attempts) = outcome_wire(Some(*outcome));
+            OutcomeHistoryItemWire {
+                round: *round,
+                outcome,
+                attempts,
+            }
+        })
+        .collect()
+}
+
+/// The inverse of [`outcome_wire`]: `None` for any pair it would never write
+/// (an unknown token, `worked` or `none` with attempts, a no-answer with 0).
+///
+/// `pub` so a client-supplied outcome is validated by the decoder itself; a
+/// second validator could drift and admit a row `replay` then cannot read.
+pub fn outcome_from_wire(token: &str, attempts: u8) -> Option<Option<StationOutcome>> {
+    match (token, attempts) {
+        ("none", 0) => Some(None),
+        ("worked", 0) => Some(Some(StationOutcome::Worked)),
+        ("no-answer", 1..) => Some(Some(StationOutcome::NoAnswer { attempts })),
+        _ => None,
+    }
+}
+
 /// The `session.note-set` payload: the net-level note, OMITTED
 /// when cleared (the omit-optional rule; an absent key means the note is cleared).
 #[derive(Serialize, Deserialize)]
@@ -401,12 +407,39 @@ struct CheckinRemovedPayload {
     check_in_id: Uuid,
 }
 
+/// The `checkin.enriched` payload: the late callbook answer's fills and where
+/// they came from. The three fills are omitted when absent (the omit-optional
+/// wire rule) and `#[serde(default)]` on read, so a fill-less row still decodes;
+/// `source` is required, because the kind is new and no stored row predates it.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckinEnrichedPayload {
+    check_in_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    grid: Option<String>,
+    source: String,
+}
+
 /// The `roster.reordered` payload: the explicit ordered list of
 /// `check_in_id`s (a permutation). The fold applies it as a dumb projection.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RosterReorderedPayload {
     order: Vec<Uuid>,
+}
+
+/// The `roster.arranged` payload: the explicit base permutation and who chose
+/// it. Both members are required: the kind is new, so no stored row predates
+/// either, and a missing one is corruption rather than history.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RosterArrangedPayload {
+    order: Vec<Uuid>,
+    arranged: bool,
 }
 
 /// The `control.handed-off` payload: the new active NCS's
@@ -417,6 +450,10 @@ struct RosterReorderedPayload {
 #[serde(rename_all = "camelCase")]
 struct ControlHandedOffPayload {
     new_ncs_account_id: Uuid,
+    // The new NCS's callsign, stored at the hand-off or claim; omitted when absent,
+    // as on `session.started`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    new_ncs_callsign: Option<String>,
 }
 
 /// The `station.blocked` payload: the blocked account id. This
@@ -564,9 +601,9 @@ fn frequency_moves_of(stored: Option<serde_json::Value>) -> Vec<FrequencyMove> {
 }
 
 /// The connection set a historical check-in's `via` resolves against: the
-/// stored snapshot with every move up to and including `seq` overlaid (Ruling
-/// 4b). The two history reads share it so they cannot disagree
-/// about what "as at this check-in" means.
+/// stored snapshot with every move up to and including `seq` overlaid. The two
+/// history reads share it so they cannot disagree about what "as at this
+/// check-in" means.
 fn connections_as_at(
     stored_connections: Option<serde_json::Value>,
     stored_moves: Option<serde_json::Value>,
@@ -578,20 +615,11 @@ fn connections_as_at(
     )
 }
 
-/// Maps an out-of-vocabulary or malformed stored value to a decode error (only
-/// reachable if a non-Rust writer bypassed the domain — the `net_definitions`
-/// enum-decode posture).
-fn decode_error(what: &str) -> sqlx::Error {
-    sqlx::Error::Decode(format!("session_events.{what} holds an unrepresentable value").into())
-}
-
 /// Maps a stored event payload this version can no longer read to a
 /// DISTINGUISHABLE decode error — see
 /// [`super::UnreplayableLog`].
-fn unreplayable_log(kind: &str) -> sqlx::Error {
-    sqlx::Error::Decode(Box::new(super::UnreplayableLog {
-        what: format!("session_events.payload for {kind}"),
-    }))
+fn unreplayable_log(what: &'static str) -> sqlx::Error {
+    sqlx::Error::Decode(Box::new(super::UnreplayableLog { what }))
 }
 
 /// Serializes a body's own fields to the `payload` JSONB shape. Infallible:
@@ -606,9 +634,11 @@ pub fn to_payload(body: &SessionEventBody) -> serde_json::Value {
         SessionEventBody::SessionStarted {
             definition_id,
             definition_version,
+            ncs_callsign,
         } => serde_json::to_value(SessionStartedPayload {
             definition_id: *definition_id,
             definition_version: *definition_version,
+            ncs_callsign: ncs_callsign.as_ref().map(|c| c.as_str().to_owned()),
         })
         .expect("session.started payload serializes"),
         SessionEventBody::FrequencyChanged {
@@ -631,6 +661,7 @@ pub fn to_payload(body: &SessionEventBody) -> serde_json::Value {
             source,
             via,
             relayed_by,
+            added_by_callsign,
         } => serde_json::to_value(CheckinAddedPayload {
             check_in_id: *check_in_id,
             callsign: callsign.as_str().to_owned(),
@@ -643,6 +674,7 @@ pub fn to_payload(body: &SessionEventBody) -> serde_json::Value {
             source: source.as_str().to_owned(),
             via: via.as_ref().map(|v| StoredVia::Readable(via_of(v))),
             relayed_by: relayed_by.as_ref().map(|c| c.as_str().to_owned()),
+            added_by_callsign: added_by_callsign.as_ref().map(|c| c.as_str().to_owned()),
         })
         .expect("checkin.added payload serializes"),
         SessionEventBody::CheckinUpdated {
@@ -681,11 +713,32 @@ pub fn to_payload(body: &SessionEventBody) -> serde_json::Value {
             })
             .expect("checkin.removed payload serializes")
         }
+        SessionEventBody::CheckinEnriched {
+            check_in_id,
+            name,
+            location,
+            grid,
+            source,
+        } => serde_json::to_value(CheckinEnrichedPayload {
+            check_in_id: *check_in_id,
+            name: name.as_ref().map(|n| n.as_str().to_owned()),
+            location: location.as_ref().map(|l| l.as_str().to_owned()),
+            grid: grid.as_ref().map(|g| g.as_str().to_owned()),
+            source: source.as_str().to_owned(),
+        })
+        .expect("checkin.enriched payload serializes"),
         SessionEventBody::RosterReordered { order } => {
             serde_json::to_value(RosterReorderedPayload {
                 order: order.clone(),
             })
             .expect("roster.reordered payload serializes")
+        }
+        SessionEventBody::RosterArranged { order, arranged } => {
+            serde_json::to_value(RosterArrangedPayload {
+                order: order.clone(),
+                arranged: *arranged,
+            })
+            .expect("roster.arranged payload serializes")
         }
         SessionEventBody::StationWorkedSet { check_in_id } => {
             serde_json::to_value(StationWorkedSetPayload {
@@ -707,17 +760,39 @@ pub fn to_payload(body: &SessionEventBody) -> serde_json::Value {
         // The stall/resume transitions are payload-free (the fact IS
         // the transition; the envelope carries when/who).
         SessionEventBody::NcsStalled | SessionEventBody::NcsResumed => serde_json::json!({}),
-        SessionEventBody::ControlHandedOff { new_ncs_account_id } => {
-            serde_json::to_value(ControlHandedOffPayload {
-                new_ncs_account_id: *new_ncs_account_id,
-            })
-            .expect("control.handed-off payload serializes")
-        }
+        SessionEventBody::ControlHandedOff {
+            new_ncs_account_id,
+            new_ncs_callsign,
+        } => serde_json::to_value(ControlHandedOffPayload {
+            new_ncs_account_id: *new_ncs_account_id,
+            new_ncs_callsign: new_ncs_callsign.as_ref().map(|c| c.as_str().to_owned()),
+        })
+        .expect("control.handed-off payload serializes"),
         SessionEventBody::StationBlocked { account_id } => {
             serde_json::to_value(StationBlockedPayload {
                 account_id: *account_id,
             })
             .expect("station.blocked payload serializes")
+        }
+        SessionEventBody::StationOutcomeSet {
+            check_in_id,
+            outcome,
+        } => {
+            let (token, attempts) = outcome_wire(*outcome);
+            serde_json::to_value(StationOutcomeSetPayload {
+                check_in_id: *check_in_id,
+                outcome: token.to_owned(),
+                attempts,
+            })
+            .expect("station.outcome-set payload serializes")
+        }
+        SessionEventBody::CursorMoved { check_in_id } => serde_json::to_value(CursorMovedPayload {
+            check_in_id: *check_in_id,
+        })
+        .expect("cursor.moved payload serializes"),
+        SessionEventBody::RoundStarted { round } => {
+            serde_json::to_value(RoundStartedPayload { round: *round })
+                .expect("round.started payload serializes")
         }
     }
 }
@@ -732,8 +807,8 @@ fn body_from(kind: &str, payload: serde_json::Value) -> Result<SessionEventBody,
         // with a `detail` that names the fault, instead of the generic 500 that
         // `decode_error` becomes.
         "session.started" => {
-            // The pre-Epic-16 shape, and the ONLY one that is permanently
-            // unreadable: it carried a session-level `operatingFrequencyHz`.
+            // The shape before connections were structured, and the ONLY one that
+            // is permanently unreadable: it carried a session-level `operatingFrequencyHz`.
             // Any OTHER decode failure here is corruption or a writer
             // regression, which is a plain decode error — telling an operator
             // "nothing you do will bring it back" about a row a roll-forward
@@ -743,27 +818,34 @@ fn body_from(kind: &str, payload: serde_json::Value) -> Result<SessionEventBody,
                 .is_some_and(|object| object.contains_key("operatingFrequencyHz"));
             let p: SessionStartedPayload = serde_json::from_value(payload).map_err(|_| {
                 if predates_the_connection_set {
-                    unreplayable_log("session.started")
+                    unreplayable_log("session_events.payload for session.started")
                 } else {
-                    decode_error("payload")
+                    decode_error("session_events", "payload")
                 }
             })?;
             Ok(SessionEventBody::SessionStarted {
                 definition_id: p.definition_id,
                 definition_version: p.definition_version,
+                ncs_callsign: p
+                    .ncs_callsign
+                    .as_deref()
+                    .map(parse_callsign)
+                    .transpose()
+                    .map_err(|_| decode_error("session_events", "ncs_callsign"))?,
             })
         }
         "frequency.changed" => {
-            // The pre-Epic-16 shape named no connection; see the arm above for
-            // why every other failure is a plain decode error.
+            // The shape before connections were structured named no connection;
+            // see the arm above for why every other failure is a plain decode
+            // error.
             let predates_the_connection_set = payload
                 .as_object()
                 .is_some_and(|object| !object.contains_key("connectionId"));
             let p: FrequencyChangedPayload = serde_json::from_value(payload).map_err(|_| {
                 if predates_the_connection_set {
-                    unreplayable_log("frequency.changed")
+                    unreplayable_log("session_events.payload for frequency.changed")
                 } else {
-                    decode_error("payload")
+                    decode_error("session_events", "payload")
                 }
             })?;
             Ok(SessionEventBody::FrequencyChanged {
@@ -772,37 +854,43 @@ fn body_from(kind: &str, payload: serde_json::Value) -> Result<SessionEventBody,
             })
         }
         "checkin.added" => {
-            let p: CheckinAddedPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
-            let callsign = parse_callsign(&p.callsign).map_err(|_| decode_error("callsign"))?;
+            let p: CheckinAddedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
+            let callsign = parse_callsign(&p.callsign)
+                .map_err(|_| decode_error("session_events", "callsign"))?;
             // Re-validate the stored report through the domain guard (the
             // callsign-reparse posture); a non-empty stored value yields Some.
             let signal_report = match p.signal_report {
-                Some(s) => parse_signal_report(&s).map_err(|_| decode_error("signal_report"))?,
+                Some(s) => parse_signal_report(&s)
+                    .map_err(|_| decode_error("session_events", "signal_report"))?,
                 None => None,
             };
-            let staying =
-                StayingStatus::try_from(p.staying.as_str()).map_err(|_| decode_error("staying"))?;
+            let staying = StayingStatus::try_from(p.staying.as_str())
+                .map_err(|_| decode_error("session_events", "staying"))?;
             // Re-validate the stored name/location through the domain guards (the
             // callsign-reparse posture); an absent key is None.
             let name = match p.name {
-                Some(s) => parse_name(&s).map_err(|_| decode_error("name"))?,
+                Some(s) => parse_name(&s).map_err(|_| decode_error("session_events", "name"))?,
                 None => None,
             };
             let location = match p.location {
-                Some(s) => parse_location(&s).map_err(|_| decode_error("location"))?,
+                Some(s) => {
+                    parse_location(&s).map_err(|_| decode_error("session_events", "location"))?
+                }
                 None => None,
             };
             // Re-validate the stored grid through the SAME domain
             // grammar the write path used; an absent key is None.
             let grid = match p.grid {
-                Some(s) => Some(parse_grid(&s).map_err(|_| decode_error("grid"))?),
+                Some(s) => {
+                    Some(parse_grid(&s).map_err(|_| decode_error("session_events", "grid"))?)
+                }
                 None => None,
             };
             // Re-validate the stored source token; a historical payload with no
             // key decoded to `staff` via the serde default.
-            let source =
-                CheckInSource::try_from(p.source.as_str()).map_err(|_| decode_error("source"))?;
+            let source = CheckInSource::try_from(p.source.as_str())
+                .map_err(|_| decode_error("session_events", "source"))?;
             Ok(SessionEventBody::CheckinAdded {
                 check_in_id: p.check_in_id,
                 callsign,
@@ -826,47 +914,64 @@ fn body_from(kind: &str, payload: serde_json::Value) -> Result<SessionEventBody,
                 // every other callsign on this read already has. An absent key
                 // decodes to `None`, which means "not relayed".
                 relayed_by: match p.relayed_by {
-                    Some(ref call) => {
-                        Some(parse_callsign(call).map_err(|_| decode_error("relayed_by"))?)
-                    }
+                    Some(ref call) => Some(
+                        parse_callsign(call)
+                            .map_err(|_| decode_error("session_events", "relayed_by"))?,
+                    ),
+                    None => None,
+                },
+                added_by_callsign: match p.added_by_callsign {
+                    Some(ref call) => Some(
+                        parse_callsign(call)
+                            .map_err(|_| decode_error("session_events", "added_by_callsign"))?,
+                    ),
                     None => None,
                 },
             })
         }
         "checkin.updated" => {
-            let p: CheckinUpdatedPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
-            let callsign = parse_callsign(&p.callsign).map_err(|_| decode_error("callsign"))?;
+            let p: CheckinUpdatedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
+            let callsign = parse_callsign(&p.callsign)
+                .map_err(|_| decode_error("session_events", "callsign"))?;
             let name = match p.name {
-                Some(s) => parse_name(&s).map_err(|_| decode_error("name"))?,
+                Some(s) => parse_name(&s).map_err(|_| decode_error("session_events", "name"))?,
                 None => None,
             };
             let location = match p.location {
-                Some(s) => parse_location(&s).map_err(|_| decode_error("location"))?,
+                Some(s) => {
+                    parse_location(&s).map_err(|_| decode_error("session_events", "location"))?
+                }
                 None => None,
             };
             // Mirrors the `checkin.added` re-validation above.
             let grid = match p.grid {
-                Some(s) => Some(parse_grid(&s).map_err(|_| decode_error("grid"))?),
+                Some(s) => {
+                    Some(parse_grid(&s).map_err(|_| decode_error("session_events", "grid"))?)
+                }
                 None => None,
             };
             let signal_report = match p.signal_report {
-                Some(s) => parse_signal_report(&s).map_err(|_| decode_error("signal_report"))?,
+                Some(s) => parse_signal_report(&s)
+                    .map_err(|_| decode_error("session_events", "signal_report"))?,
                 None => None,
             };
-            let staying =
-                StayingStatus::try_from(p.staying.as_str()).map_err(|_| decode_error("staying"))?;
+            let staying = StayingStatus::try_from(p.staying.as_str())
+                .map_err(|_| decode_error("session_events", "staying"))?;
             let precedence = Precedence::try_from(p.precedence.as_str())
-                .map_err(|_| decode_error("precedence"))?;
-            let traffic = parse_traffic_count(p.traffic).map_err(|_| decode_error("traffic"))?;
+                .map_err(|_| decode_error("session_events", "precedence"))?;
+            let traffic = parse_traffic_count(p.traffic)
+                .map_err(|_| decode_error("session_events", "traffic"))?;
             let notes = match p.notes {
-                Some(s) => parse_note(&s).map_err(|_| decode_error("notes"))?,
+                Some(s) => parse_note(&s).map_err(|_| decode_error("session_events", "notes"))?,
                 None => None,
             };
             // The SAME shared guard, on the SAME read path. An absent
             // key is the historical case and decodes to None.
             let public_note = match p.public_note {
-                Some(s) => parse_note(&s).map_err(|_| decode_error("public_note"))?,
+                Some(s) => {
+                    parse_note(&s).map_err(|_| decode_error("session_events", "public_note"))?
+                }
                 None => None,
             };
             Ok(SessionEventBody::CheckinUpdated {
@@ -884,44 +989,109 @@ fn body_from(kind: &str, payload: serde_json::Value) -> Result<SessionEventBody,
                 via: p.via.as_ref().map(via_from_stored),
                 // Mirrors the `checkin.added` re-validation above.
                 relayed_by: match p.relayed_by {
-                    Some(ref call) => {
-                        Some(parse_callsign(call).map_err(|_| decode_error("relayed_by"))?)
-                    }
+                    Some(ref call) => Some(
+                        parse_callsign(call)
+                            .map_err(|_| decode_error("session_events", "relayed_by"))?,
+                    ),
                     None => None,
                 },
             })
         }
         "checkin.removed" => {
-            let p: CheckinRemovedPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
+            let p: CheckinRemovedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
             Ok(SessionEventBody::CheckinRemoved {
                 check_in_id: p.check_in_id,
             })
         }
+        "checkin.enriched" => {
+            let p: CheckinEnrichedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
+            // The same re-validation the `checkin.updated` arm does: the stored
+            // strings were validated at write time, and the read trusts nothing.
+            let name = match p.name {
+                Some(s) => parse_name(&s).map_err(|_| decode_error("session_events", "name"))?,
+                None => None,
+            };
+            let location = match p.location {
+                Some(s) => {
+                    parse_location(&s).map_err(|_| decode_error("session_events", "location"))?
+                }
+                None => None,
+            };
+            let grid = match p.grid {
+                Some(s) => {
+                    Some(parse_grid(&s).map_err(|_| decode_error("session_events", "grid"))?)
+                }
+                None => None,
+            };
+            let source = EnrichmentSource::try_from(p.source.as_str())
+                .map_err(|_| decode_error("session_events", "source"))?;
+            Ok(SessionEventBody::CheckinEnriched {
+                check_in_id: p.check_in_id,
+                name,
+                location,
+                grid,
+                source,
+            })
+        }
         "roster.reordered" => {
-            let p: RosterReorderedPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
+            let p: RosterReorderedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
             Ok(SessionEventBody::RosterReordered { order: p.order })
         }
+        "roster.arranged" => {
+            let p: RosterArrangedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
+            Ok(SessionEventBody::RosterArranged {
+                order: p.order,
+                arranged: p.arranged,
+            })
+        }
         "station.worked-set" => {
-            let p: StationWorkedSetPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
+            let p: StationWorkedSetPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
             Ok(SessionEventBody::StationWorkedSet {
                 check_in_id: p.check_in_id,
             })
         }
+        "station.outcome-set" => {
+            let p: StationOutcomeSetPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
+            // STRICT, unlike `roster.order-mode-set`: an outcome is roll-call
+            // data, so degrading an unreadable one would record a false fact
+            // about who was worked. A pair the encoder never writes is refused.
+            let outcome = outcome_from_wire(&p.outcome, p.attempts)
+                .ok_or_else(|| decode_error("session_events", "payload"))?;
+            Ok(SessionEventBody::StationOutcomeSet {
+                check_in_id: p.check_in_id,
+                outcome,
+            })
+        }
+        "cursor.moved" => {
+            let p: CursorMovedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
+            Ok(SessionEventBody::CursorMoved {
+                check_in_id: p.check_in_id,
+            })
+        }
+        "round.started" => {
+            let p: RoundStartedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
+            Ok(SessionEventBody::RoundStarted { round: p.round })
+        }
         "session.note-set" => {
-            let p: SessionNoteSetPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
+            let p: SessionNoteSetPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
             let note = match p.note {
-                Some(s) => parse_note(&s).map_err(|_| decode_error("note"))?,
+                Some(s) => parse_note(&s).map_err(|_| decode_error("session_events", "note"))?,
                 None => None,
             };
             Ok(SessionEventBody::SessionNoteSet { note })
         }
         "roster.order-mode-set" => {
-            let p: RosterOrderModeSetPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
+            let p: RosterOrderModeSetPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
             // Deliberately TOLERANT where the other enum-bearing kinds are
             // strict: the mode is inert display intent, so an absent or
             // out-of-vocabulary token degrades to the legacy default rather than
@@ -938,20 +1108,26 @@ fn body_from(kind: &str, payload: serde_json::Value) -> Result<SessionEventBody,
         "ncs.stalled" => Ok(SessionEventBody::NcsStalled),
         "ncs.resumed" => Ok(SessionEventBody::NcsResumed),
         "control.handed-off" => {
-            let p: ControlHandedOffPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
+            let p: ControlHandedOffPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
             Ok(SessionEventBody::ControlHandedOff {
                 new_ncs_account_id: p.new_ncs_account_id,
+                new_ncs_callsign: p
+                    .new_ncs_callsign
+                    .as_deref()
+                    .map(parse_callsign)
+                    .transpose()
+                    .map_err(|_| decode_error("session_events", "new_ncs_callsign"))?,
             })
         }
         "station.blocked" => {
-            let p: StationBlockedPayload =
-                serde_json::from_value(payload).map_err(|_| decode_error("payload"))?;
+            let p: StationBlockedPayload = serde_json::from_value(payload)
+                .map_err(|_| decode_error("session_events", "payload"))?;
             Ok(SessionEventBody::StationBlocked {
                 account_id: p.account_id,
             })
         }
-        _ => Err(decode_error("kind")),
+        _ => Err(decode_error("session_events", "kind")),
     }
 }
 
@@ -1006,7 +1182,7 @@ pub(crate) async fn append_in_tx(
     // errors on overflow rather than wrapping), so this is always in-range —
     // but a checked conversion states that invariant instead of leaning on an
     // unchecked `as` cast at the seq/u64 boundary.
-    let seq = u64::try_from(seq).map_err(|_| decode_error("last_seq"))?;
+    let seq = u64::try_from(seq).map_err(|_| decode_error("session_events", "last_seq"))?;
 
     Ok(SessionEvent {
         seq,
@@ -1042,7 +1218,7 @@ pub(crate) async fn events_since_in_tx(
 
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
-        let seq = u64::try_from(row.seq).map_err(|_| decode_error("seq"))?;
+        let seq = u64::try_from(row.seq).map_err(|_| decode_error("session_events", "seq"))?;
         let body = body_from(&row.kind, row.payload)?;
         events.push(SessionEvent {
             seq,
@@ -1090,7 +1266,8 @@ impl SessionEventLog {
         // bigint-backed and never exceeds i64::MAX) — reject it explicitly
         // rather than letting an unchecked `as i64` cast wrap negative and
         // silently widen the query to "all events".
-        let since_i64 = i64::try_from(since).map_err(|_| decode_error("since"))?;
+        let since_i64 =
+            i64::try_from(since).map_err(|_| decode_error("session_events", "since"))?;
 
         let rows = sqlx::query!(
             "SELECT seq, kind, payload, actor, created_at
@@ -1105,7 +1282,7 @@ impl SessionEventLog {
 
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
-            let seq = u64::try_from(row.seq).map_err(|_| decode_error("seq"))?;
+            let seq = u64::try_from(row.seq).map_err(|_| decode_error("session_events", "seq"))?;
             let body = body_from(&row.kind, row.payload)?;
             events.push(SessionEvent {
                 seq,
@@ -1198,7 +1375,7 @@ impl SessionEventLog {
 
         let mut out = Vec::new();
         for row in rows {
-            let seq = u64::try_from(row.seq).map_err(|_| decode_error("seq"))?;
+            let seq = u64::try_from(row.seq).map_err(|_| decode_error("session_events", "seq"))?;
             let body = body_from(&row.kind, row.payload)?;
             // `via` joins the fields this export carries. It is the
             // surface that already tells the truth about rows the profile widget
@@ -1228,10 +1405,13 @@ impl SessionEventLog {
                 // than editorial. This read returns `source = 'self'` rows only
                 // (the discard below), and the participant self add path 403s on
                 // the mere PRESENCE of a `relayedBy` — so no row this query can
-                // return has one. A future story that makes relay settable on
-                // the self path, or that drops the `source` filter, invalidates
+                // return has one. A change that makes relay settable on the
+                // self path, or that drops the `source` filter, invalidates
                 // this reasoning and not merely its conclusion.
                 relayed_by: _,
+                // NEVER carried, for the same structural reason: it is stored
+                // for staff adds only, and these rows are self adds.
+                added_by_callsign: _,
                 check_in_id: _,
                 grid: _,
                 client_event_id: _,
@@ -1395,7 +1575,7 @@ impl SessionEventLog {
 
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
-            let seq = u64::try_from(row.seq).map_err(|_| decode_error("seq"))?;
+            let seq = u64::try_from(row.seq).map_err(|_| decode_error("session_events", "seq"))?;
             let body = body_from("checkin.added", row.payload)?;
             // The `..` that hid `via` from this read is opened.
             // EXHAUSTIVE `_`-bound destructure, no `..` rest pattern, for the
@@ -1414,6 +1594,8 @@ impl SessionEventLog {
                 // `payload->>'source' = 'self'` in SQL, and the self add path
                 // 403s a present `relayedBy`, so no row here can hold one.
                 relayed_by: _,
+                // Stored for staff adds only; these rows are self adds.
+                added_by_callsign: _,
                 check_in_id: _,
                 signal_report: _,
                 staying: _,
@@ -1474,10 +1656,39 @@ impl SessionEventLog {
     }
 }
 
+impl SessionEventStore for SessionEventLog {
+    fn events_since(&self, session_id: Uuid, since: u64) -> StorageFuture<'_, Vec<SessionEvent>> {
+        Box::pin(async move {
+            self.events_since(session_id, since)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn self_check_ins(&self, account_id: Uuid) -> StorageFuture<'_, Vec<SelfCheckIn>> {
+        Box::pin(async move { self.self_check_ins(account_id).await.map_err(storage_error) })
+    }
+
+    fn self_check_ins_page(
+        &self,
+        account_id: Uuid,
+        limit: usize,
+        cursor: Option<PageCursor>,
+    ) -> StorageFuture<'_, Page<SelfCheckInEntry>> {
+        Box::pin(async move {
+            self.self_check_ins_page(account_id, limit, cursor)
+                .await
+                .map_err(storage_error)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netroll_domain::check_in::{parse_location, parse_name, parse_signal_report};
+    use netroll_domain::check_in::{
+        EnrichmentSource, parse_location, parse_name, parse_signal_report,
+    };
     use netroll_domain::net::wire::UNRESOLVABLE_VIA_LABEL;
     use netroll_domain::profile::parse_grid;
 
@@ -1532,6 +1743,7 @@ mod tests {
             source: CheckInSource::Staff,
             via: None,
             relayed_by: None,
+            added_by_callsign: None,
         };
         let payload = to_payload(&with_identity);
         assert_eq!(payload["name"], "Maria");
@@ -1554,6 +1766,7 @@ mod tests {
             source: CheckInSource::Staff,
             via: None,
             relayed_by: None,
+            added_by_callsign: None,
         };
         let p = to_payload(&callsign_only);
         assert!(p.as_object().expect("obj").get("name").is_none());
@@ -1591,6 +1804,7 @@ mod tests {
             source: CheckInSource::Staff,
             via: None,
             relayed_by: None,
+            added_by_callsign: None,
         };
         let payload = to_payload(&with_grid);
         assert_eq!(payload["grid"], "FN31pr");
@@ -1612,12 +1826,58 @@ mod tests {
             source: CheckInSource::Staff,
             via: None,
             relayed_by: None,
+            added_by_callsign: None,
         };
         let p = to_payload(&without_grid);
         assert!(
             p.as_object().expect("obj").get("grid").is_none(),
             "an absent grid is OMITTED, never null: {p}"
         );
+    }
+
+    #[test]
+    fn checkin_added_logger_callsign_round_trips_is_omitted_when_absent_and_is_reparsed() {
+        let logged = SessionEventBody::CheckinAdded {
+            check_in_id: Uuid::from_u128(92),
+            callsign: call("W1AW"),
+            client_event_id: None,
+            signal_report: None,
+            staying: StayingStatus::InAndOut,
+            name: None,
+            location: None,
+            grid: None,
+            source: CheckInSource::Staff,
+            via: None,
+            relayed_by: None,
+            added_by_callsign: Some(call("K1LOG")),
+        };
+        let payload = to_payload(&logged);
+        assert_eq!(payload["addedByCallsign"], "K1LOG");
+        assert_eq!(
+            body_from("checkin.added", payload.clone()).expect("decodes"),
+            logged
+        );
+
+        // Absent: no key at all, so an older or self add keeps its stored bytes.
+        let mut unlogged = payload.clone();
+        unlogged
+            .as_object_mut()
+            .expect("obj")
+            .remove("addedByCallsign");
+        let decoded = body_from("checkin.added", unlogged.clone()).expect("decodes");
+        assert!(matches!(
+            decoded,
+            SessionEventBody::CheckinAdded {
+                added_by_callsign: None,
+                ..
+            }
+        ));
+        assert_eq!(to_payload(&decoded), unlogged);
+
+        // A stored value that fails the callsign grammar is refused, not trusted.
+        let mut corrupt = payload;
+        corrupt["addedByCallsign"] = serde_json::json!("not a call");
+        assert!(body_from("checkin.added", corrupt).is_err());
     }
 
     #[test]
@@ -1755,6 +2015,7 @@ mod tests {
             source: CheckInSource::SelfService,
             via: None,
             relayed_by: None,
+            added_by_callsign: None,
         };
         let payload = to_payload(&self_added);
         assert_eq!(payload["source"], "self");
@@ -1782,6 +2043,7 @@ mod tests {
         // (owner) payload carries the new active NCS's account id.
         let new_ncs = Uuid::from_u128(88);
         let body = SessionEventBody::ControlHandedOff {
+            new_ncs_callsign: None,
             new_ncs_account_id: new_ncs,
         };
         let payload = to_payload(&body);
@@ -1791,6 +2053,63 @@ mod tests {
             body_from("control.handed-off", payload).expect("decodes"),
             body
         );
+    }
+
+    #[test]
+    fn the_stored_ncs_callsigns_round_trip_are_omitted_when_absent_and_are_reparsed() {
+        let started = SessionEventBody::SessionStarted {
+            definition_id: Uuid::from_u128(7),
+            definition_version: 3,
+            ncs_callsign: Some(call("W1AW")),
+        };
+        let handed = SessionEventBody::ControlHandedOff {
+            new_ncs_account_id: Uuid::from_u128(88),
+            new_ncs_callsign: Some(call("K0NEW")),
+        };
+        let started_payload = to_payload(&started);
+        assert_eq!(started_payload["ncsCallsign"], "W1AW");
+        assert_eq!(
+            body_from("session.started", started_payload.clone()).expect("decodes"),
+            started
+        );
+        let handed_payload = to_payload(&handed);
+        assert_eq!(handed_payload["newNcsCallsign"], "K0NEW");
+        assert_eq!(
+            body_from("control.handed-off", handed_payload.clone()).expect("decodes"),
+            handed
+        );
+
+        // Absent: no key, so an event written before the field keeps its bytes and decodes to None.
+        for (kind, payload, key) in [
+            ("session.started", started_payload.clone(), "ncsCallsign"),
+            (
+                "control.handed-off",
+                handed_payload.clone(),
+                "newNcsCallsign",
+            ),
+        ] {
+            let mut older = payload;
+            older.as_object_mut().expect("obj").remove(key);
+            let decoded = body_from(kind, older.clone()).expect("decodes");
+            assert_eq!(to_payload(&decoded), older, "{kind}");
+            match decoded {
+                SessionEventBody::SessionStarted { ncs_callsign, .. } => {
+                    assert_eq!(ncs_callsign, None)
+                }
+                SessionEventBody::ControlHandedOff {
+                    new_ncs_callsign, ..
+                } => assert_eq!(new_ncs_callsign, None),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // A stored value that fails the callsign grammar is refused, not trusted.
+        let mut corrupt = started_payload;
+        corrupt["ncsCallsign"] = serde_json::json!("not a call");
+        assert!(body_from("session.started", corrupt).is_err());
+        let mut corrupt = handed_payload;
+        corrupt["newNcsCallsign"] = serde_json::json!("not a call");
+        assert!(body_from("control.handed-off", corrupt).is_err());
     }
 
     #[test]
@@ -1818,6 +2137,145 @@ mod tests {
             assert_eq!(payload, serde_json::json!({}));
             assert_eq!(body_from(body.kind(), payload).expect("decodes"), body);
         }
+    }
+
+    fn enriched(
+        name: Option<&str>,
+        location: Option<&str>,
+        grid: Option<&str>,
+        source: EnrichmentSource,
+    ) -> SessionEventBody {
+        SessionEventBody::CheckinEnriched {
+            check_in_id: Uuid::from_u128(9),
+            name: name.and_then(|n| parse_name(n).expect("valid")),
+            location: location.and_then(|l| parse_location(l).expect("valid")),
+            grid: grid.map(|g| parse_grid(g).expect("valid")),
+            source,
+        }
+    }
+
+    #[test]
+    fn checkin_enriched_payload_round_trips_with_every_optional_present() {
+        let body = enriched(
+            Some("Fred Lloyd"),
+            Some("Scottsdale, AZ"),
+            Some("DM32af"),
+            EnrichmentSource::Qrz,
+        );
+        let payload = to_payload(&body);
+        assert_eq!(payload["checkInId"], Uuid::from_u128(9).to_string());
+        assert_eq!(payload["name"], "Fred Lloyd");
+        assert_eq!(payload["location"], "Scottsdale, AZ");
+        assert_eq!(payload["grid"], "DM32af");
+        assert_eq!(payload["source"], "qrz");
+        assert_eq!(payload.as_object().expect("obj").len(), 5);
+        assert_eq!(
+            body_from("checkin.enriched", payload).expect("decodes"),
+            body
+        );
+    }
+
+    #[test]
+    fn checkin_enriched_omits_each_absent_optional_rather_than_writing_null() {
+        let body = enriched(None, Some("Lowell, MA"), None, EnrichmentSource::Hamcall);
+        let payload = to_payload(&body);
+        let keys = payload.as_object().expect("obj");
+        assert!(
+            keys.get("name").is_none(),
+            "absent name is omitted: {payload}"
+        );
+        assert!(
+            keys.get("grid").is_none(),
+            "absent grid is omitted: {payload}"
+        );
+        assert_eq!(keys.len(), 3, "checkInId, location, source: {payload}");
+        assert_eq!(payload["source"], "hamcall");
+        assert_eq!(
+            body_from("checkin.enriched", payload).expect("decodes"),
+            body
+        );
+    }
+
+    #[test]
+    fn checkin_enriched_with_no_optionals_decodes_and_folds_as_a_bare_bump() {
+        // An old-shaped or fill-less row: decodes to a body with nothing to
+        // fill, which the fold applies as a version bump alone.
+        let payload = serde_json::json!({
+            "checkInId": Uuid::from_u128(9).to_string(),
+            "source": "profile",
+        });
+        let decoded = body_from("checkin.enriched", payload).expect("decodes");
+        assert_eq!(
+            decoded,
+            enriched(None, None, None, EnrichmentSource::Profile)
+        );
+        let add = SessionEvent {
+            seq: 1,
+            actor_id: None,
+            at: 1,
+            body: SessionEventBody::CheckinAdded {
+                check_in_id: Uuid::from_u128(9),
+                callsign: call("W1AW"),
+                client_event_id: None,
+                signal_report: None,
+                staying: StayingStatus::InAndOut,
+                name: None,
+                location: None,
+                grid: None,
+                source: CheckInSource::Staff,
+                via: None,
+                relayed_by: None,
+                added_by_callsign: None,
+            },
+        };
+        let bump = SessionEvent {
+            seq: 2,
+            actor_id: None,
+            at: 2,
+            body: decoded,
+        };
+        let state = netroll_domain::fold::replay(&[add, bump], 0);
+        assert_eq!(state.roster[0].version, 2);
+        assert_eq!(state.roster[0].name, None);
+    }
+
+    #[test]
+    fn checkin_enriched_refuses_a_name_a_grid_or_a_source_that_fails_its_grammar() {
+        // Each refusal names the field, as the `checkin.updated` arm's do.
+        let base = |extra: serde_json::Value| {
+            let mut payload = serde_json::json!({
+                "checkInId": Uuid::from_u128(9).to_string(),
+                "source": "qrz",
+            });
+            for (k, v) in extra.as_object().expect("obj") {
+                payload[k] = v.clone();
+            }
+            payload
+        };
+        let bad_name = body_from(
+            "checkin.enriched",
+            base(serde_json::json!({ "name": "a\u{0007}bell" })),
+        )
+        .expect_err("a control character fails parse_name");
+        assert!(bad_name.to_string().contains("name"), "{bad_name}");
+        let bad_grid = body_from(
+            "checkin.enriched",
+            base(serde_json::json!({ "grid": "FN3" })),
+        )
+        .expect_err("a three-character grid fails parse_grid");
+        assert!(bad_grid.to_string().contains("grid"), "{bad_grid}");
+        let bad_source = body_from(
+            "checkin.enriched",
+            base(serde_json::json!({ "source": "QRZ" })),
+        )
+        .expect_err("a case-folded source token is refused");
+        assert!(bad_source.to_string().contains("source"), "{bad_source}");
+        let no_source = body_from(
+            "checkin.enriched",
+            serde_json::json!({ "checkInId": Uuid::from_u128(9).to_string() }),
+        )
+        .expect_err("source is required: the kind is new, no row predates it");
+        assert!(no_source.to_string().contains("payload"), "{no_source}");
     }
 
     #[test]
@@ -2160,6 +2618,7 @@ mod tests {
             source: CheckInSource::SelfService,
             via: Some(Via::Unlisted("Bob's hotspot".to_owned())),
             relayed_by: None,
+            added_by_callsign: None,
         };
         let payload = to_payload(&body);
         // The stored shape is UNCHANGED by the tolerant read type: a bare
@@ -2209,6 +2668,211 @@ mod tests {
             body_from("station.worked-set", payload).expect("decodes"),
             clear
         );
+    }
+
+    #[test]
+    fn station_outcome_set_payload_round_trips_every_outcome_with_attempts_always_present() {
+        let id = Uuid::from_u128(42);
+        for (outcome, token, attempts) in [
+            (Some(StationOutcome::Worked), "worked", 0),
+            (
+                Some(StationOutcome::NoAnswer { attempts: 1 }),
+                "no-answer",
+                1,
+            ),
+            (
+                Some(StationOutcome::NoAnswer { attempts: 7 }),
+                "no-answer",
+                7,
+            ),
+            (None, "none", 0),
+        ] {
+            let body = SessionEventBody::StationOutcomeSet {
+                check_in_id: id,
+                outcome,
+            };
+            let payload = to_payload(&body);
+            assert_eq!(
+                payload,
+                serde_json::json!({ "checkInId": id, "outcome": token, "attempts": attempts })
+            );
+            assert_eq!(
+                body_from("station.outcome-set", payload).expect("decodes"),
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn station_outcome_set_refuses_a_shape_that_would_record_a_false_outcome() {
+        let id = Uuid::from_u128(42);
+        let decodes = |outcome: serde_json::Value, attempts: serde_json::Value| {
+            body_from(
+                "station.outcome-set",
+                serde_json::json!({ "checkInId": id, "outcome": outcome, "attempts": attempts }),
+            )
+            .is_ok()
+        };
+        assert!(
+            decodes("no-answer".into(), 2.into()),
+            "the control shape decodes"
+        );
+        assert!(!decodes("skipped".into(), 0.into()), "an unknown token");
+        assert!(!decodes("worked".into(), 2.into()), "worked with attempts");
+        assert!(!decodes("none".into(), 1.into()), "none with attempts");
+        assert!(
+            !decodes("no-answer".into(), 0.into()),
+            "a no-answer with no attempt"
+        );
+        assert!(
+            !decodes("no-answer".into(), 256.into()),
+            "attempts beyond u8"
+        );
+        assert!(
+            !decodes(serde_json::Value::Null, 0.into()),
+            "a null outcome"
+        );
+        assert!(
+            body_from(
+                "station.outcome-set",
+                serde_json::json!({ "checkInId": id, "outcome": "worked" })
+            )
+            .is_err(),
+            "attempts absent"
+        );
+    }
+
+    #[test]
+    fn cursor_moved_payload_round_trips_with_target_and_a_present_null() {
+        let set = SessionEventBody::CursorMoved {
+            check_in_id: Some(Uuid::from_u128(42)),
+        };
+        let payload = to_payload(&set);
+        assert_eq!(
+            payload,
+            serde_json::json!({ "checkInId": Uuid::from_u128(42) })
+        );
+        assert_eq!(body_from("cursor.moved", payload).expect("decodes"), set);
+
+        let clear = SessionEventBody::CursorMoved { check_in_id: None };
+        let payload = to_payload(&clear);
+        assert_eq!(payload, serde_json::json!({ "checkInId": null }));
+        assert_eq!(body_from("cursor.moved", payload).expect("decodes"), clear);
+    }
+
+    #[test]
+    fn round_started_payload_round_trips_across_the_whole_range() {
+        for round in [0, 1, 2, 7, u32::MAX] {
+            let body = SessionEventBody::RoundStarted { round };
+            let payload = to_payload(&body);
+            assert_eq!(payload, serde_json::json!({ "round": round }));
+            assert_eq!(body_from("round.started", payload).expect("decodes"), body);
+        }
+    }
+
+    #[test]
+    fn round_started_refuses_a_payload_that_is_not_a_u32_round() {
+        for (payload, what) in [
+            (serde_json::json!({}), "round absent"),
+            (serde_json::json!({ "round": "2" }), "a string"),
+            (serde_json::json!({ "round": -1 }), "a negative"),
+            (
+                serde_json::json!({ "round": 4_294_967_296_u64 }),
+                "beyond u32",
+            ),
+            (serde_json::json!({ "round": 2.5 }), "a fraction"),
+        ] {
+            assert!(body_from("round.started", payload).is_err(), "{what}");
+        }
+    }
+
+    // Folds `bodies` at the next seqs, as the repository appends a plan.
+    fn fold_bodies(
+        state: netroll_domain::fold::SessionState,
+        bodies: Vec<SessionEventBody>,
+    ) -> netroll_domain::fold::SessionState {
+        bodies.into_iter().fold(state, |s, body| {
+            let seq = s.last_seq + 1;
+            netroll_domain::fold::fold(
+                s,
+                &SessionEvent {
+                    seq,
+                    actor_id: None,
+                    at: seq,
+                    body,
+                },
+            )
+        })
+    }
+
+    #[test]
+    fn every_body_a_roll_call_plan_returns_survives_the_stored_codec() {
+        use netroll_domain::fold::SessionState;
+        use netroll_domain::roll_call::{Advance, AdvanceOutcome, Back, RollCallCommand, plan};
+
+        let station = |n: u128| SessionEventBody::CheckinAdded {
+            check_in_id: Uuid::from_u128(n),
+            callsign: call("W1AW"),
+            client_event_id: None,
+            signal_report: None,
+            staying: StayingStatus::InAndOut,
+            name: None,
+            location: None,
+            grid: None,
+            source: CheckInSource::Staff,
+            via: None,
+            relayed_by: None,
+            added_by_callsign: None,
+        };
+        let cursor = |n: Option<u128>| SessionEventBody::CursorMoved {
+            check_in_id: n.map(Uuid::from_u128),
+        };
+        let at = |n: u128, attempts: u8| SessionEventBody::StationOutcomeSet {
+            check_in_id: Uuid::from_u128(n),
+            outcome: Some(StationOutcome::NoAnswer { attempts }),
+        };
+        let working_one = fold_bodies(
+            SessionState::default(),
+            vec![station(1), station(2), at(2, 255), cursor(Some(1))],
+        );
+        let working_two = fold_bodies(working_one.clone(), vec![cursor(Some(2))]);
+        let idle = fold_bodies(working_one.clone(), vec![cursor(None)]);
+        let advance = |outcome, from: u128, to: Option<u128>| {
+            RollCallCommand::Advance(
+                Advance::new(
+                    outcome,
+                    Some(Uuid::from_u128(from)),
+                    to.map(Uuid::from_u128),
+                )
+                .expect("valid"),
+            )
+        };
+        let back = |restore| {
+            RollCallCommand::Back(Back {
+                to: Uuid::from_u128(1),
+                restore,
+            })
+        };
+
+        let plans = [
+            (&working_one, advance(AdvanceOutcome::NoAnswer, 1, Some(2))),
+            (&working_two, advance(AdvanceOutcome::NoAnswer, 2, None)),
+            (&working_one, advance(AdvanceOutcome::Worked, 1, None)),
+            (&working_two, back(None)),
+            (&working_two, back(Some(StationOutcome::Worked))),
+            (
+                &working_two,
+                back(Some(StationOutcome::NoAnswer { attempts: 3 })),
+            ),
+            (&idle, RollCallCommand::StartRound),
+        ];
+        for (state, command) in plans {
+            for body in plan(state, state.roll_seq, &command).expect("applies") {
+                let decoded = body_from(body.kind(), to_payload(&body))
+                    .unwrap_or_else(|e| panic!("{command:?} minted {body:?}, unreadable: {e}"));
+                assert_eq!(decoded, body);
+            }
+        }
     }
 
     #[test]
@@ -2289,6 +2953,44 @@ mod tests {
         assert_eq!(decoded, body);
     }
 
+    #[test]
+    fn roster_arranged_payload_round_trips_the_order_and_who_chose_it() {
+        for (order, arranged) in [
+            (vec![Uuid::from_u128(3), Uuid::from_u128(1)], true),
+            (vec![Uuid::from_u128(1), Uuid::from_u128(3)], false),
+            (vec![], true),
+        ] {
+            let body = SessionEventBody::RosterArranged {
+                order: order.clone(),
+                arranged,
+            };
+            let payload = to_payload(&body);
+            assert_eq!(
+                payload,
+                serde_json::json!({ "order": order, "arranged": arranged })
+            );
+            assert_eq!(
+                body_from("roster.arranged", payload).expect("decodes"),
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn roster_arranged_refuses_a_row_missing_either_member() {
+        // A new kind has no legacy rows to tolerate, so absence is corruption.
+        for payload in [
+            serde_json::json!({ "order": [] }),
+            serde_json::json!({ "arranged": true }),
+            serde_json::json!({ "order": [], "arranged": null }),
+        ] {
+            assert!(
+                body_from("roster.arranged", payload.clone()).is_err(),
+                "{payload}"
+            );
+        }
+    }
+
     // --- The as-at overlay the two history reads share -----------
 
     fn stored_hf(id: Uuid, planned_hz: i64) -> serde_json::Value {
@@ -2358,3 +3060,6 @@ mod tests {
         assert!(frequency_moves_of(Some(serde_json::json!({ "seq": 3 }))).is_empty());
     }
 }
+
+#[cfg(test)]
+mod fold_golden_corpus;

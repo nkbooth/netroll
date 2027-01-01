@@ -17,7 +17,7 @@
 # one. `RawQuery`/`RawForm` hand back the unparsed string and cannot reject at
 # all, which is a different way to leave the contract.
 #
-# The only escape hatches are in `http/mod.rs`, THREE of them behind one denied
+# The only escape hatches are in `http/extract.rs`, THREE of them behind one denied
 # import: the shared `use` of the raw extractor,
 # and the impl of each wrapper — `AppQuery` (lenient) and `AppStrictQuery`
 # (filtered reads refuse an unrecognised key). All three use `#[expect(...)]`

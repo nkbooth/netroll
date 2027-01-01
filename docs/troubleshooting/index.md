@@ -23,7 +23,7 @@ Problems grouped by what you're looking at when they happen.
 |--------------|-----------|
 | No magic-link email | [Signing in](signing-in.md) |
 | "Reconnecting — catching up…" | [Live sessions](live-sessions.md) |
-| "Lost the server — showing last known roster" | [Live sessions](live-sessions.md) |
+| "Lost the server. Showing the last known roster." | [Live sessions](live-sessions.md) |
 | The net is paused and the roster is frozen | [Live sessions](live-sessions.md) |
 | A row says someone else is editing | [Live sessions](live-sessions.md) |
 | The container exits immediately on start | [Self-hosting](self-hosting.md) |

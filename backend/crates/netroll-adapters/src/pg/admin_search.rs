@@ -6,27 +6,13 @@
 //! match EXACTLY (a targeting tool, not a harvesting sweep). Capped per type;
 //! touches no per-user secret — QRZ credentials stay envelope-encrypted here.
 
+use netroll_domain::ports::moderation::{AdminSearchStore, SearchHit};
+use netroll_domain::ports::storage::StorageFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::fault::storage_error;
 use super::{like_contains, like_literal, millis_from_utc};
-
-/// One matched object, flattened to what an admin needs to identify it and
-/// pivot from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchHit {
-    /// The object's id — the value the audit filters and action endpoints take.
-    pub id: Uuid,
-    /// Primary human label (callsign, net title, …). May be absent when the
-    /// object has none (an account with no callsign yet).
-    pub label: Option<String>,
-    /// Secondary detail (email, lifecycle, …).
-    pub sublabel: Option<String>,
-    /// When an admin disabled this account, epoch millis. Accounts only.
-    pub disabled_at_millis: Option<u64>,
-    /// When this object was archived/deleted, epoch millis.
-    pub inactive_at_millis: Option<u64>,
-}
 
 /// Postgres reads behind the admin search.
 #[derive(Clone)]
@@ -270,5 +256,58 @@ impl AdminSearchRepo {
             )));
         }
         Ok(None)
+    }
+}
+
+impl AdminSearchStore for AdminSearchRepo {
+    fn accounts_by_prefix<'a>(
+        &'a self,
+        term: &'a str,
+        limit: i64,
+    ) -> StorageFuture<'a, Vec<SearchHit>> {
+        Box::pin(async move {
+            self.accounts_by_prefix(term, limit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn account_by_exact_email<'a>(
+        &'a self,
+        email: &'a str,
+    ) -> StorageFuture<'a, Option<SearchHit>> {
+        Box::pin(async move {
+            self.account_by_exact_email(email)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn net_definitions_by_title<'a>(
+        &'a self,
+        term: &'a str,
+        limit: i64,
+    ) -> StorageFuture<'a, Vec<SearchHit>> {
+        Box::pin(async move {
+            self.net_definitions_by_title(term, limit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn net_sessions_by_snapshot_title<'a>(
+        &'a self,
+        term: &'a str,
+        limit: i64,
+    ) -> StorageFuture<'a, Vec<SearchHit>> {
+        Box::pin(async move {
+            self.net_sessions_by_snapshot_title(term, limit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn by_id(&self, id: Uuid) -> StorageFuture<'_, Option<(&'static str, SearchHit)>> {
+        Box::pin(async move { self.by_id(id).await.map_err(storage_error) })
     }
 }

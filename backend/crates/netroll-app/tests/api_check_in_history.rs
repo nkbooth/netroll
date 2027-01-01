@@ -1,29 +1,28 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for the profile check-in-history widget: real router,
-//! real Postgres (testcontainers).
+//! real Postgres (a database of its own).
 //!
 //! The endpoint returns ONLY the caller's own SELF check-ins; a staff-entered
 //! add of the caller's callsign belongs to nobody's history. Asserts behaviour.
 
-use std::sync::{Arc, Mutex};
+mod support;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
+use axum::http::{Request, StatusCode, header};
+use netroll_adapters::pg::net_definitions::NetDefinitionRepo;
+use netroll_adapters::pg::net_sessions::NetSessionRepo;
 use netroll_domain::callsign::parse_callsign;
 use netroll_domain::check_in::{CheckInSource, StayingStatus};
 use netroll_domain::net::validation::{
     NetDefinitionFields, RawNetDefinition, parse_net_definition_fields,
 };
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
-use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use netroll_domain::ports::live::NewCheckIn;
+use serde_json::Value;
+use support::accounts::sign_in_with_id;
+use support::app::{TestApp, test_app};
+use support::http::send_raw;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -61,166 +60,16 @@ const FORBIDDEN_ITEM_FIELDS: [&str; 10] = [
     "email",
 ];
 
-#[derive(Default)]
-struct CapturingMailer {
-    magic_links: Mutex<Vec<String>>,
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        _to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.magic_links.lock().expect("lock").push(link.to_owned());
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        _to: &'a str,
-        _link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move { Ok(()) })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        _to: &'a str,
-        _new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move { Ok(()) })
-    }
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.magic_links
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("a magic link was sent")
-            .clone()
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    _pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
 fn now_millis() -> u64 {
     1_800_000_000_000
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        _pool: pool,
-    }
 }
 
 /// Signs in `email` (magic-link → session), returning the session cookie and the
 /// account id. The history is session-gated but NOT consent-gated, so no consent
 /// step is needed — the same carve-out the export uses.
 async fn sign_in(app: &TestApp, email: &str) -> (String, Uuid) {
-    let (status, _, _) = send_raw(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let (status, headers, account) = send_raw(
-        app.router(),
-        "POST",
-        "/api/sessions",
-        Some(json!({ "token": token })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let cookie = headers
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let id = account["id"].as_str().expect("id").parse().expect("uuid");
-    (cookie, id)
-}
-
-async fn send_raw(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body")
-        .to_vec();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, headers, json)
+    let (cookie, id) = sign_in_with_id(app, email).await;
+    (cookie, id.parse().expect("uuid"))
 }
 
 /// GET returning status + `content-type` + the RAW body bytes.
@@ -292,10 +141,8 @@ fn sample_fields(title: &str) -> NetDefinitionFields {
 
 /// Starts a live session on a fresh net owned by `owner`, returning its id.
 async fn live_session(app: &TestApp, owner: Uuid, title: &str, token: &str) -> Uuid {
-    use netroll_adapters::pg::net_sessions::StartOutcome;
-    let def = app
-        .state
-        .net_definitions
+    use netroll_domain::ports::live::StartOutcome;
+    let def = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields(title),
             &sample_connections(),
@@ -305,10 +152,8 @@ async fn live_session(app: &TestApp, owner: Uuid, title: &str, token: &str) -> U
         )
         .await
         .expect("create net");
-    match app
-        .state
-        .net_sessions
-        .start(&def, Some(owner), now_millis())
+    match NetSessionRepo::new(app.pool.clone())
+        .start(&def, Some(owner), None, now_millis())
         .await
         .expect("start session")
     {
@@ -325,14 +170,12 @@ async fn cross_mode_session(
     owner: Uuid,
     title: &str,
     token: &str,
-) -> netroll_adapters::pg::net_sessions::NetSessionRow {
-    use netroll_adapters::pg::net_sessions::StartOutcome;
+) -> netroll_domain::ports::live::NetSessionRow {
     use netroll_domain::net::connection::{NetConnection, NetConnectionKind, NetConnectionSet};
     use netroll_domain::net::enums::{Band, Mode};
+    use netroll_domain::ports::live::StartOutcome;
 
-    let mut def = app
-        .state
-        .net_definitions
+    let mut def = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields(title),
             &sample_connections(),
@@ -361,10 +204,8 @@ async fn cross_mode_session(
         },
     ])
     .expect("two connections are a valid set");
-    match app
-        .state
-        .net_sessions
-        .start(&def, Some(owner), now_millis())
+    match NetSessionRepo::new(app.pool.clone())
+        .start(&def, Some(owner), None, now_millis())
         .await
         .expect("start session")
     {
@@ -382,30 +223,46 @@ async fn check_in(
     actor: Uuid,
     at_millis: u64,
 ) {
-    use netroll_adapters::pg::net_sessions::AddCheckInOutcome;
+    use netroll_domain::ports::live::AddCheckInOutcome;
     let call = parse_callsign(callsign).expect("valid callsign");
     let outcome = app
         .state
-        .net_sessions
-        .add_check_in(
-            session,
-            &call,
-            Uuid::now_v7(),
-            None,
-            None,
-            StayingStatus::InAndOut,
-            None,
-            None,
-            None,
+        .live
+        .session_writes
+        .add_check_in(NewCheckIn {
+            session_id: session,
+            callsign: &call,
+            check_in_id: Uuid::now_v7(),
+            client_event_id: None,
+            signal_report: None,
+            staying: StayingStatus::InAndOut,
+            name: None,
+            location: None,
+            grid: None,
             source,
-            None,
-            None,
-            Some(actor),
+            via: None,
+            relayed_by: None,
+            added_by_callsign: None,
+            actor_id: Some(actor),
             at_millis,
-        )
+        })
         .await
         .expect("add check-in");
     assert!(matches!(outcome, AddCheckInOutcome::Added(_)));
+}
+
+// Checks `account` out of the check-in it holds, as a participant would before
+// checking in again.
+async fn check_out(app: &TestApp, session: Uuid, account: Uuid, check_in_id: Uuid, at_millis: u64) {
+    use netroll_domain::ports::live::EditCheckInOutcome;
+    let outcome = app
+        .state
+        .live
+        .session_writes
+        .remove_check_in(session, check_in_id, 1, Some(account), at_millis)
+        .await
+        .expect("self checkout");
+    assert!(matches!(outcome, EditCheckInOutcome::Applied(_)));
 }
 
 /// The `netSessionId` values of one page, in wire order.
@@ -642,6 +499,7 @@ async fn a_staff_entered_check_in_of_my_callsign_is_not_in_my_history() {
     let (cookie_a, a) = sign_in(&app, "ncs-operator@example.com").await;
     let (cookie_b, b) = sign_in(&app, "quiet-participant@example.com").await;
     app.state
+        .identity
         .accounts
         .set_callsign(b, "N7QRP", now_millis())
         .await
@@ -920,8 +778,8 @@ async fn an_unrecognised_query_parameter_is_refused_on_the_check_in_history_read
     //
     // The `detail` assertion deliberately inverts the house rule against
     // asserting prose, on the same grounds `api_admin.rs:1169-1172` states for
-    // its own: `ProfilePage.tsx:1200-1201` renders
-    // `checkInPagingProblem.detail` VERBATIM to the user on this surface, and
+    // its own: `RecentCheckInsSection.tsx` renders
+    // `pagingProblem.detail` VERBATIM to the user on this surface, and
     // the backend always populates `detail` for `ApiError::Validation` (the
     // `ApiError::problem` mapping in `problem.rs`), so this string
     // IS the shipped user-facing copy — not an internal message a wording change
@@ -954,8 +812,8 @@ async fn the_history_reports_the_band_of_the_way_in_this_check_in_actually_used(
     // the NET: on a cross-mode net it told every EchoLink participant they had
     // been on 20m. Two check-ins on ONE session, one per way in, is the only
     // fixture that can tell the two reads apart.
-    use netroll_adapters::pg::net_sessions::AddCheckInOutcome;
     use netroll_domain::net::connection::Via;
+    use netroll_domain::ports::live::AddCheckInOutcome;
 
     let app = test_app().await;
     let (cookie, account) = sign_in(&app, "maria@example.com").await;
@@ -963,32 +821,40 @@ async fn the_history_reports_the_band_of_the_way_in_this_check_in_actually_used(
     let hf = row.definition_snapshot.connections[0].id;
     let echolink = row.definition_snapshot.connections[1].id;
 
+    let mut held: Option<Uuid> = None;
     for (call, via, at) in [
         ("W1AW", Via::Connection(hf), 1_000u64),
         ("W1AW", Via::Connection(echolink), 2_000),
     ] {
+        if let Some(previous) = held {
+            check_out(&app, row.id, account, previous, at - 500).await;
+        }
+        let check_in_id = Uuid::now_v7();
         let outcome = app
             .state
-            .net_sessions
-            .add_check_in(
-                row.id,
-                &parse_callsign(call).expect("valid callsign"),
-                Uuid::now_v7(),
-                None,
-                None,
-                StayingStatus::InAndOut,
-                None,
-                None,
-                None,
-                CheckInSource::SelfService,
-                Some(&via),
-                None,
-                Some(account),
-                at,
-            )
+            .live
+            .session_writes
+            .add_check_in(NewCheckIn {
+                session_id: row.id,
+                callsign: &parse_callsign(call).expect("valid callsign"),
+                check_in_id,
+                client_event_id: None,
+                signal_report: None,
+                staying: StayingStatus::InAndOut,
+                name: None,
+                location: None,
+                grid: None,
+                source: CheckInSource::SelfService,
+                via: Some(&via),
+                relayed_by: None,
+                added_by_callsign: None,
+                actor_id: Some(account),
+                at_millis: at,
+            })
             .await
             .expect("add check-in");
         assert!(matches!(outcome, AddCheckInOutcome::Added(_)));
+        held = Some(check_in_id);
     }
 
     let (status, _headers, body) = send_raw(
@@ -1028,8 +894,8 @@ async fn the_history_reports_the_frequency_the_station_was_worked_on_not_the_one
     // never-moving fixture is green under the frozen, the live AND the correct
     // implementation. Both rows once read the snapshot's planned frequency;
     // each now reads the frequency in force at its own seq.
-    use netroll_adapters::pg::net_sessions::{AddCheckInOutcome, ChangeFrequencyOutcome};
     use netroll_domain::net::connection::Via;
+    use netroll_domain::ports::live::{AddCheckInOutcome, ChangeFrequencyOutcome};
 
     let app = test_app().await;
     let (cookie, account) = sign_in(&app, "maria@example.com").await;
@@ -1039,33 +905,38 @@ async fn the_history_reports_the_frequency_the_station_was_worked_on_not_the_one
 
     let app_ref = &app;
     let check_in_over_hf = |at: u64| async move {
+        let check_in_id = Uuid::now_v7();
         let outcome = app_ref
             .state
-            .net_sessions
-            .add_check_in(
-                session,
-                &parse_callsign("W1AW").expect("valid callsign"),
-                Uuid::now_v7(),
-                None,
-                None,
-                StayingStatus::InAndOut,
-                None,
-                None,
-                None,
-                CheckInSource::SelfService,
-                Some(&Via::Connection(hf)),
-                None,
-                Some(account),
-                at,
-            )
+            .live
+            .session_writes
+            .add_check_in(NewCheckIn {
+                session_id: session,
+                callsign: &parse_callsign("W1AW").expect("valid callsign"),
+                check_in_id,
+                client_event_id: None,
+                signal_report: None,
+                staying: StayingStatus::InAndOut,
+                name: None,
+                location: None,
+                grid: None,
+                source: CheckInSource::SelfService,
+                via: Some(&Via::Connection(hf)),
+                relayed_by: None,
+                added_by_callsign: None,
+                actor_id: Some(account),
+                at_millis: at,
+            })
             .await
             .expect("add check-in");
         assert!(matches!(outcome, AddCheckInOutcome::Added(_)));
+        check_in_id
     };
-    check_in_over_hf(1_000).await;
+    let before = check_in_over_hf(1_000).await;
     let moved = app
         .state
-        .net_sessions
+        .live
+        .session_writes
         .change_frequency(session, hf, 14_250_000, Some(account), 1_500)
         .await
         .expect("change frequency");
@@ -1073,6 +944,7 @@ async fn the_history_reports_the_frequency_the_station_was_worked_on_not_the_one
         matches!(moved, ChangeFrequencyOutcome::Changed(_)),
         "{moved:?}"
     );
+    check_out(&app, session, account, before, 1_800).await;
     check_in_over_hf(2_000).await;
 
     let (status, _headers, body) = send_raw(

@@ -73,8 +73,8 @@ impl CorrectionField {
 
 /// One side of a [`Correction`], in the form the surface that renders it reads.
 ///
-/// Eight of the nine editable fields are already display strings by the time the
-/// fold sees them. `via` is not: it is a connection UUID, and turning one into a
+/// Nine of the ten fields a correction can name are values the fold can already
+/// render as text. `via` is not: it is a connection UUID, and turning one into a
 /// label needs the session's frozen connection SET — which the fold has never
 /// seen and cannot be handed without changing `replay`'s signature at every one
 /// of its call sites.
@@ -162,6 +162,70 @@ impl ControlState {
     }
 }
 
+/// What happened when net control called a station in the current round.
+///
+/// `None` on a [`RosterEntry`] means the station has not been called this round;
+/// there is deliberately no `None` variant here, so "no outcome" has exactly one
+/// representation. Wire form is lowercase-kebab: `worked`, `no-answer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationOutcome {
+    /// Net control worked the station.
+    Worked,
+    /// The station did not answer. `attempts` is how many times it was called
+    /// without an answer this round, computed by the command and stored as given
+    /// so replay never has to count.
+    NoAnswer {
+        /// No-answers this round; at least 1.
+        attempts: u8,
+    },
+}
+
+impl StationOutcome {
+    /// The stable lowercase-kebab wire/storage token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StationOutcome::Worked => "worked",
+            StationOutcome::NoAnswer { .. } => "no-answer",
+        }
+    }
+}
+
+/// Whether a station was worked in any round of the session: its current
+/// outcome or any earlier round's outcome is [`StationOutcome::Worked`].
+///
+/// The ONLY statement of that rule. `worked` is never stored; every surface that
+/// carries it calls this, so a later round's no-answer cannot un-work a station
+/// on one surface while another still shows it worked.
+pub fn worked_in_any_round(
+    outcome: Option<StationOutcome>,
+    outcome_history: &[(u32, StationOutcome)],
+) -> bool {
+    outcome == Some(StationOutcome::Worked)
+        || outcome_history
+            .iter()
+            .any(|(_, past)| *past == StationOutcome::Worked)
+}
+
+/// A station's outcome in each round it was called, oldest first: the earlier
+/// rounds' `outcome_history` as the fold keeps it, then `(current_round,
+/// outcome)` when the current round has an outcome.
+///
+/// The ONLY statement of that rule, so every export surface lists the same
+/// rounds. Nothing sorts the result: applied rounds strictly increase, so history
+/// never holds a round at or past the current one and the order is the fold's. A
+/// round the station was never called in contributes nothing.
+pub fn outcomes_by_round(
+    outcome: Option<StationOutcome>,
+    outcome_history: &[(u32, StationOutcome)],
+    current_round: u32,
+) -> Vec<(u32, StationOutcome)> {
+    outcome_history
+        .iter()
+        .copied()
+        .chain(outcome.map(|current| (current_round, current)))
+        .collect()
+}
+
 /// The projected ROSTER ORDERING MODE of a session — the
 /// standing operator intent the NCS toggles, folded from `roster.order-mode-set`
 /// (REPLACE, last-write-wins). Wire form is lowercase-kebab: `manual`,
@@ -169,19 +233,19 @@ impl ControlState {
 /// mode existed, and every new one, folds to that behaviour.
 ///
 /// **This value is INERT inside [`fold`]**: no arm reads it and no arm sorts on
-/// it. It records what the NCS asked for; the ORDER itself still arrives only as
-/// an explicit `roster.reordered` permutation appended at the command boundary
-/// (see [`partition_worked_last`]). That separation is what keeps replay
-/// deterministic — a recorded permutation replays identically forever, whereas a
-/// strategy re-evaluated at replay time against later precedence edits does not.
+/// it, so [`SessionState::roster`] (the base order) changes only by recorded
+/// `roster.reordered` permutations, which replay identically forever. The mode
+/// is read on the way OUT, by [`roster_view`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RosterOrderMode {
-    /// The shipped behaviour: roster order changes only when the NCS issues an
-    /// explicit reorder command. A cursor move or a new check-in leaves it alone.
+    /// The shipped behaviour: the view is the base order, which changes only
+    /// when the NCS issues an explicit reorder command. A cursor move or a new
+    /// check-in leaves it alone.
     #[default]
     Manual,
-    /// Worked stations sink below unworked ones and STAY sunk, re-applied by the
-    /// command boundary after every trigger that can break the grouping.
+    /// While the session is live, the view lists stations worked THIS round
+    /// below the rest; the base order is never rewritten, so a new round or a
+    /// cleared outcome puts a station straight back in its slot.
     WorkedSink,
 }
 
@@ -254,11 +318,12 @@ pub struct RosterEntry {
     /// `in-and-out` for a field-less event.
     pub staying: StayingStatus,
     /// The operator name. Set at `checkin.added` from the per-net roster-memory
-    /// prefill or via an edit; `None` when neither
-    /// supplied one.
+    /// prefill, via an edit, or by a late callbook answer (`checkin.enriched`)
+    /// while still empty; `None` when none supplied one.
     pub name: Option<Name>,
     /// The free-text location. Set at `checkin.added` from the roster-memory
-    /// prefill or via an edit; `None` otherwise.
+    /// prefill, via an edit, or by a late callbook answer while still empty;
+    /// `None` otherwise.
     pub location: Option<Location>,
     /// The Maidenhead grid locator. Deliberately SEPARATE from
     /// [`RosterEntry::location`]: that field is a free-text place name a human
@@ -300,17 +365,20 @@ pub struct RosterEntry {
     /// note uses. It is the first free-prose field this project renders on an
     /// unauthenticated page.
     pub public_note: Option<Note>,
-    /// Whether the working cursor has LEFT this entry. `false`
-    /// at `checkin.added`; set `true` when the cursor moves away from it.
-    /// Monotonic within a run — once worked, stays worked — until a
-    /// remove+re-add starts a fresh entry. Drives the 0.55-opacity + green-tick
-    /// treatment. The currently-working entry is NOT itself `worked`;
-    /// the cursor render takes visual precedence.
-    pub worked: bool,
+    /// This round's outcome: `None` until net control calls the station in this
+    /// round (a `round.started` resets it), then whatever the latest
+    /// `station.outcome-set` said, absolutely. A
+    /// `station.worked-set` that moves the cursor off this entry writes
+    /// [`StationOutcome::Worked`]; moving the cursor ONTO it writes nothing.
+    pub outcome: Option<StationOutcome>,
+    /// Earlier rounds' outcomes as `(round, outcome)`, oldest first, holding only
+    /// rounds in which the entry had one. Written only by `round.started`, which
+    /// moves [`Self::outcome`] here tagged with the round that ended.
+    pub outcome_history: Vec<(u32, StationOutcome)>,
     /// The fold-derived optimistic-concurrency version: `1` at
-    /// `checkin.added`, `+1` on each applied `checkin.updated`. The edit command
-    /// compares its `expectedVersion` against this (compare-and-swap); there is
-    /// NO physical `version` column.
+    /// `checkin.added`, `+1` on each applied `checkin.updated` and each applied
+    /// `checkin.enriched`. The edit command compares its `expectedVersion`
+    /// against this (compare-and-swap); there is NO physical `version` column.
     pub version: u64,
     /// WHICH way in this station arrived on — a connection in
     /// the session's frozen snapshot, named by its stable id, or the operator's
@@ -353,9 +421,20 @@ pub struct RosterEntry {
     ///
     /// `None` for every entry folded from a log written before the field existed.
     pub relayed_by: Option<Callsign>,
+    /// The logging operator's callsign for a staff check-in, captured at add;
+    /// `None` for a self check-in, a callsign-less logger, or an older add.
+    /// Owner surfaces only, like [`RosterEntry::added_by`].
+    pub added_by_callsign: Option<Callsign>,
     /// The derived per-field corrections, newest last. A pure
     /// fold projection, never carried in the event payload.
     pub corrections: Vec<Correction>,
+}
+
+impl RosterEntry {
+    /// Whether this station was worked in any round; see [`worked_in_any_round`].
+    pub fn worked(&self) -> bool {
+        worked_in_any_round(self.outcome, &self.outcome_history)
+    }
 }
 
 /// One applied `frequency.changed`, in the order the fold applied it.
@@ -478,21 +557,37 @@ pub struct SessionState {
     pub definition_id: Option<Uuid>,
     /// The definition version snapshotted at start (provenance).
     pub definition_version: Option<i32>,
-    /// The live roster in stable insertion order.
+    /// The BASE order: check-in order as changed by recorded `roster.reordered`
+    /// and `roster.arranged` permutations. Readers that show the roster go
+    /// through [`roster_view`].
     pub roster: Vec<RosterEntry>,
+    /// Whether net control chose the base order: set by `roster.arranged`
+    /// alone, `true` from an arrangement and `false` from a precedence reorder.
+    /// A `roster.reordered`, a check-in or a removal leaves it, so a newcomer
+    /// joins an arranged roster at the end without undoing the arrangement.
+    pub arranged: bool,
+    /// The order seq: the `seq` of the last `checkin.added`, `checkin.removed`,
+    /// `roster.arranged` or `roster.reordered` that changed the base order's
+    /// membership or order, 0 before any. The arrangement command's stale check
+    /// compares a caller's expected value against it. A skipped add or a removal
+    /// of an absent id changed nothing, so it moves nothing here either; a
+    /// permutation always counts, identical order included, because someone
+    /// acted.
+    pub order_seq: u64,
     /// The single working-station cursor: the `check_in_id` of
     /// the station currently being worked, or `None` when none is. Because it is
     /// ONE optional value, "at most one station worked at a time" is
-    /// a structural invariant — the fold cannot represent two. Moved only by
-    /// `station.worked-set`; cleared when the working entry is removed.
+    /// a structural invariant — the fold cannot represent two. Moved by
+    /// `station.worked-set` and `cursor.moved`; cleared when the working entry is
+    /// removed, a round starts (`round.started`), or the session closes.
     pub working_check_in_id: Option<Uuid>,
     /// The net-level note, set by `session.note-set` (REPLACE,
     /// last-write-wins). Operator-only — never crosses the public wire.
     pub net_note: Option<Note>,
     /// The standing roster ordering mode, set by
     /// `roster.order-mode-set` (REPLACE, last-write-wins). INERT here: nothing in
-    /// [`fold`] reads it, so replay order is unaffected by its value. The command
-    /// boundary reads it to decide whether to append a follow-on permutation.
+    /// [`fold`] reads it, so replay order is unaffected by its value.
+    /// [`roster_view`] reads it.
     pub roster_order_mode: RosterOrderMode,
     /// The single server-authoritative active NCS. Set to the
     /// starter at `session.started` (the starter is always a definition owner),
@@ -501,6 +596,10 @@ pub struct SessionState {
     /// NCS" — the safe/inert reading for the presence sweep). Operator id —
     /// redacted from the public summary.
     pub active_ncs_account_id: Option<Uuid>,
+    /// Net control's callsign as stored on the start or hand-off that put them
+    /// in control; it survives the close, a rename and the account's deletion.
+    /// `None` when none was stored. Owner surfaces only.
+    pub active_ncs_callsign: Option<Callsign>,
     /// The projected control status: `Active` (default) or
     /// `Stalled`. Orthogonal to `lifecycle`. Public radio data — a paused net is
     /// visibly frozen, so this DOES cross the public wire (unlike
@@ -518,11 +617,27 @@ pub struct SessionState {
     /// the account id, never the callsign. Operator/participant ids — redacted
     /// from the public projection.
     pub blocked_account_ids: Vec<Uuid>,
+    /// How many explicit rounds have started (`round.started` events applied).
+    /// Read the current round through [`Self::current_round`], never by adding
+    /// to this.
+    pub rounds_started: u32,
+    /// The roll seq: the `seq` of the last APPLIED `station.worked-set`,
+    /// `station.outcome-set`, `cursor.moved` or `round.started`, 0 before any.
+    /// The roll-call commands' stale check compares a caller's expected value
+    /// against it. An event its arm ignores (an off-roster target, an
+    /// out-of-order round) changed nothing, so it moves nothing here either.
+    pub roll_seq: u64,
     /// The highest `seq` applied — the snapshot cursor.
     pub last_seq: u64,
 }
 
 impl SessionState {
+    /// The round the roll call is in: 1 before any `round.started`, then one
+    /// more per applied start. The ONLY statement of that arithmetic.
+    pub fn current_round(&self) -> u32 {
+        self.rounds_started + 1
+    }
+
     /// The session's connection set as it stands RIGHT NOW: the frozen
     /// `snapshot` overlaid with every `frequency.changed` this fold has seen.
     ///
@@ -599,34 +714,21 @@ pub fn fold(mut state: SessionState, event: &SessionEvent) -> SessionState {
         SessionEventBody::SessionStarted {
             definition_id,
             definition_version,
+            ncs_callsign,
         } => {
-            state.lifecycle = SessionLifecycle::Live;
-            state.started_at = Some(event.at);
-            state.definition_id = Some(*definition_id);
-            state.definition_version = Some(*definition_version);
-            // The starter (always a definition owner) is the
-            // initial active NCS. Reading the envelope's actor_id here is
-            // additive — the payload is unchanged. control_state defaults Active.
-            state.active_ncs_account_id = event.actor_id;
-            state.control_state = ControlState::Active;
-            state.stalled_at = None;
+            apply_session_started(
+                &mut state,
+                event,
+                *definition_id,
+                *definition_version,
+                ncs_callsign,
+            );
         }
         SessionEventBody::FrequencyChanged {
             connection_id,
             operating_frequency_hz,
         } => {
-            state
-                .connection_frequencies
-                .insert(*connection_id, *operating_frequency_hz);
-            // The same move, kept in order, so a historical surface
-            // can ask where this connection was AS AT a check-in's seq. Pushed
-            // after the idempotency guard above, so the run is strictly
-            // increasing in seq by construction.
-            state.frequency_moves.push(FrequencyMove {
-                seq: event.seq,
-                connection_id: *connection_id,
-                operating_frequency_hz: *operating_frequency_hz,
-            });
+            apply_frequency_changed(&mut state, event, *connection_id, *operating_frequency_hz);
         }
         // EXHAUSTIVE `_`-bound destructure, no `..` rest pattern: a new field on
         // `checkin.added` must fail to compile HERE until someone decides
@@ -648,63 +750,26 @@ pub fn fold(mut state: SessionState, event: &SessionEvent) -> SessionState {
             source,
             via,
             relayed_by,
+            added_by_callsign,
             client_event_id: _,
         } => {
-            // Entity-level dedupe: skip the add if this check_in_id is already
-            // on the roster, even at a distinct advancing seq.
-            let already_present = state
-                .roster
-                .iter()
-                .any(|entry| entry.check_in_id == *check_in_id);
-            if !already_present {
-                state.roster.push(RosterEntry {
+            apply_checkin_added(
+                &mut state,
+                event,
+                &AddedCheckIn {
                     check_in_id: *check_in_id,
-                    callsign: callsign.clone(),
-                    added_at: event.at,
-                    added_by: event.actor_id,
-                    // The third envelope fact — WHEN in the log this
-                    // station arrived, so its frequency can be read as at that
-                    // moment rather than as at close.
-                    added_seq: event.seq,
-                    // The staff/self provenance set at the write
-                    // path; a historical field-less add carries Staff by default.
-                    source: *source,
-                    signal_report: signal_report.clone(),
+                    callsign,
+                    signal_report,
                     staying: *staying,
-                    // Name/location are captured at add time from the per-net
-                    // roster memory prefill; a field-less/historical
-                    // add folds them to None. Earlier they were set only
-                    // via an edit.
-                    name: name.clone(),
-                    location: location.clone(),
-                    // The grid captured at add time (quick-add, or the
-                    // profile on a self check-in); an older add folds it to None.
-                    grid: grid.clone(),
-                    // Precedence/traffic are edit-only: the
-                    // conservative Routine default, no declared traffic, at add.
-                    precedence: Precedence::default(),
-                    traffic: None,
-                    // Both notes are edit-only;
-                    // worked starts false — a fresh check-in has not yet been
-                    // worked-and-left.
-                    notes: None,
-                    public_note: None,
-                    worked: false,
-                    // The way in, captured AT ADD — unlike the eight
-                    // edit-only fields above. An older add folds to None,
-                    // which means "nobody recorded it" and not "the export
-                    // connection".
-                    via: via.clone(),
-                    // WHO passed the traffic, captured AT ADD beside
-                    // the way in — a different fact from it, never a substitute
-                    // for it. An older add folds to None, which means "not
-                    // relayed".
-                    relayed_by: relayed_by.clone(),
-                    // The CAS version starts at 1; each applied edit bumps it.
-                    version: 1,
-                    corrections: Vec::new(),
-                });
-            }
+                    name,
+                    location,
+                    grid,
+                    source: *source,
+                    via,
+                    relayed_by,
+                    added_by_callsign,
+                },
+            );
         }
         SessionEventBody::CheckinUpdated {
             check_in_id,
@@ -721,300 +786,641 @@ pub fn fold(mut state: SessionState, event: &SessionEvent) -> SessionState {
             via,
             relayed_by,
         } => {
-            // Find the roster entry by its stable id; a no-op when absent,
-            // because the fold is total and panic-free on an unknown id.
-            if let Some(entry) = state
-                .roster
-                .iter_mut()
-                .find(|entry| entry.check_in_id == *check_in_id)
-            {
-                let at = event.at;
-                // Derive a Correction for each editable field whose value CHANGED
-                // The audit annotation reconstructs identically on replay.
-                if entry.callsign != *callsign {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Callsign,
-                        from: Some(CorrectionValue::Text(entry.callsign.as_str().to_owned())),
-                        to: Some(CorrectionValue::Text(callsign.as_str().to_owned())),
-                        at,
-                    });
-                }
-                if entry.name != *name {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Name,
-                        from: entry
-                            .name
-                            .as_ref()
-                            .map(|n| CorrectionValue::Text(n.as_str().to_owned())),
-                        to: name
-                            .as_ref()
-                            .map(|n| CorrectionValue::Text(n.as_str().to_owned())),
-                        at,
-                    });
-                }
-                if entry.location != *location {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Location,
-                        from: entry
-                            .location
-                            .as_ref()
-                            .map(|l| CorrectionValue::Text(l.as_str().to_owned())),
-                        to: location
-                            .as_ref()
-                            .map(|l| CorrectionValue::Text(l.as_str().to_owned())),
-                        at,
-                    });
-                }
-                // The grid annotates BETWEEN location and
-                // signal-report, holding the documented callsign→name→location→
-                // grid→signal-report→staying→precedence→traffic order the TS
-                // reducer mirrors byte-for-byte. Comparing `Option<Grid>`
-                // directly is what keeps a historical entry (None vs None) from
-                // fabricating a correction for a field it never had.
-                if entry.grid != *grid {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Grid,
-                        from: entry
-                            .grid
-                            .as_ref()
-                            .map(|g| CorrectionValue::Text(g.as_str().to_owned())),
-                        to: grid
-                            .as_ref()
-                            .map(|g| CorrectionValue::Text(g.as_str().to_owned())),
-                        at,
-                    });
-                }
-                if entry.signal_report != *signal_report {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::SignalReport,
-                        from: entry
-                            .signal_report
-                            .as_ref()
-                            .map(|r| CorrectionValue::Text(r.as_str().to_owned())),
-                        to: signal_report
-                            .as_ref()
-                            .map(|r| CorrectionValue::Text(r.as_str().to_owned())),
-                        at,
-                    });
-                }
-                if entry.staying != *staying {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Staying,
-                        from: Some(CorrectionValue::Text(entry.staying.as_str().to_owned())),
-                        to: Some(CorrectionValue::Text(staying.as_str().to_owned())),
-                        at,
-                    });
-                }
-                // Precedence/traffic corrections are appended AFTER the existing
-                // five field checks so the derived order stays deterministic and
-                // the TS mirror matches byte-for-byte.
-                if entry.precedence != *precedence {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Precedence,
-                        from: Some(CorrectionValue::Text(entry.precedence.as_str().to_owned())),
-                        to: Some(CorrectionValue::Text(precedence.as_str().to_owned())),
-                        at,
-                    });
-                }
-                if entry.traffic != *traffic {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Traffic,
-                        from: entry
-                            .traffic
-                            .map(|t| CorrectionValue::Text(t.get().to_string())),
-                        to: traffic.map(|t| CorrectionValue::Text(t.get().to_string())),
-                        at,
-                    });
-                }
-                // `via` annotates LAST, after the eight above, so the
-                // derived order stays deterministic and the TS mirror matches
-                // byte-for-byte. `from`/`to` carry the STRUCTURED value — the
-                // fold cannot resolve a connection id to a label, and a
-                // projection that could is the only place allowed to try.
-                if entry.via != *via {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::Via,
-                        from: entry.via.clone().map(CorrectionValue::Via),
-                        to: via.clone().map(CorrectionValue::Via),
-                        at,
-                    });
-                }
-                // The relaying station annotates LAST, after `via`,
-                // for the same determinism reason. It carries `Text` and NOT a
-                // third `CorrectionValue` variant: a callsign is already the
-                // text a reader reads, which is the whole reason `Via` needed a
-                // variant of its own and this does not.
-                if entry.relayed_by != *relayed_by {
-                    entry.corrections.push(Correction {
-                        field: CorrectionField::RelayedBy,
-                        from: entry
-                            .relayed_by
-                            .as_ref()
-                            .map(|c| CorrectionValue::Text(c.as_str().to_owned())),
-                        to: relayed_by
-                            .as_ref()
-                            .map(|c| CorrectionValue::Text(c.as_str().to_owned())),
-                        at,
-                    });
-                }
-                // Last-write-wins REPLACE of the editable fields + version bump.
-                entry.callsign = callsign.clone();
-                entry.name = name.clone();
-                entry.location = location.clone();
-                entry.grid = grid.clone();
-                entry.signal_report = signal_report.clone();
-                entry.staying = *staying;
-                entry.precedence = *precedence;
-                entry.traffic = *traffic;
-                // BOTH notes are REPLACED last-write-wins with NO correction
-                // derived: a note is running
-                // round commentary, not a corrected mis-entry, so neither a
-                // `CorrectionField::Notes` nor a public-note member exists and no
-                // annotation is pushed above. They are INDEPENDENT fields —
-                // replacing one never moves the other.
-                entry.notes = notes.clone();
-                entry.public_note = public_note.clone();
-                // REPLACE like every other member of the FULL
-                // post-edit set — which is why a writer that fails to carry
-                // `via` forward WIPES it rather than leaving it alone.
-                entry.via = via.clone();
-                // REPLACE, exactly like `via` — so a writer that
-                // fails to carry the relaying station forward ERASES it. That is
-                // what projection site 8 exists to prevent.
-                entry.relayed_by = relayed_by.clone();
-                entry.version += 1;
-            }
+            apply_checkin_updated(
+                &mut state,
+                event,
+                &EditedCheckIn {
+                    check_in_id: *check_in_id,
+                    callsign,
+                    name,
+                    location,
+                    grid,
+                    signal_report,
+                    staying: *staying,
+                    precedence: *precedence,
+                    traffic: *traffic,
+                    notes,
+                    public_note,
+                    via,
+                    relayed_by,
+                },
+            );
         }
         SessionEventBody::CheckinRemoved { check_in_id } => {
-            // Tombstone: drop the row from the PROJECTED roster; the append-only
-            // log retains the full history. A no-op on an absent id.
-            state
-                .roster
-                .retain(|entry| entry.check_in_id != *check_in_id);
-            // A removed entry must not remain the phantom cursor target: clear
-            // the cursor if it pointed at the removed row.
-            if state.working_check_in_id == Some(*check_in_id) {
-                state.working_check_in_id = None;
-            }
+            apply_checkin_removed(&mut state, event, *check_in_id);
+        }
+        SessionEventBody::CheckinEnriched {
+            check_in_id,
+            name,
+            location,
+            grid,
+            // Provenance for the log and the owner wire; the roster keeps no
+            // per-field source, so the fold has nothing to do with it.
+            source: _,
+        } => {
+            apply_checkin_enriched(&mut state, *check_in_id, name, location, grid);
         }
         SessionEventBody::RosterReordered { order } => {
-            // A dumb, total projection: reorder `state.roster` so
-            // entries appear in `order`'s sequence, then append any entry NOT
-            // named in `order` in its current relative position. Unknown ids in
-            // `order` are ignored. No version bump, no corrections — a reorder is
-            // not a per-entry edit. The sort LOGIC lives at the command boundary
-            // (`order_by_precedence`), never here.
-            let mut remaining = std::mem::take(&mut state.roster);
-            let mut reordered = Vec::with_capacity(remaining.len());
-            for id in order {
-                if let Some(pos) = remaining.iter().position(|entry| entry.check_in_id == *id) {
-                    reordered.push(remaining.remove(pos));
-                }
-            }
-            reordered.append(&mut remaining);
-            state.roster = reordered;
+            apply_roster_reordered(&mut state, event, order);
+        }
+        SessionEventBody::RosterArranged { order, arranged } => {
+            apply_roster_arranged(&mut state, event, order, *arranged);
         }
         SessionEventBody::StationWorkedSet { check_in_id } => {
-            // Move the SINGLE working-cursor pointer. THIS ARM
-            // never reorders the roster, bumps a version, or derives corrections —
-            // it is a pointer move, not a permutation or a per-entry edit.
-            //
-            // That holds of the FOLD, not of the whole system: under
-            // `RosterOrderMode::WorkedSink`
-            // the COMMAND BOUNDARY appends a `roster.reordered` alongside this
-            // event in the same transaction, so the roster order DOES change when
-            // a station is marked worked. What stays true is that the change
-            // arrives as a recorded permutation, never as a sort performed here.
-            match check_in_id {
-                Some(id) => {
-                    // Only move to an id that is actually on the roster; an
-                    // off-roster/unknown id is a TOTAL no-op (the fold-tolerance
-                    // posture the reorder/edit arms use). The COMMAND boundary
-                    // rejects unknown ids — this is defense in depth.
-                    let on_roster = state.roster.iter().any(|e| e.check_in_id == *id);
-                    if on_roster {
-                        // Mark any DIFFERENT prior-working entry `worked` — the
-                        // cursor has left it. Re-setting the SAME id leaves
-                        // its `worked` false (it never left).
-                        if let Some(prev) = state.working_check_in_id
-                            && prev != *id
-                            && let Some(entry) =
-                                state.roster.iter_mut().find(|e| e.check_in_id == prev)
-                        {
-                            entry.worked = true;
-                        }
-                        state.working_check_in_id = Some(*id);
-                    }
-                }
-                None => {
-                    // Clear the cursor, marking the completed station worked.
-                    if let Some(prev) = state.working_check_in_id
-                        && let Some(entry) = state.roster.iter_mut().find(|e| e.check_in_id == prev)
-                    {
-                        entry.worked = true;
-                    }
-                    state.working_check_in_id = None;
-                }
-            }
+            apply_station_worked_set(&mut state, event, *check_in_id);
+        }
+        SessionEventBody::StationOutcomeSet {
+            check_in_id,
+            outcome,
+        } => {
+            apply_station_outcome_set(&mut state, event, *check_in_id, *outcome);
+        }
+        SessionEventBody::CursorMoved { check_in_id } => {
+            apply_cursor_moved(&mut state, event, *check_in_id);
+        }
+        SessionEventBody::RoundStarted { round } => {
+            apply_round_started(&mut state, event, *round);
         }
         SessionEventBody::SessionNoteSet { note } => {
-            // REPLACE the net-level note last-write-wins; `None`
-            // clears it. No version bump, no corrections (session-scoped).
-            state.net_note = note.clone();
+            apply_session_note_set(&mut state, note);
         }
         SessionEventBody::RosterOrderModeSet { mode } => {
-            // REPLACE the ordering mode last-write-wins, mirroring
-            // the net note. Deliberately the WHOLE arm: the fold records the
-            // intent and never acts on it, so the roster order below is still
-            // produced only by recorded `roster.reordered` permutations.
-            state.roster_order_mode = *mode;
+            apply_roster_order_mode_set(&mut state, *mode);
         }
         SessionEventBody::SessionClosed => {
-            state.lifecycle = SessionLifecycle::Closed;
-            state.closed_at = Some(event.at);
-            // A closed session accepts no further `station.worked-set`
-            // events (review finding): clear a lingering cursor
-            // the same way `CheckinRemoved` does, so "currently working"
-            // never renders as a permanent artifact on a closed roster.
-            state.working_check_in_id = None;
-            // A closed net is neither active nor stalled: reset
-            // the control axis to its inert defaults so a closed session never
-            // renders net-paused.
-            state.control_state = ControlState::Active;
-            state.stalled_at = None;
+            apply_session_closed(&mut state, event);
         }
         SessionEventBody::NcsStalled => {
-            // The active NCS's presence dropped. Move the
-            // control axis to Stalled and stamp the stall instant (the auto-close
-            // clock). The lifecycle is UNTOUCHED — a stalled session is still Live.
-            state.control_state = ControlState::Stalled;
-            state.stalled_at = Some(event.at);
+            apply_ncs_stalled(&mut state, event);
         }
         SessionEventBody::NcsResumed => {
-            // The active NCS returned before auto-close. Back
-            // to Active under the SAME active NCS; clear the stall instant.
-            state.control_state = ControlState::Active;
-            state.stalled_at = None;
+            apply_ncs_resumed(&mut state);
         }
-        SessionEventBody::ControlHandedOff { new_ncs_account_id } => {
-            // A handoff or claim moves the active NCS and
-            // always brings the net back to Active under the new controller.
-            state.active_ncs_account_id = Some(*new_ncs_account_id);
-            state.control_state = ControlState::Active;
-            state.stalled_at = None;
+        SessionEventBody::ControlHandedOff {
+            new_ncs_account_id,
+            new_ncs_callsign,
+        } => {
+            apply_control_handed_off(&mut state, *new_ncs_account_id, new_ncs_callsign);
         }
         SessionEventBody::StationBlocked { account_id } => {
-            // Append the account to the session's blocklist,
-            // deduped (append-if-absent) so re-blocking the same account keeps a
-            // single entry. Session-scoped and ephemeral — derived solely from this
-            // session's own log. No version bump, no corrections.
-            if !state.blocked_account_ids.contains(account_id) {
-                state.blocked_account_ids.push(*account_id);
-            }
+            apply_station_blocked(&mut state, *account_id);
         }
     }
     state.last_seq = event.seq;
     state
+}
+
+fn apply_session_started(
+    state: &mut SessionState,
+    event: &SessionEvent,
+    definition_id: Uuid,
+    definition_version: i32,
+    ncs_callsign: &Option<Callsign>,
+) {
+    state.lifecycle = SessionLifecycle::Live;
+    state.started_at = Some(event.at);
+    state.definition_id = Some(definition_id);
+    state.definition_version = Some(definition_version);
+    // The starter (always a definition owner) is the
+    // initial active NCS. Reading the envelope's actor_id here is
+    // additive — the payload is unchanged. control_state defaults Active.
+    state.active_ncs_account_id = event.actor_id;
+    // Stored at start; an older start has none and names nobody.
+    state.active_ncs_callsign = ncs_callsign.clone();
+    state.control_state = ControlState::Active;
+    state.stalled_at = None;
+}
+
+fn apply_frequency_changed(
+    state: &mut SessionState,
+    event: &SessionEvent,
+    connection_id: Uuid,
+    operating_frequency_hz: i64,
+) {
+    state
+        .connection_frequencies
+        .insert(connection_id, operating_frequency_hz);
+    // The same move, kept in order, so a historical surface
+    // can ask where this connection was AS AT a check-in's seq. Pushed
+    // after `fold`'s idempotency guard, so the run is strictly
+    // increasing in seq by construction.
+    state.frequency_moves.push(FrequencyMove {
+        seq: event.seq,
+        connection_id,
+        operating_frequency_hz,
+    });
+}
+
+// What a `checkin.added` puts on the roster, by name: the relaying station and the logger have one
+// type, so as positional arguments they could trade places unseen.
+struct AddedCheckIn<'a> {
+    check_in_id: Uuid,
+    callsign: &'a Callsign,
+    signal_report: &'a Option<SignalReport>,
+    staying: StayingStatus,
+    name: &'a Option<Name>,
+    location: &'a Option<Location>,
+    grid: &'a Option<Grid>,
+    source: CheckInSource,
+    via: &'a Option<Via>,
+    relayed_by: &'a Option<Callsign>,
+    added_by_callsign: &'a Option<Callsign>,
+}
+
+fn apply_checkin_added(state: &mut SessionState, event: &SessionEvent, added: &AddedCheckIn<'_>) {
+    // Entity-level dedupe: skip the add if this check_in_id is already
+    // on the roster, even at a distinct advancing seq.
+    let already_present = state
+        .roster
+        .iter()
+        .any(|entry| entry.check_in_id == added.check_in_id);
+    if !already_present {
+        state.roster.push(RosterEntry {
+            check_in_id: added.check_in_id,
+            callsign: added.callsign.clone(),
+            added_at: event.at,
+            added_by: event.actor_id,
+            // The third envelope fact — WHEN in the log this
+            // station arrived, so its frequency can be read as at that
+            // moment rather than as at close.
+            added_seq: event.seq,
+            // The staff/self provenance set at the write
+            // path; a historical field-less add carries Staff by default.
+            source: added.source,
+            signal_report: added.signal_report.clone(),
+            staying: added.staying,
+            // Name/location are captured at add time from the per-net
+            // roster memory prefill; a field-less/historical
+            // add folds them to None. Earlier they were set only
+            // via an edit.
+            name: added.name.clone(),
+            location: added.location.clone(),
+            // The grid a self check-in carries from the profile, or a
+            // staff add's body; the bar sends none, and a late callbook
+            // answer fills it through `checkin.enriched`. An older add
+            // folds it to None.
+            grid: added.grid.clone(),
+            // Precedence/traffic are edit-only: the
+            // conservative Routine default, no declared traffic, at add.
+            precedence: Precedence::default(),
+            traffic: None,
+            // Both notes are edit-only, and a fresh check-in has not
+            // been called in any round.
+            notes: None,
+            public_note: None,
+            outcome: None,
+            outcome_history: Vec::new(),
+            // The way in, captured AT ADD — unlike the
+            // edit-only fields above. An older add folds to None,
+            // which means "nobody recorded it" and not "the export
+            // connection".
+            via: added.via.clone(),
+            // WHO passed the traffic, captured AT ADD beside
+            // the way in — a different fact from it, never a substitute
+            // for it. An older add folds to None, which means "not
+            // relayed".
+            relayed_by: added.relayed_by.clone(),
+            added_by_callsign: added.added_by_callsign.clone(),
+            // The CAS version starts at 1; each applied edit or late
+            // callbook fill bumps it.
+            version: 1,
+            corrections: Vec::new(),
+        });
+        state.order_seq = event.seq;
+    }
+}
+
+// The full post-edit field set of a `checkin.updated`, by name: its two notes have one type, so as
+// positional arguments they could trade places unseen.
+struct EditedCheckIn<'a> {
+    check_in_id: Uuid,
+    callsign: &'a Callsign,
+    name: &'a Option<Name>,
+    location: &'a Option<Location>,
+    grid: &'a Option<Grid>,
+    signal_report: &'a Option<SignalReport>,
+    staying: StayingStatus,
+    precedence: Precedence,
+    traffic: Option<TrafficCount>,
+    notes: &'a Option<Note>,
+    public_note: &'a Option<Note>,
+    via: &'a Option<Via>,
+    relayed_by: &'a Option<Callsign>,
+}
+
+fn apply_checkin_updated(state: &mut SessionState, event: &SessionEvent, edit: &EditedCheckIn<'_>) {
+    // Find the roster entry by its stable id; a no-op when absent,
+    // because the fold is total and panic-free on an unknown id.
+    if let Some(entry) = state
+        .roster
+        .iter_mut()
+        .find(|entry| entry.check_in_id == edit.check_in_id)
+    {
+        derive_corrections(entry, edit, event);
+        replace_editable_fields(entry, edit);
+        entry.version += 1;
+    }
+}
+
+fn derive_corrections(entry: &mut RosterEntry, edit: &EditedCheckIn<'_>, event: &SessionEvent) {
+    let at = event.at;
+    // Derive a Correction for each editable field whose value CHANGED.
+    // The audit annotation reconstructs identically on replay.
+    if entry.callsign != *edit.callsign {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Callsign,
+            from: Some(CorrectionValue::Text(entry.callsign.as_str().to_owned())),
+            to: Some(CorrectionValue::Text(edit.callsign.as_str().to_owned())),
+            at,
+        });
+    }
+    if entry.name != *edit.name {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Name,
+            from: entry
+                .name
+                .as_ref()
+                .map(|n| CorrectionValue::Text(n.as_str().to_owned())),
+            to: edit
+                .name
+                .as_ref()
+                .map(|n| CorrectionValue::Text(n.as_str().to_owned())),
+            at,
+        });
+    }
+    if entry.location != *edit.location {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Location,
+            from: entry
+                .location
+                .as_ref()
+                .map(|l| CorrectionValue::Text(l.as_str().to_owned())),
+            to: edit
+                .location
+                .as_ref()
+                .map(|l| CorrectionValue::Text(l.as_str().to_owned())),
+            at,
+        });
+    }
+    // The grid annotates BETWEEN location and
+    // signal-report, holding the documented callsign→name→location→
+    // grid→signal-report→staying→precedence→traffic→via→relaying
+    // station order the TS reducer mirrors byte-for-byte. Comparing `Option<Grid>`
+    // directly is what keeps a historical entry (None vs None) from
+    // fabricating a correction for a field it never had.
+    if entry.grid != *edit.grid {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Grid,
+            from: entry
+                .grid
+                .as_ref()
+                .map(|g| CorrectionValue::Text(g.as_str().to_owned())),
+            to: edit
+                .grid
+                .as_ref()
+                .map(|g| CorrectionValue::Text(g.as_str().to_owned())),
+            at,
+        });
+    }
+    if entry.signal_report != *edit.signal_report {
+        entry.corrections.push(Correction {
+            field: CorrectionField::SignalReport,
+            from: entry
+                .signal_report
+                .as_ref()
+                .map(|r| CorrectionValue::Text(r.as_str().to_owned())),
+            to: edit
+                .signal_report
+                .as_ref()
+                .map(|r| CorrectionValue::Text(r.as_str().to_owned())),
+            at,
+        });
+    }
+    if entry.staying != edit.staying {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Staying,
+            from: Some(CorrectionValue::Text(entry.staying.as_str().to_owned())),
+            to: Some(CorrectionValue::Text(edit.staying.as_str().to_owned())),
+            at,
+        });
+    }
+    // Precedence/traffic corrections are appended AFTER the
+    // field checks above so the derived order stays deterministic and
+    // the TS mirror matches byte-for-byte.
+    if entry.precedence != edit.precedence {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Precedence,
+            from: Some(CorrectionValue::Text(entry.precedence.as_str().to_owned())),
+            to: Some(CorrectionValue::Text(edit.precedence.as_str().to_owned())),
+            at,
+        });
+    }
+    if entry.traffic != edit.traffic {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Traffic,
+            from: entry
+                .traffic
+                .map(|t| CorrectionValue::Text(t.get().to_string())),
+            to: edit
+                .traffic
+                .map(|t| CorrectionValue::Text(t.get().to_string())),
+            at,
+        });
+    }
+    // `via` annotates after the fields above, so the
+    // derived order stays deterministic and the TS mirror matches
+    // byte-for-byte. `from`/`to` carry the STRUCTURED value — the
+    // fold cannot resolve a connection id to a label, and a
+    // projection that could is the only place allowed to try.
+    if entry.via != *edit.via {
+        entry.corrections.push(Correction {
+            field: CorrectionField::Via,
+            from: entry.via.clone().map(CorrectionValue::Via),
+            to: edit.via.clone().map(CorrectionValue::Via),
+            at,
+        });
+    }
+    // The relaying station annotates LAST, after `via`,
+    // for the same determinism reason. It carries `Text` and NOT a
+    // third `CorrectionValue` variant: a callsign is already the
+    // text a reader reads, which is the whole reason `Via` needed a
+    // variant of its own and this does not.
+    if entry.relayed_by != *edit.relayed_by {
+        entry.corrections.push(Correction {
+            field: CorrectionField::RelayedBy,
+            from: entry
+                .relayed_by
+                .as_ref()
+                .map(|c| CorrectionValue::Text(c.as_str().to_owned())),
+            to: edit
+                .relayed_by
+                .as_ref()
+                .map(|c| CorrectionValue::Text(c.as_str().to_owned())),
+            at,
+        });
+    }
+}
+
+fn replace_editable_fields(entry: &mut RosterEntry, edit: &EditedCheckIn<'_>) {
+    // Last-write-wins REPLACE of the editable fields; the caller bumps the version.
+    entry.callsign = edit.callsign.clone();
+    entry.name = edit.name.clone();
+    entry.location = edit.location.clone();
+    entry.grid = edit.grid.clone();
+    entry.signal_report = edit.signal_report.clone();
+    entry.staying = edit.staying;
+    entry.precedence = edit.precedence;
+    entry.traffic = edit.traffic;
+    // BOTH notes are REPLACED last-write-wins with NO correction
+    // derived: a note is running
+    // round commentary, not a corrected mis-entry, so neither a
+    // `CorrectionField::Notes` nor a public-note member exists and
+    // `derive_corrections` pushes no annotation. They are INDEPENDENT fields —
+    // replacing one never moves the other.
+    entry.notes = edit.notes.clone();
+    entry.public_note = edit.public_note.clone();
+    // REPLACE like every other member of the FULL
+    // post-edit set — which is why a writer that fails to carry
+    // `via` forward WIPES it rather than leaving it alone.
+    entry.via = edit.via.clone();
+    // REPLACE, exactly like `via` — so a writer that
+    // fails to carry the relaying station forward ERASES it. That is
+    // what the edit use case's exhaustive read of the stored entry prevents.
+    entry.relayed_by = edit.relayed_by.clone();
+}
+
+fn apply_checkin_removed(state: &mut SessionState, event: &SessionEvent, check_in_id: Uuid) {
+    // Tombstone: drop the row from the PROJECTED roster; the append-only
+    // log retains the full history. A no-op on an absent id.
+    let before = state.roster.len();
+    state
+        .roster
+        .retain(|entry| entry.check_in_id != check_in_id);
+    if state.roster.len() != before {
+        state.order_seq = event.seq;
+    }
+    // A removed entry must not remain the phantom cursor target: clear
+    // the cursor if it pointed at the removed row.
+    if state.working_check_in_id == Some(check_in_id) {
+        state.working_check_in_id = None;
+    }
+}
+
+fn apply_checkin_enriched(
+    state: &mut SessionState,
+    check_in_id: Uuid,
+    name: &Option<Name>,
+    location: &Option<Location>,
+    grid: &Option<Grid>,
+) {
+    // An absent id is a no-op, as for an update: the fold is total.
+    if let Some(entry) = state
+        .roster
+        .iter_mut()
+        .find(|entry| entry.check_in_id == check_in_id)
+    {
+        // Fill only what is still empty, so an edit that landed while
+        // the lookup ran is never overwritten and replay matches live.
+        if entry.name.is_none() {
+            entry.name = name.clone();
+        }
+        if entry.location.is_none() {
+            entry.location = location.clone();
+        }
+        if entry.grid.is_none() {
+            entry.grid = grid.clone();
+        }
+        // Unconditional, even when nothing filled: a form seeded before
+        // the fill must 409 rather than wipe it, and the write path
+        // never appends a fill-less enrichment, so every client bumps
+        // in step. No correction: a fill is not a corrected mis-entry.
+        entry.version += 1;
+    }
+}
+
+fn apply_roster_reordered(state: &mut SessionState, event: &SessionEvent, order: &[Uuid]) {
+    // No version bump, no corrections — a reorder is not a per-entry
+    // edit. The sort LOGIC lives at the command boundary
+    // (`order_by_precedence`), never here. Old logs' worked-sink
+    // permutations land here too, as base-order changes.
+    state.roster = permuted(std::mem::take(&mut state.roster), order);
+    state.order_seq = event.seq;
+}
+
+fn apply_roster_arranged(
+    state: &mut SessionState,
+    event: &SessionEvent,
+    order: &[Uuid],
+    arranged: bool,
+) {
+    state.roster = permuted(std::mem::take(&mut state.roster), order);
+    state.arranged = arranged;
+    state.order_seq = event.seq;
+}
+
+fn apply_station_worked_set(
+    state: &mut SessionState,
+    event: &SessionEvent,
+    check_in_id: Option<Uuid>,
+) {
+    // Move the SINGLE working-cursor pointer. This
+    // never reorders the roster, bumps a version, or derives corrections —
+    // it is a pointer move, not a permutation or a per-entry edit. Under
+    // worked-sink the station still sinks, but only in `roster_view`.
+    match check_in_id {
+        Some(id) => {
+            // Only move to an id that is actually on the roster; an
+            // off-roster/unknown id is a TOTAL no-op, as an edit of an
+            // absent id is. The COMMAND boundary
+            // rejects unknown ids — this is defense in depth.
+            let on_roster = state.roster.iter().any(|e| e.check_in_id == id);
+            if on_roster {
+                // The legacy "set working" key: the cursor LEAVING a
+                // DIFFERENT entry records it worked, overwriting a
+                // no-answer, because that is what every stored log of
+                // this kind meant. Re-setting the SAME id writes nothing
+                // (it never left), and the entry moved onto keeps its
+                // outcome.
+                if let Some(prev) = state.working_check_in_id
+                    && prev != id
+                    && let Some(entry) = state.roster.iter_mut().find(|e| e.check_in_id == prev)
+                {
+                    entry.outcome = Some(StationOutcome::Worked);
+                }
+                state.working_check_in_id = Some(id);
+                state.roll_seq = event.seq;
+            }
+        }
+        None => {
+            // Clear the cursor, recording the completed station worked.
+            // Unlike `cursor.moved {null}` and `session.closed`, which
+            // mark nothing: old logs depend on this toggle-off marking.
+            if let Some(prev) = state.working_check_in_id
+                && let Some(entry) = state.roster.iter_mut().find(|e| e.check_in_id == prev)
+            {
+                entry.outcome = Some(StationOutcome::Worked);
+            }
+            state.working_check_in_id = None;
+            state.roll_seq = event.seq;
+        }
+    }
+}
+
+fn apply_station_outcome_set(
+    state: &mut SessionState,
+    event: &SessionEvent,
+    check_in_id: Uuid,
+    outcome: Option<StationOutcome>,
+) {
+    // ABSOLUTE, never counted: the command computes `attempts`, so a
+    // replay and an undo both land on exactly the value recorded. An
+    // off-roster id finds no entry and changes nothing.
+    if let Some(entry) = state
+        .roster
+        .iter_mut()
+        .find(|e| e.check_in_id == check_in_id)
+    {
+        entry.outcome = outcome;
+        state.roll_seq = event.seq;
+    }
+}
+
+fn apply_cursor_moved(state: &mut SessionState, event: &SessionEvent, check_in_id: Option<Uuid>) {
+    // A pointer move that marks NOTHING, which is the whole difference
+    // from `station.worked-set`. An off-roster target is ignored, the
+    // tolerance `apply_station_worked_set` shows; a clear always applies.
+    match check_in_id {
+        Some(id) if !state.roster.iter().any(|e| e.check_in_id == id) => {}
+        target => {
+            state.working_check_in_id = target;
+            state.roll_seq = event.seq;
+        }
+    }
+}
+
+fn apply_round_started(state: &mut SessionState, event: &SessionEvent, round: u32) {
+    // Checked, because the fold is panic-free and a debug build panics on
+    // `u32` overflow: a stored `u32::MAX` must fold (applied or ignored),
+    // not crash. Once this holds, neither the increment nor
+    // `current_round` can overflow, because an applied `round` fits.
+    if state.current_round().checked_add(1) == Some(round) {
+        let ended = state.current_round();
+        for entry in &mut state.roster {
+            if let Some(outcome) = entry.outcome.take() {
+                entry.outcome_history.push((ended, outcome));
+            }
+        }
+        state.working_check_in_id = None;
+        state.rounds_started += 1;
+        state.roll_seq = event.seq;
+    }
+}
+
+fn apply_session_note_set(state: &mut SessionState, note: &Option<Note>) {
+    // REPLACE the net-level note last-write-wins; `None`
+    // clears it. No version bump, no corrections (session-scoped).
+    state.net_note = note.clone();
+}
+
+fn apply_roster_order_mode_set(state: &mut SessionState, mode: RosterOrderMode) {
+    // REPLACE the ordering mode last-write-wins, mirroring
+    // the net note. Deliberately nothing more: the fold records the
+    // intent and never acts on it; `roster_view` does.
+    state.roster_order_mode = mode;
+}
+
+fn apply_session_closed(state: &mut SessionState, event: &SessionEvent) {
+    state.lifecycle = SessionLifecycle::Closed;
+    state.closed_at = Some(event.at);
+    // A closed session accepts no further `station.worked-set`
+    // events (review finding): clear a lingering cursor
+    // the same way `CheckinRemoved` does, so "currently working"
+    // never renders as a permanent artifact on a closed roster.
+    state.working_check_in_id = None;
+    // A closed net is neither active nor stalled: reset
+    // the control axis to its inert defaults so a closed session never
+    // renders net-paused.
+    state.control_state = ControlState::Active;
+    state.stalled_at = None;
+}
+
+fn apply_ncs_stalled(state: &mut SessionState, event: &SessionEvent) {
+    // The active NCS's presence dropped. Move the
+    // control axis to Stalled and stamp the stall instant (the auto-close
+    // clock). The lifecycle is UNTOUCHED — a stalled session is still Live.
+    state.control_state = ControlState::Stalled;
+    state.stalled_at = Some(event.at);
+}
+
+fn apply_ncs_resumed(state: &mut SessionState) {
+    // The active NCS returned before auto-close. Back
+    // to Active under the SAME active NCS; clear the stall instant.
+    state.control_state = ControlState::Active;
+    state.stalled_at = None;
+}
+
+fn apply_control_handed_off(
+    state: &mut SessionState,
+    new_ncs_account_id: Uuid,
+    new_ncs_callsign: &Option<Callsign>,
+) {
+    // A handoff or claim moves the active NCS and
+    // always brings the net back to Active under the new controller.
+    state.active_ncs_account_id = Some(new_ncs_account_id);
+    // Never the previous NCS's: a hand-off that stored none names nobody.
+    state.active_ncs_callsign = new_ncs_callsign.clone();
+    state.control_state = ControlState::Active;
+    state.stalled_at = None;
+}
+
+fn apply_station_blocked(state: &mut SessionState, account_id: Uuid) {
+    // Append the account to the session's blocklist,
+    // deduped (append-if-absent) so re-blocking the same account keeps a
+    // single entry. Session-scoped and ephemeral — derived solely from this
+    // session's own log. No version bump, no corrections.
+    if !state.blocked_account_ids.contains(&account_id) {
+        state.blocked_account_ids.push(account_id);
+    }
 }
 
 /// Reconstructs session state by folding the events with `seq > since`.
@@ -1037,13 +1443,28 @@ pub fn replay(events: &[SessionEvent], since: u64) -> SessionState {
         .fold(SessionState::default(), fold)
 }
 
-/// Computes the precedence display order for a roster: a PURE,
-/// STABLE sort by [`Precedence::sort_rank`] — Emergency → Priority → Routine,
-/// preserving each entry's existing relative (insertion/`added_at`) order within
-/// a tier. Returns the `check_in_id`s in the resulting order — exactly the
-/// `roster.reordered` payload the reorder command emits. No I/O; the fold applies
-/// the returned permutation as a dumb projection (the sort logic is here, at the
-/// command boundary, NOT in `fold`).
+// The ONE permutation both order events apply, so a `roster.arranged` and a
+// `roster.reordered` naming the same ids can never fold differently. Total:
+// unknown ids are ignored and unnamed entries follow in their prior order.
+fn permuted(mut remaining: Vec<RosterEntry>, order: &[Uuid]) -> Vec<RosterEntry> {
+    let mut reordered = Vec::with_capacity(remaining.len());
+    for id in order {
+        if let Some(pos) = remaining.iter().position(|entry| entry.check_in_id == *id) {
+            reordered.push(remaining.remove(pos));
+        }
+    }
+    reordered.append(&mut remaining);
+    reordered
+}
+
+/// Computes the precedence order for a roster: a PURE, STABLE sort by
+/// [`Precedence::sort_rank`] — Emergency → Priority → Routine, preserving each
+/// entry's relative order in the given base within a tier (so an arranged
+/// roster keeps its arrangement inside each tier). Returns the `check_in_id`s in
+/// the resulting order — the `order` the precedence command records as
+/// `roster.arranged {arranged: false}`. No I/O; the fold applies the returned
+/// permutation as a dumb projection (the sort logic is here, at the command
+/// boundary, NOT in `fold`).
 pub fn order_by_precedence(roster: &[RosterEntry]) -> Vec<Uuid> {
     let mut ordered: Vec<&RosterEntry> = roster.iter().collect();
     // `sort_by_key` is a STABLE sort, so entries sharing a rank keep their prior
@@ -1052,34 +1473,23 @@ pub fn order_by_precedence(roster: &[RosterEntry]) -> Vec<Uuid> {
     ordered.iter().map(|entry| entry.check_in_id).collect()
 }
 
-/// Stable-partitions a display `order` so worked stations sink below unworked
-/// ones: a PURE partition on [`RosterEntry::worked`] that
-/// preserves the relative order it is handed inside each group. Returns the
-/// `check_in_id`s in the resulting order — exactly the `roster.reordered`
-/// payload the command boundary emits. No I/O; the fold applies the returned
-/// permutation as a dumb projection (the ordering logic is here, at the command
-/// boundary, NOT in [`fold`]).
-///
-/// `order` is the display order to partition: the roster's own current order, or
-/// the output of [`order_by_precedence`]. Composing the two is the whole of the
-/// "worked-sink OUTER, precedence INNER" ruling — because the partition is
-/// STABLE, whatever inner order it is handed survives, so no second piece of
-/// "precedence ordering is active" state is needed or exists.
+/// Stable-partitions a display `order` so stations worked THIS round sink below
+/// the rest: an entry sinks when its current-round `outcome` is
+/// [`StationOutcome::Worked`]. Each group keeps the relative order it was handed.
+/// A no-answer, or a station worked only in an earlier round, is still waiting.
 ///
 /// `working` is the session's working-cursor id. The entry holding it is EXEMPT
-/// from the sink and stays with the unworked group, because [`RosterEntry::worked`]
-/// is monotonic — nothing ever sets it back to false — so from the second
-/// round onward the station the NCS is working RIGHT NOW is itself `worked`.
-/// Reading the flag alone would file that station into the collapsed worked
-/// block, where a default page load cannot see it. The exemption lives HERE,
-/// at the command boundary, rather than as a fold-side reset of the flag: `worked`
-/// is event-sourced, so clearing it would change what replay MEANS for every
-/// historical log, while an ordering rule confined to this function changes only
-/// the permutation already emitted. It is what makes "the NCS's next station is
-/// the top of the unworked group" true rather than aspirational.
+/// and stays with the waiting group, because moving the cursor onto a station
+/// never touches its outcome: a station re-worked by `station.worked-set` still
+/// carries the `Worked` it got when the cursor last left it. Without the
+/// exemption the station the NCS is working right now would sit in the collapsed
+/// worked block. It is an ordering rule rather than a fold-side reset of the
+/// outcome, because clearing an outcome on a cursor move would change what
+/// replay means for every historical log. Every worked-sink permutation an old
+/// log recorded was computed with this exemption.
 ///
 /// Total: the result is a permutation of `order` (same length, same set). An id
-/// in `order` that is not on `roster` is treated as unworked, matching the fold's
+/// in `order` that is not on `roster` is treated as waiting, matching the fold's
 /// own tolerance for ids it does not recognize.
 pub fn partition_worked_last(
     roster: &[RosterEntry],
@@ -1091,16 +1501,38 @@ pub fn partition_worked_last(
             && roster
                 .iter()
                 .find(|entry| entry.check_in_id == **id)
-                .is_some_and(|entry| entry.worked)
+                .is_some_and(|entry| entry.outcome == Some(StationOutcome::Worked))
     });
     // `Iterator::partition` preserves the input order within each output, which
     // IS the stability the "precedence inner" ordering rests on.
     unworked.into_iter().chain(worked).collect()
 }
 
+/// The roster in the order a reader shows it: under
+/// [`RosterOrderMode::WorkedSink`] on a `Live` session,
+/// [`partition_worked_last`] over the base order; otherwise the base order.
+///
+/// Only while live, so a closed session's exports and pages read the base
+/// order, and an old log closed with the cursor on a worked station (close
+/// clears the cursor, which would lift its exemption) keeps the order it
+/// recorded.
+pub fn roster_view(state: &SessionState) -> Vec<&RosterEntry> {
+    if state.roster_order_mode != RosterOrderMode::WorkedSink
+        || state.lifecycle != SessionLifecycle::Live
+    {
+        return state.roster.iter().collect();
+    }
+    let base: Vec<Uuid> = state.roster.iter().map(|e| e.check_in_id).collect();
+    partition_worked_last(&state.roster, state.working_check_in_id, &base)
+        .iter()
+        .filter_map(|id| state.roster.iter().find(|e| e.check_in_id == *id))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check_in::EnrichmentSource;
 
     /// Reads the TEXT side of a correction value, for the eight fields whose
     /// display form the fold can compute. A `via` correction carries
@@ -1122,6 +1554,7 @@ mod tests {
             actor_id: Some(Uuid::from_u128(100)),
             at,
             body: SessionEventBody::SessionStarted {
+                ncs_callsign: None,
                 definition_id: Uuid::from_u128(7),
                 definition_version: 3,
             },
@@ -1162,6 +1595,7 @@ mod tests {
                 source: CheckInSource::Staff,
                 via: None,
                 relayed_by: None,
+                added_by_callsign: None,
             },
         }
     }
@@ -1186,6 +1620,7 @@ mod tests {
                 source: CheckInSource::SelfService,
                 via: None,
                 relayed_by: None,
+                added_by_callsign: None,
             },
         }
     }
@@ -1225,6 +1660,7 @@ mod tests {
                 source: CheckInSource::Staff,
                 via: None,
                 relayed_by: None,
+                added_by_callsign: None,
             },
         }
     }
@@ -1259,6 +1695,7 @@ mod tests {
                 source: CheckInSource::Staff,
                 via: None,
                 relayed_by: None,
+                added_by_callsign: None,
             },
         }
     }
@@ -1522,6 +1959,211 @@ mod tests {
                 check_in_id: Uuid::from_u128(id),
             },
         }
+    }
+
+    /// A server-minted `checkin.enriched`: no actor, the three fills optional.
+    fn enriched(
+        seq: u64,
+        at: u64,
+        id: u128,
+        name: Option<&str>,
+        location: Option<&str>,
+        grid: Option<&str>,
+    ) -> SessionEvent {
+        SessionEvent {
+            seq,
+            actor_id: None,
+            at,
+            body: SessionEventBody::CheckinEnriched {
+                check_in_id: Uuid::from_u128(id),
+                name: name.map(|n| {
+                    crate::check_in::parse_name(n)
+                        .expect("valid")
+                        .expect("non-blank")
+                }),
+                location: location.map(|l| {
+                    crate::check_in::parse_location(l)
+                        .expect("valid")
+                        .expect("non-blank")
+                }),
+                grid: grid.map(|g| crate::profile::parse_grid(g).expect("valid grid")),
+                source: EnrichmentSource::Qrz,
+            },
+        }
+    }
+
+    fn entry(state: &SessionState, id: u128) -> &RosterEntry {
+        state
+            .roster
+            .iter()
+            .find(|e| e.check_in_id == Uuid::from_u128(id))
+            .expect("the entry is on the roster")
+    }
+
+    #[test]
+    fn checkin_enriched_fills_only_the_still_empty_fields_and_bumps_version() {
+        // An edit that landed while the lookup ran keeps its name; the empty
+        // location fills; the version bumps; the update's one correction is
+        // the only one.
+        let state = replay(
+            &[
+                started(1, 1_000),
+                checkin(2, 2_000, 1, "W1AW"),
+                updated(
+                    3,
+                    3_000,
+                    1,
+                    "W1AW",
+                    Some("Xavier"),
+                    None,
+                    None,
+                    StayingStatus::InAndOut,
+                ),
+                enriched(4, 4_000, 1, Some("Yolanda"), Some("Lowell, MA"), None),
+            ],
+            0,
+        );
+        let e = entry(&state, 1);
+        assert_eq!(e.name.as_ref().map(Name::as_str), Some("Xavier"));
+        assert_eq!(
+            e.location.as_ref().map(Location::as_str),
+            Some("Lowell, MA")
+        );
+        assert_eq!(e.grid, None);
+        assert_eq!(e.version, 3);
+        assert_eq!(e.corrections.len(), 1);
+        assert_eq!(e.corrections[0].field, CorrectionField::Name);
+    }
+
+    #[test]
+    fn checkin_enriched_fills_an_empty_name_and_derives_no_correction() {
+        let before = replay(&[started(1, 1_000), checkin(2, 2_000, 1, "W1AW")], 0);
+        assert_eq!(entry(&before, 1).name, None);
+        let s = fold(before, &enriched(3, 3_000, 1, Some("Yolanda"), None, None));
+        let e = entry(&s, 1);
+        assert_eq!(e.name.as_ref().map(Name::as_str), Some("Yolanda"));
+        assert_eq!(e.location, None);
+        assert_eq!(e.version, 2);
+        assert!(e.corrections.is_empty());
+    }
+
+    #[test]
+    fn checkin_enriched_over_a_full_entry_changes_no_field_and_still_bumps_version() {
+        // The fold rule stands alone: a payload that fills nothing is still a
+        // bump. The write path never appends one, which is the other half.
+        let add = SessionEvent {
+            seq: 2,
+            actor_id: Some(Uuid::from_u128(200)),
+            at: 2_000,
+            body: SessionEventBody::CheckinAdded {
+                check_in_id: Uuid::from_u128(1),
+                callsign: callsign("W1AW"),
+                client_event_id: None,
+                signal_report: None,
+                staying: StayingStatus::InAndOut,
+                name: crate::check_in::parse_name("Ada").expect("valid"),
+                location: crate::check_in::parse_location("Boston").expect("valid"),
+                grid: Some(crate::profile::parse_grid("FN42").expect("valid")),
+                source: CheckInSource::Staff,
+                via: None,
+                relayed_by: None,
+                added_by_callsign: None,
+            },
+        };
+        let state = replay(
+            &[
+                started(1, 1_000),
+                add,
+                enriched(3, 3_000, 1, Some("Bob"), Some("Cambridge"), Some("FN31")),
+            ],
+            0,
+        );
+        let e = entry(&state, 1);
+        assert_eq!(e.name.as_ref().map(Name::as_str), Some("Ada"));
+        assert_eq!(e.location.as_ref().map(Location::as_str), Some("Boston"));
+        assert_eq!(e.grid.as_ref().map(Grid::as_str), Some("FN42"));
+        assert_eq!(e.version, 2);
+        assert!(e.corrections.is_empty());
+    }
+
+    #[test]
+    fn checkin_enriched_for_a_removed_id_is_a_no_op() {
+        let before = replay(
+            &[
+                started(1, 1_000),
+                checkin(2, 2_000, 1, "W1AW"),
+                checkin(3, 3_000, 2, "K2ABC"),
+                removed(4, 4_000, 1),
+            ],
+            0,
+        );
+        let after = fold(
+            before.clone(),
+            &enriched(5, 5_000, 1, Some("Gone"), Some("Nowhere"), Some("AA00")),
+        );
+        assert_eq!(after.roster, before.roster, "no row grows or changes");
+        assert_eq!(after.last_seq, 5, "the cursor still advances");
+    }
+
+    #[test]
+    fn checkin_enriched_applies_after_close() {
+        // The fold reads no lifecycle; the write guard is what refuses a late
+        // answer on a closed session, and it is not this layer's.
+        let state = replay(
+            &[
+                started(1, 1_000),
+                checkin(2, 2_000, 1, "W1AW"),
+                closed(3, 3_000),
+                enriched(4, 4_000, 1, None, None, Some("FN31pr")),
+            ],
+            0,
+        );
+        assert_eq!(state.lifecycle, SessionLifecycle::Closed);
+        let e = entry(&state, 1);
+        assert_eq!(e.grid.as_ref().map(Grid::as_str), Some("FN31pr"));
+        assert_eq!(e.version, 2);
+    }
+
+    #[test]
+    fn checkin_enriched_derives_no_correction_moves_no_cursor_and_keeps_order_seq() {
+        let before = replay(
+            &[
+                started(1, 1_000),
+                checkin(2, 2_000, 1, "W1AW"),
+                checkin(3, 3_000, 2, "K2ABC"),
+                worked_set(4, 4_000, Some(2)),
+            ],
+            0,
+        );
+        let after = fold(
+            before.clone(),
+            &enriched(
+                5,
+                5_000,
+                1,
+                Some("Fred"),
+                Some("Scottsdale, AZ"),
+                Some("DM32af"),
+            ),
+        );
+        let e = entry(&after, 1);
+        assert_eq!(e.version, 2, "the fill applied");
+        assert!(e.corrections.is_empty());
+        assert_eq!(after.working_check_in_id, before.working_check_in_id);
+        assert_eq!(after.order_seq, before.order_seq);
+        assert_eq!(after.roll_seq, before.roll_seq);
+        assert_eq!(
+            after
+                .roster
+                .iter()
+                .map(|e| e.check_in_id)
+                .collect::<Vec<_>>(),
+            before
+                .roster
+                .iter()
+                .map(|e| e.check_in_id)
+                .collect::<Vec<_>>(),
+        );
     }
 
     /// A `station.blocked` event: the NCS blocked an account from re-checking-in
@@ -1882,7 +2524,7 @@ mod tests {
                     .iter()
                     .find(|e| e.check_in_id == **id)
                     .expect("on roster")
-                    .worked
+                    .worked()
             })
             .copied()
             .collect();
@@ -1894,7 +2536,7 @@ mod tests {
                     .iter()
                     .find(|e| e.check_in_id == **id)
                     .expect("on roster")
-                    .worked
+                    .worked()
             })
             .copied()
             .collect();
@@ -1935,9 +2577,9 @@ mod tests {
 
     #[test]
     fn precedence_then_partition_orders_within_each_group_never_across_it() {
-        // Worked-sink is the OUTER key, precedence the INNER one. Composing
-        // the two pure command-boundary functions is the whole of that ruling —
-        // no second "precedence mode is active" flag exists or is needed.
+        // Worked-sink is the OUTER key, precedence the INNER one: the view
+        // partitions whatever base a precedence reorder recorded, so no second
+        // "precedence mode is active" flag exists or is needed.
         let mut state = replay(
             &[
                 started(1, 1_000),
@@ -1988,9 +2630,10 @@ mod tests {
         // In the FIRST round the entry holding the cursor has never been
         // left behind, so it is not yet `worked` and the partition leaves it
         // with the unworked group on the flag alone. That is only half the
-        // property — `worked` is monotonic, so from round 2 on the cursor
-        // sits on an already-worked entry and the exemption in
-        // `partition_worked_last` is what keeps it there. See
+        // property — moving the cursor onto an entry never touches its
+        // outcome, so from round 2 on the cursor can sit on an already-worked
+        // entry and the exemption in `partition_worked_last` is what keeps it
+        // there. See
         // `a_second_round_keeps_the_station_being_worked_out_of_the_worked_group`.
         let mut state = replay(
             &[
@@ -2015,9 +2658,10 @@ mod tests {
 
     #[test]
     fn a_second_round_keeps_the_station_being_worked_out_of_the_worked_group() {
-        // `worked` is MONOTONIC: re-working a
-        // station never clears it, so from round 2 onward the entry HOLDING the
-        // cursor is itself `worked`. A partition that reads `worked` alone
+        // A cursor move never clears an outcome: re-working a station with
+        // `station.worked-set` leaves its `Worked`, so from round 2 onward the
+        // entry HOLDING the cursor is itself `worked`. A partition that reads
+        // `worked` alone
         // therefore sinks the station the NCS is working RIGHT NOW into the
         // collapsed group — invisible on a default page load.
         let mut state = replay(
@@ -2041,10 +2685,7 @@ mod tests {
             .iter()
             .find(|e| e.check_in_id == Uuid::from_u128(1))
             .expect("A is on the roster");
-        assert!(
-            a.worked,
-            "`worked` is monotonic — re-working a station never clears it"
-        );
+        assert!(a.worked(), "re-working a station never clears its outcome");
 
         let current: Vec<Uuid> = state.roster.iter().map(|e| e.check_in_id).collect();
         let order = partition_worked_last(&state.roster, state.working_check_in_id, &current);
@@ -2064,7 +2705,7 @@ mod tests {
                     .roster
                     .iter()
                     .find(|e| e.check_in_id == **id)
-                    .is_some_and(|e| e.worked)
+                    .is_some_and(|e| e.worked())
                     && state.working_check_in_id != Some(**id)
             })
             .copied()
@@ -2136,8 +2777,12 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            folded.roster.iter().map(|e| e.worked).collect::<Vec<_>>(),
-            stripped.roster.iter().map(|e| e.worked).collect::<Vec<_>>()
+            folded.roster.iter().map(|e| e.worked()).collect::<Vec<_>>(),
+            stripped
+                .roster
+                .iter()
+                .map(|e| e.worked())
+                .collect::<Vec<_>>()
         );
         assert_eq!(folded.working_check_in_id, stripped.working_check_in_id);
         // Forcing the field to its default leaves the projection byte-identical
@@ -2215,6 +2860,7 @@ mod tests {
                         source: CheckInSource::Staff,
                         via: None,
                         relayed_by: None,
+                        added_by_callsign: None,
                     },
                 },
                 // Change callsign + report; keep staying the same (no annotation).
@@ -2441,6 +3087,7 @@ mod tests {
                         source: CheckInSource::Staff,
                         via: None,
                         relayed_by: None,
+                        added_by_callsign: None,
                     },
                 },
             ],
@@ -2804,7 +3451,7 @@ mod tests {
     #[test]
     fn checkin_added_defaults_worked_false_and_notes_none() {
         let s = replay(&[started(1, 1_000), checkin(2, 2_500, 42, "W1AW")], 0);
-        assert!(!s.roster[0].worked);
+        assert!(!s.roster[0].worked());
         assert_eq!(s.roster[0].notes, None);
         // No station is being worked before any cursor move.
         assert_eq!(s.working_check_in_id, None);
@@ -2825,7 +3472,7 @@ mod tests {
         assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(42)));
         // The currently-working entry is NOT itself marked worked, because the
         // cursor render takes precedence; nobody has been left yet.
-        assert!(!s.roster.iter().any(|e| e.worked));
+        assert!(!s.roster.iter().any(|e| e.worked()));
     }
 
     #[test]
@@ -2853,9 +3500,9 @@ mod tests {
             .iter()
             .find(|e| e.check_in_id == Uuid::from_u128(43))
             .unwrap();
-        assert!(a.worked, "the left-behind entry is marked worked");
+        assert!(a.worked(), "the left-behind entry is marked worked");
         assert!(
-            !b.worked,
+            !b.worked(),
             "the currently-working entry is not marked worked"
         );
     }
@@ -2872,7 +3519,275 @@ mod tests {
             0,
         );
         assert_eq!(s.working_check_in_id, None);
-        assert!(s.roster[0].worked, "completing a station marks it worked");
+        assert!(s.roster[0].worked(), "completing a station marks it worked");
+    }
+
+    fn with_outcome(mut state: SessionState, id: u128, outcome: StationOutcome) -> SessionState {
+        state
+            .roster
+            .iter_mut()
+            .find(|e| e.check_in_id == Uuid::from_u128(id))
+            .expect("the entry is on the roster")
+            .outcome = Some(outcome);
+        state
+    }
+
+    fn outcome_of(state: &SessionState, id: u128) -> Option<StationOutcome> {
+        state
+            .roster
+            .iter()
+            .find(|e| e.check_in_id == Uuid::from_u128(id))
+            .expect("the entry is on the roster")
+            .outcome
+    }
+
+    #[test]
+    fn a_worked_set_moving_off_a_no_answer_entry_overwrites_it_with_worked() {
+        let base = replay(
+            &[
+                started(1, 1_000),
+                checkin(2, 2_000, 42, "W1AW"),
+                checkin(3, 2_100, 43, "K1ABC"),
+                worked_set(4, 3_000, Some(42)),
+            ],
+            0,
+        );
+        let base = with_outcome(base, 42, StationOutcome::NoAnswer { attempts: 1 });
+        let s = fold(base, &worked_set(5, 3_100, Some(43)));
+        assert_eq!(outcome_of(&s, 42), Some(StationOutcome::Worked));
+        assert_eq!(outcome_of(&s, 43), None);
+    }
+
+    #[test]
+    fn a_worked_set_clearing_off_a_no_answer_entry_overwrites_it_with_worked() {
+        let base = replay(
+            &[
+                started(1, 1_000),
+                checkin(2, 2_000, 42, "W1AW"),
+                worked_set(3, 3_000, Some(42)),
+            ],
+            0,
+        );
+        let base = with_outcome(base, 42, StationOutcome::NoAnswer { attempts: 2 });
+        let s = fold(base, &worked_set(4, 3_100, None));
+        assert_eq!(outcome_of(&s, 42), Some(StationOutcome::Worked));
+        assert_eq!(s.working_check_in_id, None);
+    }
+
+    #[test]
+    fn a_worked_set_moving_onto_a_no_answer_entry_leaves_its_outcome() {
+        let base = replay(
+            &[
+                started(1, 1_000),
+                checkin(2, 2_000, 42, "W1AW"),
+                checkin(3, 2_100, 43, "K1ABC"),
+                worked_set(4, 3_000, Some(42)),
+            ],
+            0,
+        );
+        let base = with_outcome(base, 43, StationOutcome::NoAnswer { attempts: 2 });
+        let s = fold(base, &worked_set(5, 3_100, Some(43)));
+        assert_eq!(
+            outcome_of(&s, 43),
+            Some(StationOutcome::NoAnswer { attempts: 2 })
+        );
+        assert_eq!(outcome_of(&s, 42), Some(StationOutcome::Worked));
+        assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(43)));
+    }
+
+    fn outcome_set(seq: u64, at: u64, id: u128, outcome: Option<StationOutcome>) -> SessionEvent {
+        SessionEvent {
+            seq,
+            actor_id: None,
+            at,
+            body: SessionEventBody::StationOutcomeSet {
+                check_in_id: Uuid::from_u128(id),
+                outcome,
+            },
+        }
+    }
+
+    fn cursor_moved(seq: u64, at: u64, id: Option<u128>) -> SessionEvent {
+        SessionEvent {
+            seq,
+            actor_id: None,
+            at,
+            body: SessionEventBody::CursorMoved {
+                check_in_id: id.map(Uuid::from_u128),
+            },
+        }
+    }
+
+    fn two_on_the_roster() -> Vec<SessionEvent> {
+        vec![
+            started(1, 1_000),
+            checkin(2, 2_000, 42, "W1AW"),
+            checkin(3, 2_100, 43, "K1ABC"),
+        ]
+    }
+
+    #[test]
+    fn station_outcome_set_stores_the_outcome_it_carries_whatever_was_there() {
+        let no_answer = |attempts| Some(StationOutcome::NoAnswer { attempts });
+        for (before, after) in [
+            (None, Some(StationOutcome::Worked)),
+            (Some(StationOutcome::Worked), no_answer(1)),
+            (no_answer(3), no_answer(1)),
+            (no_answer(1), no_answer(2)),
+            (Some(StationOutcome::Worked), None),
+            (no_answer(2), None),
+        ] {
+            let mut log = two_on_the_roster();
+            if let Some(before) = before {
+                log.push(outcome_set(4, 3_000, 42, Some(before)));
+            }
+            log.push(outcome_set(5, 3_100, 42, after));
+            let s = replay(&log, 0);
+            assert_eq!(outcome_of(&s, 42), after, "from {before:?}");
+            assert_eq!(outcome_of(&s, 43), None, "only the named entry changes");
+        }
+    }
+
+    #[test]
+    fn station_outcome_set_moves_no_cursor_reorders_nothing_and_bumps_no_version() {
+        let mut log = two_on_the_roster();
+        log.push(worked_set(4, 3_000, Some(43)));
+        let before = replay(&log, 0);
+        let after = fold(
+            before.clone(),
+            &outcome_set(5, 3_100, 42, Some(StationOutcome::NoAnswer { attempts: 1 })),
+        );
+        assert_eq!(after.working_check_in_id, before.working_check_in_id);
+        let ids = |s: &SessionState| s.roster.iter().map(|e| e.check_in_id).collect::<Vec<_>>();
+        assert_eq!(ids(&after), ids(&before));
+        for (a, b) in after.roster.iter().zip(&before.roster) {
+            assert_eq!(a.version, b.version);
+            assert_eq!(a.corrections, b.corrections);
+        }
+    }
+
+    #[test]
+    fn station_outcome_set_on_an_off_roster_id_changes_nothing_but_last_seq() {
+        let before = replay(&two_on_the_roster(), 0);
+        let after = fold(
+            before.clone(),
+            &outcome_set(4, 3_000, 999, Some(StationOutcome::Worked)),
+        );
+        assert_eq!(
+            SessionState {
+                last_seq: before.last_seq,
+                ..after.clone()
+            },
+            before
+        );
+        assert_eq!(after.last_seq, 4);
+    }
+
+    #[test]
+    fn cursor_moved_moves_the_cursor_and_marks_neither_end() {
+        let mut log = two_on_the_roster();
+        log.push(cursor_moved(4, 3_000, Some(42)));
+        log.push(cursor_moved(5, 3_100, Some(43)));
+        let s = replay(&log, 0);
+        assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(43)));
+        assert_eq!(
+            outcome_of(&s, 42),
+            None,
+            "the entry the cursor left is unmarked"
+        );
+        assert_eq!(outcome_of(&s, 43), None);
+    }
+
+    #[test]
+    fn cursor_moved_to_null_clears_the_cursor_and_marks_nothing() {
+        let mut log = two_on_the_roster();
+        log.push(cursor_moved(4, 3_000, Some(43)));
+        log.push(cursor_moved(5, 3_100, None));
+        let s = replay(&log, 0);
+        assert_eq!(s.working_check_in_id, None);
+        assert_eq!(outcome_of(&s, 43), None);
+    }
+
+    #[test]
+    fn cursor_moved_leaves_a_left_entrys_outcome_as_it_was() {
+        let mut log = two_on_the_roster();
+        log.push(cursor_moved(4, 3_000, Some(42)));
+        log.push(outcome_set(
+            5,
+            3_100,
+            42,
+            Some(StationOutcome::NoAnswer { attempts: 1 }),
+        ));
+        log.push(cursor_moved(6, 3_200, Some(43)));
+        let s = replay(&log, 0);
+        assert_eq!(
+            outcome_of(&s, 42),
+            Some(StationOutcome::NoAnswer { attempts: 1 })
+        );
+    }
+
+    #[test]
+    fn cursor_moved_to_the_current_cursor_moves_only_the_roll_seq() {
+        let mut log = two_on_the_roster();
+        log.push(cursor_moved(4, 3_000, Some(42)));
+        let before = replay(&log, 0);
+        let after = fold(before.clone(), &cursor_moved(5, 3_100, Some(42)));
+        // The write applied, so the stale-check token moves even though the
+        // cursor did not: someone acted on the roll call.
+        assert_eq!(after.roll_seq, 5);
+        assert_eq!(
+            SessionState {
+                last_seq: before.last_seq,
+                roll_seq: before.roll_seq,
+                ..after
+            },
+            before
+        );
+    }
+
+    #[test]
+    fn cursor_moved_to_an_off_roster_id_leaves_the_cursor() {
+        let mut log = two_on_the_roster();
+        log.push(cursor_moved(4, 3_000, Some(42)));
+        log.push(cursor_moved(5, 3_100, Some(999)));
+        let s = replay(&log, 0);
+        assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(42)));
+    }
+
+    #[test]
+    fn cursor_moved_to_a_removed_entry_is_ignored() {
+        let mut log = two_on_the_roster();
+        log.push(cursor_moved(4, 3_000, Some(42)));
+        log.push(removed(5, 3_100, 43));
+        log.push(cursor_moved(6, 3_200, Some(43)));
+        let s = replay(&log, 0);
+        assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(42)));
+    }
+
+    #[test]
+    fn the_roll_call_kinds_fold_on_a_closed_session_like_every_other_arm() {
+        // The fold carries no legality; refusing these after close is the
+        // command side's job, as it is for every other kind.
+        let mut log = two_on_the_roster();
+        log.push(outcome_set(
+            4,
+            3_000,
+            42,
+            Some(StationOutcome::NoAnswer { attempts: 1 }),
+        ));
+        log.push(closed(5, 4_000));
+        let at_close = replay(&log, 0);
+        assert_eq!(
+            outcome_of(&at_close, 42),
+            Some(StationOutcome::NoAnswer { attempts: 1 }),
+            "closing leaves every outcome alone"
+        );
+        log.push(outcome_set(6, 4_100, 43, Some(StationOutcome::Worked)));
+        log.push(cursor_moved(7, 4_200, Some(42)));
+        let s = replay(&log, 0);
+        assert_eq!(s.lifecycle, SessionLifecycle::Closed);
+        assert_eq!(outcome_of(&s, 43), Some(StationOutcome::Worked));
+        assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(42)));
     }
 
     #[test]
@@ -2910,7 +3825,7 @@ mod tests {
         );
         assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(42)));
         assert!(
-            !s.roster[0].worked,
+            !s.roster[0].worked(),
             "the still-working entry stays un-worked"
         );
         // The event still advanced the cursor (seq), it was just inert on state.
@@ -2945,15 +3860,15 @@ mod tests {
                 Uuid::from_u128(43),
                 Uuid::from_u128(44)
             ],
-            "the fold arm moves a pointer; any sinking is the command boundary's"
+            "the fold arm moves a pointer; any sinking is the view's"
         );
-        assert!(s.roster[0].worked && s.roster[1].worked);
+        assert!(s.roster[0].worked() && s.roster[1].worked());
         assert!(
-            !s.roster[2].worked,
+            !s.roster[2].worked(),
             "in the FIRST round the working entry has not yet been left behind, \
-             so it is not yet worked — NOT a general invariant: `worked` is \
-             monotonic, so a re-worked station holds the cursor while \
-             `worked` is true, and `partition_worked_last` exempts it there"
+             so it is not yet worked — NOT a general invariant: a cursor move \
+             never clears an outcome, so a re-worked station holds the cursor \
+             while `worked` is true, and `partition_worked_last` exempts it there"
         );
     }
 
@@ -2971,11 +3886,8 @@ mod tests {
         );
         // Roster ORDER is unchanged BY THE FOLD — a cursor move is a POINTER
         // move, not a permutation: this log carries no `roster.reordered`, and
-        // the fold derives none, so the order stands FOR THIS LOG. That is not
-        // a general claim that the system leaves the order alone on a
-        // worked-set: under the worked-sink ordering mode the command boundary
-        // appends a permutation next to the worked-set, and that permutation
-        // would appear in this log if it did.
+        // the fold derives none. Under worked-sink the sink is `roster_view`'s,
+        // never the base order's.
         let ids: Vec<_> = s.roster.iter().map(|e| e.check_in_id).collect();
         assert_eq!(ids, vec![Uuid::from_u128(42), Uuid::from_u128(43)]);
         for entry in &s.roster {
@@ -3221,7 +4133,7 @@ mod tests {
         // A multi-pass round. Work A→B→C, capturing a per-station note and
         // traffic on A, then a SECOND round re-works A. A's note/traffic from
         // round 1 survive untouched, and A re-holds the cursor while STAYING
-        // `worked` — the flag is monotonic and no arm ever clears it. The
+        // `worked` — no cursor move ever clears an outcome. The
         // assertion below pins that, because this comment once claimed the
         // opposite of the one forty-four lines beneath it.
         let s = replay(
@@ -3268,13 +4180,13 @@ mod tests {
             .unwrap();
         // A holds the cursor again in round 2, so it RENDERS as the working
         // station (working takes visual precedence over the worked-dim).
-        // `worked` is monotonic: A was left behind in round 1, so its flag
-        // stays true; the render precedence — not a fold-side reset — is what
-        // shows the cursor rather than the dim.
+        // A was left behind in round 1, so its outcome stays `Worked` and the
+        // derived read stays true; the render precedence — not a fold-side
+        // reset — is what shows the cursor rather than the dim.
         assert_eq!(s.working_check_in_id, Some(Uuid::from_u128(42)));
         assert!(
-            a.worked,
-            "`worked` is monotonic — re-working A must not clear the flag \
+            a.worked(),
+            "re-working A must not clear the outcome \
              round 1 set. `partition_worked_last` exempts the cursor from the \
              sink instead; a fold-side reset would change what replay MEANS."
         );
@@ -3296,7 +4208,7 @@ mod tests {
             .iter()
             .find(|e| e.check_in_id == Uuid::from_u128(44))
             .unwrap();
-        assert!(b.worked && c.worked);
+        assert!(b.worked() && c.worked());
     }
 
     // --- Control-status axis (stall / resume / handoff) -----------
@@ -3325,9 +4237,72 @@ mod tests {
             actor_id: Some(Uuid::from_u128(300)),
             at,
             body: SessionEventBody::ControlHandedOff {
+                new_ncs_callsign: None,
                 new_ncs_account_id: Uuid::from_u128(new_ncs),
             },
         }
+    }
+
+    fn control_event(seq: u64, body: SessionEventBody) -> SessionEvent {
+        SessionEvent {
+            seq,
+            actor_id: Some(Uuid::from_u128(100)),
+            at: 1_000 * seq,
+            body,
+        }
+    }
+
+    #[test]
+    fn the_start_and_each_hand_off_set_the_stored_ncs_callsign_and_the_close_keeps_it() {
+        let log = [
+            control_event(
+                1,
+                SessionEventBody::SessionStarted {
+                    definition_id: Uuid::from_u128(7),
+                    definition_version: 3,
+                    ncs_callsign: Some(callsign("W1AW")),
+                },
+            ),
+            control_event(
+                2,
+                SessionEventBody::ControlHandedOff {
+                    new_ncs_account_id: Uuid::from_u128(555),
+                    new_ncs_callsign: Some(callsign("K0NEW")),
+                },
+            ),
+            control_event(3, SessionEventBody::SessionClosed),
+        ];
+        assert_eq!(
+            replay(&log[..1], 0).active_ncs_callsign,
+            Some(callsign("W1AW"))
+        );
+        let closed = replay(&log, 0);
+        assert_eq!(closed.active_ncs_callsign, Some(callsign("K0NEW")));
+        assert_eq!(closed.active_ncs_account_id, Some(Uuid::from_u128(555)));
+    }
+
+    #[test]
+    fn a_hand_off_that_stored_no_callsign_names_nobody_not_the_previous_ncs() {
+        let log = [
+            control_event(
+                1,
+                SessionEventBody::SessionStarted {
+                    definition_id: Uuid::from_u128(7),
+                    definition_version: 3,
+                    ncs_callsign: Some(callsign("W1AW")),
+                },
+            ),
+            control_event(
+                2,
+                SessionEventBody::ControlHandedOff {
+                    new_ncs_account_id: Uuid::from_u128(555),
+                    new_ncs_callsign: None,
+                },
+            ),
+        ];
+        let state = replay(&log, 0);
+        assert_eq!(state.active_ncs_callsign, None);
+        assert_eq!(state.active_ncs_account_id, Some(Uuid::from_u128(555)));
     }
 
     #[test]
@@ -3373,6 +4348,17 @@ mod tests {
         assert_eq!(s.stalled_at, None);
         // Resume keeps the ORIGINAL active NCS.
         assert_eq!(s.active_ncs_account_id, Some(Uuid::from_u128(100)));
+    }
+
+    #[test]
+    fn session_started_after_a_stall_returns_control_to_active() {
+        // No command writes this order, but the fold projects any.
+        let stalled_first = fold(SessionState::default(), &stalled(1, 90_000));
+        assert_eq!(stalled_first.control_state, ControlState::Stalled);
+        assert_eq!(stalled_first.stalled_at, Some(90_000));
+        let s = fold(stalled_first, &started(2, 91_000));
+        assert_eq!(s.control_state, ControlState::Active);
+        assert_eq!(s.stalled_at, None);
     }
 
     #[test]
@@ -3501,6 +4487,7 @@ mod tests {
                 source,
                 via,
                 relayed_by: None,
+                added_by_callsign: None,
             };
         }
         event
@@ -4110,6 +5097,242 @@ mod tests {
         );
     }
 
+    fn round_started(seq: u64, at: u64, round: u32) -> SessionEvent {
+        SessionEvent {
+            seq,
+            actor_id: None,
+            at,
+            body: SessionEventBody::RoundStarted { round },
+        }
+    }
+
+    // Three entries, one worked, one a no-answer, one uncalled, and the cursor
+    // on the uncalled one: every thing an applied round start would move.
+    fn a_round_in_progress() -> Vec<SessionEvent> {
+        vec![
+            started(1, 1_000),
+            checkin(2, 2_000, 42, "W1AW"),
+            checkin(3, 2_100, 43, "K1ABC"),
+            checkin(4, 2_200, 44, "N1XYZ"),
+            outcome_set(5, 3_000, 42, Some(StationOutcome::Worked)),
+            outcome_set(6, 3_100, 43, Some(StationOutcome::NoAnswer { attempts: 2 })),
+            cursor_moved(7, 3_200, Some(44)),
+        ]
+    }
+
+    fn assert_ignored(before: SessionState, event: &SessionEvent) {
+        let after = fold(before.clone(), event);
+        assert_eq!(after.last_seq, event.seq, "an ignored round still advances");
+        assert_eq!(
+            SessionState {
+                last_seq: before.last_seq,
+                ..after
+            },
+            before,
+            "round {:?} moves nothing",
+            event.body
+        );
+    }
+
+    fn history_of(state: &SessionState, id: u128) -> Vec<(u32, StationOutcome)> {
+        state
+            .roster
+            .iter()
+            .find(|e| e.check_in_id == Uuid::from_u128(id))
+            .expect("the entry is on the roster")
+            .outcome_history
+            .clone()
+    }
+
+    #[test]
+    fn an_applied_round_start_moves_each_outcome_into_history_and_clears_the_cursor() {
+        let before = replay(&a_round_in_progress(), 0);
+        let s = fold(before.clone(), &round_started(8, 4_000, 2));
+        assert_eq!(history_of(&s, 42), vec![(1, StationOutcome::Worked)]);
+        assert_eq!(
+            history_of(&s, 43),
+            vec![(1, StationOutcome::NoAnswer { attempts: 2 })]
+        );
+        assert_eq!(
+            history_of(&s, 44),
+            vec![],
+            "an uncalled entry gains no item"
+        );
+        for id in [42, 43, 44] {
+            assert_eq!(
+                outcome_of(&s, id),
+                None,
+                "entry {id} starts the round uncalled"
+            );
+        }
+        assert_eq!(s.working_check_in_id, None);
+        assert_eq!(s.current_round(), 2);
+    }
+
+    #[test]
+    fn an_applied_round_start_bumps_no_version_derives_nothing_and_reorders_nothing() {
+        let before = replay(&a_round_in_progress(), 0);
+        let after = fold(before.clone(), &round_started(8, 4_000, 2));
+        let ids = |s: &SessionState| s.roster.iter().map(|e| e.check_in_id).collect::<Vec<_>>();
+        assert_eq!(ids(&after), ids(&before));
+        for (a, b) in after.roster.iter().zip(&before.roster) {
+            assert_eq!(a.version, b.version);
+            assert_eq!(a.corrections, b.corrections);
+        }
+        assert_eq!(after.lifecycle, before.lifecycle);
+    }
+
+    #[test]
+    fn a_second_round_start_appends_to_history_in_round_order() {
+        let mut log = a_round_in_progress();
+        log.push(round_started(8, 4_000, 2));
+        log.push(outcome_set(9, 4_100, 43, Some(StationOutcome::Worked)));
+        log.push(outcome_set(
+            10,
+            4_200,
+            44,
+            Some(StationOutcome::NoAnswer { attempts: 1 }),
+        ));
+        log.push(round_started(11, 5_000, 3));
+        let s = replay(&log, 0);
+        assert_eq!(
+            history_of(&s, 42),
+            vec![(1, StationOutcome::Worked)],
+            "no outcome in round 2 keeps only the round-1 item"
+        );
+        assert_eq!(
+            history_of(&s, 43),
+            vec![
+                (1, StationOutcome::NoAnswer { attempts: 2 }),
+                (2, StationOutcome::Worked)
+            ]
+        );
+        assert_eq!(
+            history_of(&s, 44),
+            vec![(2, StationOutcome::NoAnswer { attempts: 1 })]
+        );
+        assert_eq!(s.current_round(), 3);
+    }
+
+    #[test]
+    fn worked_survives_the_reset_and_a_no_answer_history_alone_is_not_worked() {
+        let s = replay(
+            &[a_round_in_progress(), vec![round_started(8, 4_000, 2)]].concat(),
+            0,
+        );
+        let worked = |id: u128| {
+            s.roster
+                .iter()
+                .find(|e| e.check_in_id == Uuid::from_u128(id))
+                .expect("on the roster")
+                .worked()
+        };
+        assert!(worked(42), "worked in round 1 stays worked in round 2");
+        assert!(!worked(43), "a round-1 no-answer is not worked");
+        assert!(!worked(44));
+    }
+
+    #[test]
+    fn a_session_with_no_round_started_is_in_round_one() {
+        assert_eq!(SessionState::default().current_round(), 1);
+        assert_eq!(replay(&a_round_in_progress(), 0).current_round(), 1);
+    }
+
+    #[test]
+    fn a_round_started_naming_round_zero_one_or_a_skip_is_ignored() {
+        for round in [0, 1, 3, u32::MAX] {
+            assert_ignored(
+                replay(&a_round_in_progress(), 0),
+                &round_started(8, 4_000, round),
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeat_of_the_current_round_or_a_skip_past_the_next_is_ignored() {
+        let mut log = a_round_in_progress();
+        log.push(round_started(8, 4_000, 2));
+        log.push(outcome_set(9, 4_100, 42, Some(StationOutcome::Worked)));
+        log.push(cursor_moved(10, 4_200, Some(43)));
+        let in_round_two = replay(&log, 0);
+        assert_eq!(in_round_two.current_round(), 2);
+        assert_ignored(in_round_two.clone(), &round_started(11, 5_000, 2));
+        assert_ignored(in_round_two, &round_started(11, 5_000, 4));
+    }
+
+    #[test]
+    fn the_one_in_order_round_at_the_top_of_the_range_applies_without_overflow() {
+        let base = SessionState {
+            rounds_started: u32::MAX - 2,
+            ..replay(&a_round_in_progress(), 0)
+        };
+        assert_eq!(base.current_round(), u32::MAX - 1);
+        let s = fold(base, &round_started(8, 4_000, u32::MAX));
+        assert_eq!(s.current_round(), u32::MAX);
+        assert_eq!(s.working_check_in_id, None);
+        assert_ignored(s, &round_started(9, 4_100, u32::MAX));
+    }
+
+    // `a_round_in_progress` ends with an applied `cursor.moved` at seq 7.
+    fn roll_seq_after(event: SessionEvent) -> u64 {
+        fold(replay(&a_round_in_progress(), 0), &event).roll_seq
+    }
+
+    #[test]
+    fn a_fresh_session_has_roll_seq_zero() {
+        assert_eq!(SessionState::default().roll_seq, 0);
+        assert_eq!(replay(&two_on_the_roster(), 0).roll_seq, 0);
+    }
+
+    #[test]
+    fn each_roll_kind_moves_the_roll_seq_when_its_arm_applies() {
+        let no_answer = Some(StationOutcome::NoAnswer { attempts: 1 });
+        for event in [
+            worked_set(20, 9_000, Some(42)),
+            worked_set(20, 9_000, None),
+            outcome_set(20, 9_000, 43, no_answer),
+            outcome_set(20, 9_000, 42, None),
+            cursor_moved(20, 9_000, Some(43)),
+            cursor_moved(20, 9_000, None),
+            // A same-value write still applied: someone acted.
+            cursor_moved(20, 9_000, Some(44)),
+            round_started(20, 9_000, 2),
+        ] {
+            assert_eq!(roll_seq_after(event.clone()), 20, "{:?}", event.body);
+        }
+    }
+
+    #[test]
+    fn a_roll_kind_its_arm_ignores_leaves_the_roll_seq() {
+        for event in [
+            worked_set(20, 9_000, Some(999)),
+            outcome_set(20, 9_000, 999, Some(StationOutcome::Worked)),
+            cursor_moved(20, 9_000, Some(999)),
+            round_started(20, 9_000, 3),
+            round_started(20, 9_000, 1),
+        ] {
+            assert_eq!(roll_seq_after(event.clone()), 7, "{:?}", event.body);
+        }
+    }
+
+    #[test]
+    fn removing_the_working_entry_clears_the_cursor_but_leaves_the_roll_seq() {
+        let s = fold(replay(&a_round_in_progress(), 0), &removed(20, 9_000, 44));
+        assert_eq!(s.working_check_in_id, None);
+        assert_eq!(s.roll_seq, 7);
+    }
+
+    #[test]
+    fn non_roll_kinds_leave_the_roll_seq() {
+        for event in [
+            closed(20, 9_000),
+            checkin(20, 9_000, 45, "N1CCK"),
+            note_set(20, 9_000, Some("net note")),
+        ] {
+            assert_eq!(roll_seq_after(event.clone()), 7, "{:?}", event.body);
+        }
+    }
+
     /// Every kind token `SessionEventBody::kind()` can return, read out of that
     /// function's own `match` rather than restated here.
     ///
@@ -4150,7 +5373,9 @@ mod tests {
                 "checkin.added",
                 "checkin.updated",
                 "checkin.removed",
+                "checkin.enriched",
                 "roster.reordered",
+                "roster.arranged",
                 "station.worked-set",
                 "session.note-set",
                 "roster.order-mode-set",
@@ -4159,8 +5384,12 @@ mod tests {
                 "ncs.resumed",
                 "control.handed-off",
                 "station.blocked",
+                "station.outcome-set",
+                "cursor.moved",
+                "round.started",
             ],
-            "the session-event kind vocabulary is the same fourteen it was before `via`"
+            "`via` added no kind: the vocabulary is the fourteen it was before `via`, \
+             plus the arrangement, roll-call and enrichment kinds that came later"
         );
         assert!(
             kinds.contains(
@@ -4176,6 +5405,7 @@ mod tests {
                     source: CheckInSource::Staff,
                     via: Some(via_connection(1)),
                     relayed_by: None,
+                    added_by_callsign: None,
                 }
                 .kind()
                 .to_owned()
@@ -4185,14 +5415,469 @@ mod tests {
     }
 
     #[test]
+    fn station_outcome_tokens_are_stable_lowercase_kebab() {
+        assert_eq!(StationOutcome::Worked.as_str(), "worked");
+        assert_eq!(
+            StationOutcome::NoAnswer { attempts: 3 }.as_str(),
+            "no-answer"
+        );
+    }
+
+    #[test]
+    fn worked_in_any_round_is_true_exactly_when_some_round_was_worked() {
+        let no_answer = StationOutcome::NoAnswer { attempts: 2 };
+        let worked = StationOutcome::Worked;
+        for (outcome, history, expected) in [
+            (None, vec![], false),
+            (Some(worked), vec![], true),
+            (Some(no_answer), vec![], false),
+            (None, vec![(1, no_answer)], false),
+            // History is written only once rounds exist, so these rows are
+            // constructed directly: a round-1 `Worked` survives a round-2 reset.
+            (None, vec![(1, worked)], true),
+            (Some(no_answer), vec![(1, worked)], true),
+            (Some(no_answer), vec![(1, no_answer), (2, no_answer)], false),
+            (None, vec![(1, no_answer), (2, worked)], true),
+        ] {
+            assert_eq!(
+                worked_in_any_round(outcome, &history),
+                expected,
+                "outcome {outcome:?} over history {history:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outcomes_by_round_is_empty_when_no_round_has_an_outcome() {
+        assert_eq!(outcomes_by_round(None, &[], 1), Vec::new());
+    }
+
+    #[test]
+    fn outcomes_by_round_includes_the_current_round() {
+        assert_eq!(
+            outcomes_by_round(Some(StationOutcome::Worked), &[], 1),
+            vec![(1, StationOutcome::Worked)]
+        );
+    }
+
+    #[test]
+    fn outcomes_by_round_lists_history_before_the_current_round() {
+        let no_answer = StationOutcome::NoAnswer { attempts: 1 };
+        assert_eq!(
+            outcomes_by_round(Some(no_answer), &[(1, StationOutcome::Worked)], 2),
+            vec![(1, StationOutcome::Worked), (2, no_answer)]
+        );
+    }
+
+    #[test]
+    fn outcomes_by_round_adds_nothing_for_an_uncalled_current_round() {
+        let no_answer = StationOutcome::NoAnswer { attempts: 2 };
+        assert_eq!(
+            outcomes_by_round(None, &[(1, no_answer)], 2),
+            vec![(1, no_answer)]
+        );
+    }
+
+    #[test]
+    fn outcomes_by_round_keeps_a_round_the_station_was_not_called_in_as_a_gap() {
+        let worked = StationOutcome::Worked;
+        assert_eq!(
+            outcomes_by_round(None, &[(1, worked), (3, worked)], 4),
+            vec![(1, worked), (3, worked)]
+        );
+    }
+
+    #[test]
     fn the_via_correction_token_is_stable_lowercase_kebab() {
         assert_eq!(CorrectionField::Via.as_str(), "via");
+    }
+
+    // Three stations under worked-sink on a live session, in check-in order
+    // 1, 2, 3.
+    fn a_worked_sink_net() -> Vec<SessionEvent> {
+        vec![
+            started(1, 1_000),
+            checkin(2, 2_000, 1, "W1AW"),
+            checkin(3, 2_100, 2, "N1CCK"),
+            checkin(4, 2_200, 3, "K1XYZ"),
+            order_mode_set(5, 2_300, RosterOrderMode::WorkedSink),
+        ]
+    }
+
+    fn view_ids(state: &SessionState) -> Vec<u128> {
+        roster_view(state)
+            .iter()
+            .map(|e| e.check_in_id.as_u128())
+            .collect()
+    }
+
+    fn base_ids(state: &SessionState) -> Vec<u128> {
+        state
+            .roster
+            .iter()
+            .map(|e| e.check_in_id.as_u128())
+            .collect()
+    }
+
+    #[test]
+    fn the_view_sinks_a_station_worked_this_round_below_the_rest() {
+        let mut events = a_worked_sink_net();
+        events.push(outcome_set(6, 3_000, 2, Some(StationOutcome::Worked)));
+        let state = replay(&events, 0);
+        assert_eq!(view_ids(&state), vec![1, 3, 2]);
+        assert_eq!(base_ids(&state), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_view_does_not_sink_a_no_answer_even_after_a_worked_round() {
+        // Station 2 was worked in round 1 and did not answer in round 2: it is
+        // still waiting this round, so it stays in place.
+        let mut events = a_worked_sink_net();
+        events.push(outcome_set(6, 3_000, 2, Some(StationOutcome::Worked)));
+        events.push(round_started(7, 3_100, 2));
+        events.push(outcome_set(
+            8,
+            3_200,
+            2,
+            Some(StationOutcome::NoAnswer { attempts: 1 }),
+        ));
+        events.push(outcome_set(9, 3_300, 1, Some(StationOutcome::Worked)));
+        let state = replay(&events, 0);
+        assert_eq!(view_ids(&state), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn a_station_worked_only_in_an_earlier_round_does_not_sink() {
+        let mut events = a_worked_sink_net();
+        for (seq, id) in [(6, 1), (7, 2), (8, 3)] {
+            events.push(outcome_set(
+                seq,
+                3_000 + seq,
+                id,
+                Some(StationOutcome::Worked),
+            ));
+        }
+        events.push(round_started(9, 4_000, 2));
+        events.push(outcome_set(10, 4_100, 2, Some(StationOutcome::Worked)));
+        let state = replay(&events, 0);
+        assert_eq!(view_ids(&state), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn the_view_keeps_the_cursor_on_a_worked_station_in_the_waiting_group() {
+        let mut events = a_worked_sink_net();
+        events.push(outcome_set(6, 3_000, 1, Some(StationOutcome::Worked)));
+        events.push(outcome_set(7, 3_100, 2, Some(StationOutcome::Worked)));
+        events.push(cursor_moved(8, 3_200, Some(1)));
+        let state = replay(&events, 0);
+        assert_eq!(view_ids(&state), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn the_view_in_manual_mode_is_the_base_order() {
+        let mut events = a_worked_sink_net();
+        events.push(outcome_set(6, 3_000, 1, Some(StationOutcome::Worked)));
+        events.push(order_mode_set(7, 3_100, RosterOrderMode::Manual));
+        let state = replay(&events, 0);
+        assert_eq!(view_ids(&state), base_ids(&state));
+    }
+
+    #[test]
+    fn the_view_of_a_closed_or_scheduled_session_is_the_base_order() {
+        let mut events = a_worked_sink_net();
+        events.push(outcome_set(6, 3_000, 1, Some(StationOutcome::Worked)));
+        events.push(closed(7, 3_100));
+        let closed_state = replay(&events, 0);
+        assert_eq!(closed_state.lifecycle, SessionLifecycle::Closed);
+        assert_eq!(view_ids(&closed_state), vec![1, 2, 3]);
+
+        let unstarted: Vec<SessionEvent> = events
+            .iter()
+            .filter(|e| {
+                !matches!(
+                    e.body,
+                    SessionEventBody::SessionStarted { .. } | SessionEventBody::SessionClosed
+                )
+            })
+            .cloned()
+            .collect();
+        let scheduled_state = replay(&unstarted, 0);
+        assert_eq!(scheduled_state.lifecycle, SessionLifecycle::Scheduled);
+        assert_eq!(base_ids(&scheduled_state), vec![1, 2, 3]);
+        assert_eq!(view_ids(&scheduled_state), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_view_is_a_permutation_of_the_roster() {
+        let mut events = a_worked_sink_net();
+        events.push(outcome_set(6, 3_000, 1, Some(StationOutcome::Worked)));
+        events.push(outcome_set(7, 3_100, 3, Some(StationOutcome::Worked)));
+        let state = replay(&events, 0);
+        let mut view = view_ids(&state);
+        let mut base = base_ids(&state);
+        assert_eq!(view, vec![2, 1, 3]);
+        view.sort_unstable();
+        base.sort_unstable();
+        assert_eq!(view, base);
+    }
+}
+
+#[cfg(test)]
+mod arrangement_tests {
+    use super::*;
+
+    fn event(seq: u64, body: SessionEventBody) -> SessionEvent {
+        SessionEvent {
+            seq,
+            actor_id: Some(Uuid::from_u128(300)),
+            at: seq * 1_000,
+            body,
+        }
+    }
+
+    fn ids(order: &[u128]) -> Vec<Uuid> {
+        order.iter().copied().map(Uuid::from_u128).collect()
+    }
+
+    fn started(seq: u64) -> SessionEvent {
+        event(
+            seq,
+            SessionEventBody::SessionStarted {
+                ncs_callsign: None,
+                definition_id: Uuid::from_u128(7),
+                definition_version: 1,
+            },
+        )
+    }
+
+    fn checkin(seq: u64, id: u128) -> SessionEvent {
+        event(
+            seq,
+            SessionEventBody::CheckinAdded {
+                check_in_id: Uuid::from_u128(id),
+                callsign: crate::callsign::parse_callsign("W1AW").expect("valid"),
+                client_event_id: None,
+                signal_report: None,
+                staying: StayingStatus::InAndOut,
+                name: None,
+                location: None,
+                grid: None,
+                source: CheckInSource::Staff,
+                via: None,
+                relayed_by: None,
+                added_by_callsign: None,
+            },
+        )
+    }
+
+    fn arranged(seq: u64, order: &[u128], by_ncs: bool) -> SessionEvent {
+        event(
+            seq,
+            SessionEventBody::RosterArranged {
+                order: ids(order),
+                arranged: by_ncs,
+            },
+        )
+    }
+
+    fn reordered(seq: u64, order: &[u128]) -> SessionEvent {
+        event(seq, SessionEventBody::RosterReordered { order: ids(order) })
+    }
+
+    fn removed(seq: u64, id: u128) -> SessionEvent {
+        event(
+            seq,
+            SessionEventBody::CheckinRemoved {
+                check_in_id: Uuid::from_u128(id),
+            },
+        )
+    }
+
+    fn base(state: &SessionState) -> Vec<u128> {
+        state
+            .roster
+            .iter()
+            .map(|e| e.check_in_id.as_u128())
+            .collect()
+    }
+
+    fn view(state: &SessionState) -> Vec<u128> {
+        roster_view(state)
+            .iter()
+            .map(|e| e.check_in_id.as_u128())
+            .collect()
+    }
+
+    // Live, three stations in check-in order 1, 2, 3; the last membership
+    // change is the add at seq 4.
+    fn three_checked_in() -> Vec<SessionEvent> {
+        vec![started(1), checkin(2, 1), checkin(3, 2), checkin(4, 3)]
+    }
+
+    fn after(extra: &[SessionEvent]) -> SessionState {
+        replay(&[three_checked_in(), extra.to_vec()].concat(), 0)
+    }
+
+    #[test]
+    fn an_arrangement_sets_the_base_order_and_marks_it_arranged() {
+        let s = after(&[arranged(5, &[3, 1, 2], true)]);
+        assert_eq!(base(&s), vec![3, 1, 2]);
+        assert!(s.arranged);
+    }
+
+    #[test]
+    fn a_precedence_arrangement_clears_an_earlier_one() {
+        let s = after(&[
+            arranged(5, &[3, 1, 2], true),
+            arranged(6, &[1, 2, 3], false),
+        ]);
+        assert_eq!(base(&s), vec![1, 2, 3]);
+        assert!(!s.arranged);
+    }
+
+    #[test]
+    fn an_arrangement_folds_as_totally_as_a_reorder() {
+        for order in [vec![3, 99, 1], vec![2], vec![], vec![99]] {
+            let by_arrangement = after(&[arranged(5, &order, true)]);
+            let by_reorder = after(&[reordered(5, &order)]);
+            assert_eq!(base(&by_arrangement), base(&by_reorder), "{order:?}");
+            assert_eq!(by_arrangement.roster, by_reorder.roster, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_later_reorder_keeps_the_arrangement_flag() {
+        let s = after(&[arranged(5, &[3, 1, 2], true), reordered(6, &[2, 3, 1])]);
+        assert_eq!(base(&s), vec![2, 3, 1]);
+        assert!(s.arranged);
+    }
+
+    #[test]
+    fn a_check_in_after_an_arrangement_joins_the_end_and_keeps_the_flag() {
+        let s = after(&[arranged(5, &[3, 1, 2], true), checkin(6, 4)]);
+        assert_eq!(base(&s), vec![3, 1, 2, 4]);
+        assert!(s.arranged);
+    }
+
+    #[test]
+    fn only_an_arrangement_moves_the_flag() {
+        let arranged_state = after(&[arranged(5, &[3, 1, 2], true)]);
+        for other in [
+            removed(6, 1),
+            removed(6, 99),
+            checkin(6, 4),
+            event(
+                6,
+                SessionEventBody::RosterOrderModeSet {
+                    mode: RosterOrderMode::WorkedSink,
+                },
+            ),
+            event(6, SessionEventBody::RoundStarted { round: 2 }),
+            event(6, SessionEventBody::SessionClosed),
+            event(6, SessionEventBody::SessionNoteSet { note: None }),
+        ] {
+            assert!(
+                fold(arranged_state.clone(), &other).arranged,
+                "{:?}",
+                other.body
+            );
+        }
+        let unarranged = after(&[]);
+        assert!(!fold(unarranged, &reordered(6, &[3, 2, 1])).arranged);
+    }
+
+    #[test]
+    fn a_fresh_session_has_order_seq_zero() {
+        assert_eq!(SessionState::default().order_seq, 0);
+        assert_eq!(replay(&[started(1)], 0).order_seq, 0);
+    }
+
+    #[test]
+    fn every_change_to_membership_or_order_moves_the_order_seq() {
+        assert_eq!(after(&[]).order_seq, 4, "the last applied add");
+        for event in [
+            checkin(20, 4),
+            removed(20, 2),
+            arranged(20, &[3, 1, 2], true),
+            arranged(20, &[1, 2, 3], false),
+            // An identical permutation still applied: someone acted.
+            arranged(20, &[1, 2, 3], true),
+            reordered(20, &[2, 1, 3]),
+            reordered(20, &[1, 2, 3]),
+        ] {
+            assert_eq!(fold(after(&[]), &event).order_seq, 20, "{:?}", event.body);
+        }
+    }
+
+    #[test]
+    fn an_event_that_changes_no_membership_or_order_leaves_the_order_seq() {
+        for event in [
+            checkin(20, 2),
+            removed(20, 99),
+            event(20, SessionEventBody::SessionNoteSet { note: None }),
+            event(
+                20,
+                SessionEventBody::RosterOrderModeSet {
+                    mode: RosterOrderMode::WorkedSink,
+                },
+            ),
+            event(
+                20,
+                SessionEventBody::StationWorkedSet {
+                    check_in_id: Some(Uuid::from_u128(1)),
+                },
+            ),
+            event(
+                20,
+                SessionEventBody::StationOutcomeSet {
+                    check_in_id: Uuid::from_u128(1),
+                    outcome: Some(StationOutcome::Worked),
+                },
+            ),
+            event(
+                20,
+                SessionEventBody::CursorMoved {
+                    check_in_id: Some(Uuid::from_u128(2)),
+                },
+            ),
+            event(20, SessionEventBody::RoundStarted { round: 2 }),
+            event(20, SessionEventBody::SessionClosed),
+        ] {
+            assert_eq!(fold(after(&[]), &event).order_seq, 4, "{:?}", event.body);
+        }
+    }
+
+    #[test]
+    fn the_worked_sink_view_partitions_an_arrangement() {
+        let s = after(&[
+            arranged(5, &[3, 1, 2], true),
+            event(
+                6,
+                SessionEventBody::RosterOrderModeSet {
+                    mode: RosterOrderMode::WorkedSink,
+                },
+            ),
+            event(
+                7,
+                SessionEventBody::StationOutcomeSet {
+                    check_in_id: Uuid::from_u128(3),
+                    outcome: Some(StationOutcome::Worked),
+                },
+            ),
+        ]);
+        assert_eq!(
+            view(&s),
+            vec![1, 2, 3],
+            "worked last, waiting in arranged order"
+        );
+        assert_eq!(base(&s), vec![3, 1, 2], "the base keeps the arrangement");
     }
 }
 
 #[cfg(test)]
 mod proptest_invariants {
     use super::*;
+    use crate::check_in::EnrichmentSource;
     use proptest::prelude::*;
 
     fn arb_uuid() -> impl Strategy<Value = Uuid> {
@@ -4209,6 +5894,7 @@ mod proptest_invariants {
         prop_oneof![
             (arb_uuid(), any::<i32>()).prop_map(|(definition_id, definition_version)| {
                 SessionEventBody::SessionStarted {
+                    ncs_callsign: None,
                     definition_id,
                     definition_version,
                 }
@@ -4232,13 +5918,82 @@ mod proptest_invariants {
                     source: CheckInSource::Staff,
                     via: None,
                     relayed_by: None,
+                    added_by_callsign: None,
                 }
             }),
+            // A late fill over the same id pool, each optional drawn present and
+            // absent independently, so entries that already hold a field and
+            // entries that do not both meet a payload that carries it.
+            (
+                arb_check_in_id(),
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+            )
+                .prop_map(|(check_in_id, name, location, grid, qrz)| {
+                    SessionEventBody::CheckinEnriched {
+                        check_in_id,
+                        name: name.then(|| {
+                            crate::check_in::parse_name("Fred")
+                                .expect("valid")
+                                .expect("non-blank")
+                        }),
+                        location: location.then(|| {
+                            crate::check_in::parse_location("Scottsdale, AZ")
+                                .expect("valid")
+                                .expect("non-blank")
+                        }),
+                        grid: grid.then(|| crate::profile::parse_grid("DM32af").expect("valid")),
+                        source: if qrz {
+                            EnrichmentSource::Qrz
+                        } else {
+                            EnrichmentSource::Hamcall
+                        },
+                    }
+                }),
             // A worked-set cursor move (Some on-roster / off-roster /
             // None) so the replay-composition property exercises the new kind.
             any::<Option<u128>>().prop_map(|id| SessionEventBody::StationWorkedSet {
                 check_in_id: id.map(|i| Uuid::from_u128((i % 4) + 1)),
             }),
+            // Arrangements over the same small id pool, so orders that omit an
+            // entry or name an absent one occur alongside full permutations.
+            (
+                prop::collection::vec(arb_check_in_id(), 0..6),
+                any::<bool>()
+            )
+                .prop_map(|(order, arranged)| SessionEventBody::RosterArranged { order, arranged }),
+            // The roll-call kinds, over the same small id pool so on-roster and
+            // off-roster targets both occur, with every outcome shape.
+            (
+                arb_check_in_id(),
+                prop_oneof![
+                    Just(None),
+                    Just(Some(StationOutcome::Worked)),
+                    (1u8..=3).prop_map(|attempts| Some(StationOutcome::NoAnswer { attempts })),
+                ],
+            )
+                .prop_map(|(check_in_id, outcome)| {
+                    SessionEventBody::StationOutcomeSet {
+                        check_in_id,
+                        outcome,
+                    }
+                }),
+            any::<Option<u128>>().prop_map(|id| SessionEventBody::CursorMoved {
+                check_in_id: id.map(|i| Uuid::from_u128((i % 4) + 1)),
+            }),
+            // Mostly small rounds, 0 included, so in-order, repeated, skipped and
+            // below-current starts all occur within a generated log; the top of
+            // the range proves the fold total over the whole payload range (the
+            // overflow at the top is the top-of-range unit test's, since a
+            // generated count never gets there).
+            prop_oneof![
+                8 => 0u32..=4,
+                1 => Just(u32::MAX - 1),
+                1 => Just(u32::MAX),
+            ]
+            .prop_map(|round| SessionEventBody::RoundStarted { round }),
             Just(SessionEventBody::SessionNoteSet { note: None }),
             // The session-scoped ordering mode, so the total/
             // panic-free and replay-composition properties cover the new kind.
@@ -4255,6 +6010,7 @@ mod proptest_invariants {
             Just(SessionEventBody::NcsStalled),
             Just(SessionEventBody::NcsResumed),
             arb_uuid().prop_map(|new_ncs_account_id| SessionEventBody::ControlHandedOff {
+                new_ncs_callsign: None,
                 new_ncs_account_id,
             }),
         ]
@@ -4331,6 +6087,7 @@ mod proptest_invariants {
                         source: CheckInSource::Staff,
                         via: None,
                         relayed_by: None,
+                        added_by_callsign: None,
                     },
                 });
                 prop_assert_eq!(replay(&extended, 0).roster.len(), base.roster.len());

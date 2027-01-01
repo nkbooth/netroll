@@ -4,22 +4,15 @@ import { expect, test } from "@playwright/test";
 import type { Route } from "@playwright/test";
 
 /**
- * The LAYOUT proof for the discovery connection cell — the one property the
- * gated suite cannot see. `npm test` is vitest + jsdom, and jsdom implements
- * no layout engine: every `scrollWidth`, `clientWidth` and
- * `getBoundingClientRect()` there reads zero. The jsdom tests in
- * `DiscoveryPage.test.tsx` assert the MECHANISM
- * (`nowrap` is off, the lines are separate elements, the cap holds, the
- * affordance points at the net); this spec asserts the OUTCOME.
+ * The LAYOUT proof for a Discovery row's connection lines, the one property the
+ * gated suite cannot see: `npm test` runs on jsdom, which has no layout engine,
+ * so every `scrollWidth`, `clientWidth` and `getBoundingClientRect()` reads zero
+ * there. This spec asserts the outcome in a real browser.
  *
- * ⚠️ `boundingBox().width` IS NOT THE ASSERTION, and that is measured rather
- * than assumed: it reads 150px on the broken code and 150px on the fixed code,
- * because the pill is a grid item whose BORDER BOX is sized to the track while
- * its CONTENT overflows. A spec built on it passes on the very bug it exists to
- * catch. The two that discriminate are content overflow
- * (`scrollWidth > clientWidth`) and the widest painted descendant's `right`
- * against the cell's own — and against the next column's `left`, which is the
- * claim that matters.
+ * `boundingBox().width` of the content cell is not the assertion: a grid item's
+ * border box is sized to its track whatever its content does. Content overflow
+ * (`scrollWidth > clientWidth`) and the painted descendants' edges against the
+ * rail and the row are what discriminate.
  *
  * Route-mocked at the browser boundary the way `reconnect.spec.ts` mocks its
  * transport: no Rust backend, no Postgres, no auth.
@@ -63,7 +56,8 @@ const upcomingNet = {
   id: "def-e2e",
   definitionVersion: 1,
   occurrenceId: "occ-e2e",
-  scheduledStartAt: "2099-01-01T20:00:00+00:00",
+  // Inside the timeline's week, or the row is never drawn.
+  scheduledStartAt: new Date(Date.now() + 3 * 60 * 60_000).toISOString(),
   title: "Internet Only Net",
   description: null,
   country: null,
@@ -95,43 +89,31 @@ test("the connection cell stays inside its column on a multi-connection net", as
   );
 
   await page.goto("/");
-  const row = page.getByRole("listitem").filter({ hasText: "Internet Only Net" });
-  const cell = row.getByTestId("connection-cell");
-  await expect(cell).toBeVisible();
+  const row = page.getByRole("row").filter({ hasText: "Internet Only Net" });
+  const content = row.locator(".discovery-content");
+  await expect(row.getByTestId("connection-line")).toHaveCount(FOUR_WAYS.length);
 
-  // 1. The content fits the box it is painted in. `scrollWidth > clientWidth`
-  //    is the direct statement of "this element's content overflows"; it read
-  //    568 > 148 on the pre-fix configuration.
-  const overflow = await cell.evaluate((el) => ({
+  // 1. The content fits the box it is painted in.
+  const overflow = await content.evaluate((el) => ({
     scrollWidth: el.scrollWidth,
     clientWidth: el.clientWidth,
   }));
   expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
 
-  // 2. No painted descendant reaches past the cell's own right edge. This is
-  //    the assertion `boundingBox().width` cannot make: the border box is
-  //    sized to the track either way, so only the DESCENDANTS say whether ink
-  //    left the column. It read +419.3px on the pre-fix configuration.
-  const ink = await cell.evaluate((el) => {
-    const own = el.getBoundingClientRect();
-    const widest = Array.from(el.querySelectorAll("*")).reduce(
-      (max, child) => Math.max(max, child.getBoundingClientRect().right),
-      own.left,
-    );
-    return { widest, cellRight: own.right };
+  // 2. No connection line's ink leaves the content cell on either side: not
+  //    over the time rail to its left, not past the row's edge to its right.
+  const edges = await row.evaluate((el) => {
+    const lines = Array.from(el.querySelectorAll('[data-testid="connection-line"] *'));
+    const rects = lines.map((line) => line.getBoundingClientRect());
+    return {
+      left: Math.min(...rects.map((r) => r.left)),
+      right: Math.max(...rects.map((r) => r.right)),
+      railRight: (el.querySelector(".discovery-rail") as HTMLElement).getBoundingClientRect().right,
+      contentRight: (el.querySelector(".discovery-content") as HTMLElement).getBoundingClientRect().right,
+      rowRight: el.getBoundingClientRect().right,
+    };
   });
-  expect(ink.widest).toBeLessThanOrEqual(ink.cellRight + 1);
-
-  // 3. And the claim that matters: the ways-in cell does not
-  //    run through its neighbour. The pre-fix ink ran 407.3px into "Starts".
-  const timeLeft = await row
-    .locator("time")
-    .evaluate((el) => el.getBoundingClientRect().left);
-  expect(ink.widest).toBeLessThanOrEqual(timeLeft);
-
-  // 4. The row GREW to hold the wrapped lines rather than being clipped — the
-  //    row already grows, in a real layout engine. A clamp that
-  //    hid the overflow would satisfy 1-3 and fail here.
-  const rowHeight = await row.evaluate((el) => el.getBoundingClientRect().height);
-  expect(rowHeight).toBeGreaterThan(60);
+  expect(edges.left).toBeGreaterThanOrEqual(edges.railRight);
+  expect(edges.right).toBeLessThanOrEqual(edges.contentRight + 1);
+  expect(edges.right).toBeLessThanOrEqual(edges.rowRight);
 });

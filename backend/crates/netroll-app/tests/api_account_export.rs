@@ -6,12 +6,11 @@
 //! exposes the two write-only secrets ONLY as booleans (asserting the raw body
 //! contains neither), and 401s when unauthenticated.
 
-use std::sync::{Arc, Mutex};
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
+use axum::http::{StatusCode, header};
+use netroll_adapters::pg::net_definitions::NetDefinitionRepo;
+use netroll_adapters::pg::net_sessions::NetSessionRepo;
 use netroll_domain::admin::DEFAULT_PAGE_LIMIT;
 use netroll_domain::callsign::parse_callsign;
 use netroll_domain::check_in::{
@@ -24,14 +23,12 @@ use netroll_domain::net::enums::{Band, Mode};
 use netroll_domain::net::validation::{
     NetDefinitionFields, RawNetDefinition, parse_net_definition_fields,
 };
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use netroll_domain::ports::live::NewCheckIn;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::sign_in;
+use support::app::{TestApp, test_app};
+use support::http::{send_bytes, send_raw};
 use uuid::Uuid;
 
 /// The webhook secret seeded onto the owned net — the export must never leak it.
@@ -45,175 +42,8 @@ const DISCORD_WEBHOOK_TOKEN: &str = "DISCORD-TOKEN-DO-NOT-LEAK";
 const DISCORD_WEBHOOK_URL: &str =
     "https://discord.com/api/webhooks/1234567890/DISCORD-TOKEN-DO-NOT-LEAK";
 
-#[derive(Default)]
-struct CapturingMailer {
-    magic_links: Mutex<Vec<String>>,
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        _to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.magic_links.lock().expect("lock").push(link.to_owned());
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        _to: &'a str,
-        _link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move { Ok(()) })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        _to: &'a str,
-        _new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move { Ok(()) })
-    }
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.magic_links
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("a magic link was sent")
-            .clone()
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
 fn now_millis() -> u64 {
     1_800_000_000_000
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-/// Signs in `email` (magic-link → session), returning the session cookie and the
-/// account body. Export is not consent-gated, so no consent step is needed.
-async fn sign_in(app: &TestApp, email: &str) -> (String, Value) {
-    let (status, _, _) = send_raw(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let (status, headers, account) = send_raw(
-        app.router(),
-        "POST",
-        "/api/sessions",
-        Some(json!({ "token": token })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let cookie = headers
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    (cookie, account)
-}
-
-async fn send_raw(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
-    let (status, headers, bytes) = send_bytes(router, method, uri, body, cookie).await;
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, headers, json)
-}
-
-async fn send_bytes(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body")
-        .to_vec();
-    (status, headers, bytes)
 }
 
 /// The one connection every fixture net is born with: a
@@ -275,11 +105,13 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
 
     // Callsign + profile.
     app.state
+        .identity
         .accounts
         .set_callsign(account_id, "W1AW", now)
         .await
         .expect("set callsign");
     app.state
+        .identity
         .accounts
         .update_profile(
             account_id,
@@ -298,9 +130,7 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
     seed_qrz(&app.pool, account_id).await;
 
     // An owned net WITH a delivery config (emails + webhook secret).
-    let owned_net = app
-        .state
-        .net_definitions
+    let owned_net = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields("My Owned Net", "fn31pr"),
             &sample_connections(),
@@ -311,6 +141,7 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
         .await
         .expect("create owned net");
     app.state
+        .nets
         .delivery_configs
         .set(
             owned_net.id,
@@ -329,14 +160,13 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
     // owned net, for this account).
     let stranger = app
         .state
+        .identity
         .accounts
         .create_verified_and_attach("stranger-export@example.com", now)
         .await
         .expect("seed stranger")
         .id;
-    let favorited_net = app
-        .state
-        .net_definitions
+    let favorited_net = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields("Someone Elses Net", "em29"),
             &sample_connections(),
@@ -347,6 +177,7 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
         .await
         .expect("create favorited net");
     app.state
+        .nets
         .favorites
         .add(account_id, favorited_net.id, now)
         .await
@@ -354,9 +185,7 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
 
     // A self check-in by the account into a net it does NOT own (the ordinary
     // participant case) — so the account still owns exactly one net.
-    let ci_net = app
-        .state
-        .net_definitions
+    let ci_net = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields("Checkin Net", "dm79"),
             &sample_connections(),
@@ -366,14 +195,12 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
         )
         .await
         .expect("create ci net");
-    let session = match app
-        .state
-        .net_sessions
-        .start(&ci_net, Some(account_id), now)
+    let session = match NetSessionRepo::new(app.pool.clone())
+        .start(&ci_net, Some(account_id), None, now)
         .await
         .expect("start session")
     {
-        netroll_adapters::pg::net_sessions::StartOutcome::Started(row) => row,
+        netroll_domain::ports::live::StartOutcome::Started(row) => row,
         other => panic!("expected Started, got {other:?}"),
     };
     let own_call = parse_callsign("W1AW").expect("valid");
@@ -383,38 +210,38 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
         .expect("valid")
         .expect("some");
     app.state
-        .net_sessions
-        .add_check_in(
-            session.id,
-            &own_call,
-            Uuid::now_v7(),
-            None,
-            Some(&report),
-            StayingStatus::StayingForComments,
-            Some(&name),
-            Some(&location),
-            None,
-            CheckInSource::SelfService,
+        .live
+        .session_writes
+        .add_check_in(NewCheckIn {
+            session_id: session.id,
+            callsign: &own_call,
+            check_in_id: Uuid::now_v7(),
+            client_event_id: None,
+            signal_report: Some(&report),
+            staying: StayingStatus::StayingForComments,
+            name: Some(&name),
+            location: Some(&location),
+            grid: None,
+            source: CheckInSource::SelfService,
             // WHICH way in the account came in on. Free text rather
             // than a connection id so the assertion does not depend on this
             // fixture's snapshot ids — the export carries the LABEL either way,
             // because a snapshot-local UUID is not a fact the account holder can
             // use.
-            Some(&netroll_domain::net::connection::Via::Unlisted(
+            via: Some(&netroll_domain::net::connection::Via::Unlisted(
                 "Bill's phone patch".to_owned(),
             )),
-            None,
-            Some(account_id),
-            now,
-        )
+            relayed_by: None,
+            added_by_callsign: None,
+            actor_id: Some(account_id),
+            at_millis: now,
+        })
         .await
         .expect("self check-in");
 
     // A SECOND account with its own favorite + self check-in — must never appear
     // in the first account's export.
-    let other_net = app
-        .state
-        .net_definitions
+    let other_net = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields("Other Persons Net", "jn58"),
             &sample_connections(),
@@ -425,39 +252,40 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
         .await
         .expect("create other net");
     app.state
+        .nets
         .favorites
         .add(stranger, other_net.id, now)
         .await
         .expect("stranger favorite");
-    let other_session = match app
-        .state
-        .net_sessions
-        .start(&other_net, Some(stranger), now)
+    let other_session = match NetSessionRepo::new(app.pool.clone())
+        .start(&other_net, Some(stranger), None, now)
         .await
         .expect("start other session")
     {
-        netroll_adapters::pg::net_sessions::StartOutcome::Started(row) => row,
+        netroll_domain::ports::live::StartOutcome::Started(row) => row,
         other => panic!("expected Started, got {other:?}"),
     };
     let stranger_call = parse_callsign("K9XYZ").expect("valid");
     app.state
-        .net_sessions
-        .add_check_in(
-            other_session.id,
-            &stranger_call,
-            Uuid::now_v7(),
-            None,
-            None,
-            StayingStatus::InAndOut,
-            None,
-            None,
-            None,
-            CheckInSource::SelfService,
-            None,
-            None,
-            Some(stranger),
-            now,
-        )
+        .live
+        .session_writes
+        .add_check_in(NewCheckIn {
+            session_id: other_session.id,
+            callsign: &stranger_call,
+            check_in_id: Uuid::now_v7(),
+            client_event_id: None,
+            signal_report: None,
+            staying: StayingStatus::InAndOut,
+            name: None,
+            location: None,
+            grid: None,
+            source: CheckInSource::SelfService,
+            via: None,
+            relayed_by: None,
+            added_by_callsign: None,
+            actor_id: Some(stranger),
+            at_millis: now,
+        })
         .await
         .expect("stranger self check-in");
 
@@ -567,26 +395,39 @@ async fn export_composes_the_callers_own_data_and_isolates_other_accounts() {
     );
 }
 
+// Checks `account` out of the check-in it holds, as a participant would before
+// checking in again.
+async fn check_out(app: &TestApp, session: Uuid, account: Uuid, check_in_id: Uuid, at_millis: u64) {
+    use netroll_domain::ports::live::EditCheckInOutcome;
+    let outcome = app
+        .state
+        .live
+        .session_writes
+        .remove_check_in(session, check_in_id, 1, Some(account), at_millis)
+        .await
+        .expect("self checkout");
+    assert!(matches!(outcome, EditCheckInOutcome::Applied(_)));
+}
+
 #[tokio::test]
 async fn the_export_labels_each_check_in_with_the_frequency_it_was_worked_on() {
     // On the personal-data export (`self_check_ins`). The
     // fixture QSYs BETWEEN two self check-ins on the same connection; a
     // never-moving one cannot tell the frozen, live and correct reads apart.
-    use netroll_adapters::pg::net_sessions::{AddCheckInOutcome, ChangeFrequencyOutcome};
     use netroll_domain::net::connection::Via;
+    use netroll_domain::ports::live::{AddCheckInOutcome, ChangeFrequencyOutcome};
 
     let app = test_app().await;
     let now = now_millis();
     let (cookie, account) = sign_in(&app, "mover-export@example.com").await;
     let account_id: Uuid = account["id"].as_str().expect("id").parse().expect("uuid");
     app.state
+        .identity
         .accounts
         .set_callsign(account_id, "W1AW", now)
         .await
         .expect("set callsign");
-    let net = app
-        .state
-        .net_definitions
+    let net = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields("Moving Net", "fn31pr"),
             &sample_connections(),
@@ -596,14 +437,12 @@ async fn the_export_labels_each_check_in_with_the_frequency_it_was_worked_on() {
         )
         .await
         .expect("create net");
-    let session = match app
-        .state
-        .net_sessions
-        .start(&net, Some(account_id), now)
+    let session = match NetSessionRepo::new(app.pool.clone())
+        .start(&net, Some(account_id), None, now)
         .await
         .expect("start session")
     {
-        netroll_adapters::pg::net_sessions::StartOutcome::Started(row) => row,
+        netroll_domain::ports::live::StartOutcome::Started(row) => row,
         other => panic!("expected Started, got {other:?}"),
     };
     let hf = session.definition_snapshot.connections[0].id;
@@ -613,33 +452,38 @@ async fn the_export_labels_each_check_in_with_the_frequency_it_was_worked_on() {
     let app_ref = &app;
     let own_call_ref = &own_call;
     let check_in_over_hf = |at: u64| async move {
+        let check_in_id = Uuid::now_v7();
         let outcome = app_ref
             .state
-            .net_sessions
-            .add_check_in(
+            .live
+            .session_writes
+            .add_check_in(NewCheckIn {
                 session_id,
-                own_call_ref,
-                Uuid::now_v7(),
-                None,
-                None,
-                StayingStatus::InAndOut,
-                None,
-                None,
-                None,
-                CheckInSource::SelfService,
-                Some(&Via::Connection(hf)),
-                None,
-                Some(account_id),
-                at,
-            )
+                callsign: own_call_ref,
+                check_in_id,
+                client_event_id: None,
+                signal_report: None,
+                staying: StayingStatus::InAndOut,
+                name: None,
+                location: None,
+                grid: None,
+                source: CheckInSource::SelfService,
+                via: Some(&Via::Connection(hf)),
+                relayed_by: None,
+                added_by_callsign: None,
+                actor_id: Some(account_id),
+                at_millis: at,
+            })
             .await
             .expect("self check-in");
         assert!(matches!(outcome, AddCheckInOutcome::Added(_)));
+        check_in_id
     };
-    check_in_over_hf(now + 1_000).await;
+    let before = check_in_over_hf(now + 1_000).await;
     let moved = app
         .state
-        .net_sessions
+        .live
+        .session_writes
         .change_frequency(session_id, hf, 14_250_000, Some(account_id), now + 1_500)
         .await
         .expect("change frequency");
@@ -647,6 +491,7 @@ async fn the_export_labels_each_check_in_with_the_frequency_it_was_worked_on() {
         matches!(moved, ChangeFrequencyOutcome::Changed(_)),
         "{moved:?}"
     );
+    check_out(&app, session_id, account_id, before, now + 1_800).await;
     check_in_over_hf(now + 2_000).await;
 
     let (status, _headers, bytes) = send_bytes(
@@ -764,9 +609,7 @@ async fn export_reflects_empty_state_and_an_unconfigured_owned_net() {
     );
 
     // Now own a net but never configure delivery for it.
-    let owned_net = app
-        .state
-        .net_definitions
+    let owned_net = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields("Unconfigured Net", "fn31pr"),
             &sample_connections(),
@@ -816,6 +659,7 @@ async fn the_export_carries_every_favorite_past_the_page_limit() {
     let account_id: Uuid = account["id"].as_str().expect("id").parse().expect("uuid");
     let stranger = app
         .state
+        .identity
         .accounts
         .create_verified_and_attach("stranger-many@example.com", now)
         .await
@@ -826,9 +670,7 @@ async fn the_export_carries_every_favorite_past_the_page_limit() {
     // handler), so one account can favorite more than a page's worth.
     let total = DEFAULT_PAGE_LIMIT + 1;
     for i in 0..total {
-        let net = app
-            .state
-            .net_definitions
+        let net = NetDefinitionRepo::new(app.pool.clone())
             .create(
                 &sample_fields(&format!("Net {i}"), "fn31pr"),
                 &sample_connections(),
@@ -839,6 +681,7 @@ async fn the_export_carries_every_favorite_past_the_page_limit() {
             .await
             .expect("create net");
         app.state
+            .nets
             .favorites
             .add(account_id, net.id, now + i as u64)
             .await
@@ -878,9 +721,7 @@ async fn export_reports_a_discord_only_net_as_configured_without_carrying_the_ur
     let (cookie, account) = sign_in(&app, "discord-export@example.com").await;
     let account_id: Uuid = account["id"].as_str().expect("id").parse().expect("uuid");
 
-    let owned_net = app
-        .state
-        .net_definitions
+    let owned_net = NetDefinitionRepo::new(app.pool.clone())
         .create(
             &sample_fields("Discord Only Net", "fn31pr"),
             &sample_connections(),
@@ -891,6 +732,7 @@ async fn export_reports_a_discord_only_net_as_configured_without_carrying_the_ur
         .await
         .expect("create owned net");
     app.state
+        .nets
         .delivery_configs
         .set(
             owned_net.id,

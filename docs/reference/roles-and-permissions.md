@@ -16,7 +16,7 @@ and platform admin — and they don't imply each other.
 | Axis | Scope | Granted by |
 |------|-------|-----------|
 | Ownership | One net definition | Another owner of that net |
-| Session role | One session | An Owner or NCS of that session |
+| Session role | One session | An Owner or NCS of that session; NCS by an Owner only |
 | Platform admin | The whole instance | The instance's `ADMIN_ACCOUNT_EMAILS` configuration |
 
 Platform admin is not a super-role over nets. Its capability set is deliberately bounded and
@@ -35,7 +35,9 @@ Capabilities nest: **Owner ⊃ NCS ⊃ Logger ⊃ Relay ⊃ Participant**.
 | Participant | A signed-in operator with a callsign, acting on their own entry only. |
 | Viewer | Anyone reading a session. No account required. |
 
-A session has exactly one active NCS at a time, decided server-side.
+A session has exactly one active NCS at a time, decided server-side. A role may grant only the
+roles below its own, so only an Owner can give someone the NCS role, and with it the chance to
+take a hand-off.
 
 > **The Relay role and the "relayed by" field are different things.** The **role** is an account
 > you grant, so that someone else can log check-ins on this session. The **field** is a record on
@@ -55,24 +57,30 @@ A session has exactly one active NCS at a time, decided server-side.
 | Configure delivery targets | ✅ | — | — | — | — | — |
 | Manage co-owners | ✅ | — | — | — | — | — |
 | Start a session | ✅ | — | — | — | — | — |
-| Close a session | ✅ | — | — | — | — | — |
+| Close a session | ✅ | ✅ | — | — | — | — |
 | Retune one of the session's ways in | ✅ | ✅ | — | — | — | — |
-| Hand off net control | ✅ | ✅ | — | — | — | — |
-| Claim control of a stalled session | ✅ | — | ✅ | — | — | — |
+| Hand off net control (only while you are the active NCS) | ✅ | ✅ | — | — | — | — |
+| Claim control of a stalled session | ✅ | ✅ | ✅ | — | — | — |
 | Add a check-in for another station | ✅ | ✅ | ✅ | ✅ | — | — |
 | Check yourself in | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Edit your own entry's staying status | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Edit another station's entry | ✅ | ✅ | ✅ | — | — | — |
+| Set the way in, relaying station and staying status on a check-in you logged | ✅ | ✅ | ✅ | ✅ | — | — |
 | Set a signal report | ✅ | ✅ | ✅ | — | — | — |
 | Set precedence or traffic | ✅ | ✅ | ✅ | — | — | — |
 | Set the working station | ✅ | ✅ | — | — | — | — |
 | Reorder the roster | ✅ | ✅ | — | — | — | — |
 | Set the net-level note | ✅ | ✅ | ✅ | — | — | — |
 | Remove or block a station | ✅ | ✅ | — | — | — | — |
-| Grant or revoke session roles | ✅ | ✅ | — | — | — | — |
+| Grant or revoke the Logger or Relay role | ✅ | ✅ | — | — | — | — |
+| Grant or revoke the NCS role | ✅ | — | — | — | — | — |
 | Export CSV or ADIF | ✅ | ✅ | — | — | — | — |
 
 Checking yourself in additionally requires a verified email and a reserved callsign.
+
+A Relay edits a check-in only to set those three fields, and only on one it logged itself; the
+server refuses a value in any other field from a Relay, except the callsign, which it keeps as
+stored, and refuses any check-in someone else logged.
 
 ## Staff-only fields
 

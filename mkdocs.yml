@@ -5,7 +5,7 @@
 # Preview locally without installing anything on the host:
 #
 #   podman run --rm -it -p 8000:8000 -v "$PWD":/docs:ro \
-#     --security-opt label=disable docker.io/squidfunk/mkdocs-material \
+#     --security-opt label=disable docker.io/squidfunk/mkdocs-material@sha256:51b87149d227691486b5f08993d28c65ca7e4990010664b697265b8e6fcd5287 \
 #     serve --dev-addr 0.0.0.0:8000
 #
 # Nav is EXPLICIT and must stay that way. MkDocs has no per-page ordering
@@ -77,6 +77,7 @@ nav:
           - Webhook payload: reference/webhook-payload.md
           - Discord message: reference/discord-message.md
           - Roles and permissions: reference/roles-and-permissions.md
+          - Keyboard: reference/keyboard.md
           - Glossary: reference/glossary.md
           - Vocabulary: reference/vocabulary.md
 
@@ -173,10 +174,10 @@ extra_css:
 # bundle expects (mermaid@11 at Material 9.7.7).
 #
 # ON A MATERIAL UPGRADE — that is, any bump of the digest on the Containerfile's
-# `FROM … AS docs` stage, which is pinned again in .github/workflows/ci.yml's
-# docs-build step and asserted equal by netroll-adapters'
-# `conventions_pinned_digests_agree` test — re-check the mermaid major the new bundle names and re-pin this
-# file to match, alongside re-diffing the vendored partials in overrides/. Both
+# `FROM … AS docs` stage, which netroll-adapters'
+# `conventions_build_inputs_are_pinned` test holds equal to every other copy of
+# it — re-check the mermaid major the new bundle names and re-pin this file to
+# match, alongside re-diffing the vendored partials in overrides/. Both
 # obligations hang off that one digest.
 #
 # md-mermaid-csp.js is project code, not vendored, and must load after mermaid:

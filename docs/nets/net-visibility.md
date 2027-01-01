@@ -3,7 +3,7 @@ title: "Net visibility"
 description: "How NetRoll's Listed and Unlisted net visibility works, what a link token protects, and why unlisted is not the same thing as private."
 docType: "concept"
 audience: ["operator", "participant"]
-lastVerified: "2026-08-30"
+lastVerified: "2026-12-03"
 ---
 
 # Net visibility
@@ -18,7 +18,7 @@ one for a club net, a training net, or a private schedule.
 ```mermaid
 flowchart TD
     A[Visitor] --> B{How did they arrive?}
-    B -->|Discovery landing page| C[Discovery query]
+    B -->|The directory| C[Discovery query]
     B -->|Direct link with token| D[Token lookup]
     C --> E[Listed nets only]
     D --> F{Token valid?}
@@ -28,22 +28,23 @@ flowchart TD
 ```
 
 Discovery queries return Listed nets only. Unlisted nets are excluded from every discovery
-result — the hero, the upcoming list, filters, and sorts.
+result — every section, every filter and every sort.
 
 **Every net has a link token** — a non-guessable value in the URL, not derived from the net's
-id, so nobody can walk ids to find a net. For an Unlisted net the token is the only way in. For
-a Listed net it is a second way in alongside discovery, and discovery links the title to it. A
-request to the permalink URL without a valid token is refused — a Listed net is still reachable
-through discovery without one.
+id, so nobody can walk ids to find a net. For an Unlisted net the token is the only way to its
+page, though a live session also opens from its own live address. For a Listed net it is a second
+way in alongside discovery, and discovery links the title to it. A request to the permalink
+URL without a valid token is refused — a Listed net is still reachable through discovery without
+one.
 
 ## Key terms
 
 | Term | Definition |
 |------|-----------|
 | Listed | The default. The net and its scheduled occurrences appear in discovery. |
-| Unlisted | The net never appears in discovery. It is reachable only through its link token URL. |
+| Unlisted | The net never appears in discovery. Its page is reachable only through its link token URL; a live session of it also opens from its live address. |
 | Link token | A non-guessable token in a net's permalink URL. Every net has one, whatever its visibility. Not derived from the net's id. |
-| Discovery | The public landing surface: the active-now hero plus the filterable upcoming list. |
+| Discovery | The public directory: live nets under **On the air**, then upcoming nets by when they start, with filters. |
 
 ## Limits and considerations
 
@@ -70,5 +71,5 @@ deter scraping. Over the threshold, the server returns HTTP 429 with retry infor
 ## Related tasks
 
 - [Create a net](create-a-net.md) — where you choose visibility, and how to share a link token
-- [Schedule a net](schedule-a-net.md) — only Listed nets appear in the upcoming list
+- [Schedule a net](schedule-a-net.md) — only Listed nets appear in the directory
 - [Join a net](../getting-started/join-a-net.md) — the visitor's side of discovery

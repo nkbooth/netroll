@@ -1,271 +1,27 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for identifying-email change:
-//! real router, real Postgres (testcontainers), capturing fake mailer that
+//! real router, real Postgres (a database of its own), capturing fake mailer that
 //! records WHICH mail fired. Asserts status codes, problem+json `type`
 //! slugs, body values, captured-mail recipients/kinds, and storage effects
 //! — never message prose (house TDD rule).
 
-use std::sync::{Arc, Mutex};
+mod support;
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
 use netroll_app::known_addresses::KnownAddresses;
 use netroll_domain::auth::hash_token;
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use netroll_domain::profile::gravatar_url;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::{record_consent, sign_in, token_from_link};
+use support::app::{TestApp, test_app, test_app_configured};
+use support::http::send_json;
 use tower::ServiceExt;
-
-/// One recorded mail: which method fired, the recipient, and the payload
-/// (the link for magic-link/email-change, the new address for the notice).
-#[derive(Clone)]
-struct SentMail {
-    kind: &'static str,
-    to: String,
-    payload: String,
-}
-
-/// Mailer that records sends (with the firing method) instead of speaking SMTP.
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<SentMail>>,
-}
-
-impl CapturingMailer {
-    fn record(&self, kind: &'static str, to: &str, payload: &str) {
-        self.sent.lock().expect("mailer lock").push(SentMail {
-            kind,
-            to: to.to_owned(),
-            payload: payload.to_owned(),
-        });
-    }
-
-    fn of_kind(&self, kind: &str) -> Vec<SentMail> {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .iter()
-            .filter(|m| m.kind == kind)
-            .cloned()
-            .collect()
-    }
-
-    fn count(&self) -> usize {
-        self.sent.lock().expect("mailer lock").len()
-    }
-
-    /// The most recent magic-link link (drives the sign-in helper).
-    fn last_magic_link(&self) -> String {
-        self.of_kind("magic-link")
-            .last()
-            .expect("at least one magic link sent")
-            .payload
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.record("magic-link", to, link);
-            Ok(())
-        })
-    }
-
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.record("email-change", to, link);
-            Ok(())
-        })
-    }
-
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.record("email-change-notice", to, new_email);
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    /// The container's pool, so a test can assert storage effects directly
-    /// (a capped request must write NO `email_change_tokens` row).
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    test_app_configured(|state| state).await
-}
-
-/// Builds a test app whose `AppState` is passed through `customize` before use —
-/// the seam aggregate/reserve-cap tests use to pin tiny budgets
-/// (mirrors `api_auth.rs`'s `test_app_configured`).
-async fn test_app_configured(customize: impl FnOnce(AppState) -> AppState) -> TestApp {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = customize(AppState::new(
-        pool.clone(),
-        mailer.clone(),
-        "http://localhost:5173".into(),
-    ));
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("read body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-fn token_from_link(link: &str) -> String {
-    link.split_once("token=")
-        .expect("link carries a token")
-        .1
-        .to_owned()
-}
-
-/// Signs `email` all the way in (magic-link → session). Returns the session
-/// cookie and the account body from the 201.
-async fn sign_in(app: &TestApp, email: &str) -> (String, Value) {
-    let magic_links_before = app.mailer.of_kind("magic-link").len();
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    // A capped `create_magic_link` is ALSO a 202 with no send, and
-    // `last_magic_link()` would then silently hand back the previous caller's
-    // already-consumed link — surfacing as an opaque 401, not as the cap. The
-    // cap tests below count general-pool cells per sign-in; witness the send.
-    assert_eq!(
-        app.mailer.of_kind("magic-link").len(),
-        magic_links_before + 1,
-        "signing in {email} must spend exactly one magic-link send"
-    );
-
-    let token = token_from_link(&app.mailer.last_magic_link());
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route request");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("201 sets the session cookie")
-        .to_str()
-        .expect("cookie header is ascii")
-        .split(';')
-        .next()
-        .expect("cookie pair")
-        .to_owned();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("read body");
-    let account: Value = serde_json::from_slice(&bytes).expect("account body");
-    (cookie, account)
-}
-
-async fn record_consent(app: &TestApp, cookie: &str) {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-}
 
 /// Signs in and records consent — the email-change request is gated on
 /// `ConsentedAccount`.
@@ -455,7 +211,7 @@ async fn requesting_an_email_another_account_holds_is_409_with_no_token_and_no_m
 
     // Count immediately before the request so intervening sign-in mail does
     // not muddy the "this request sent nothing" assertion.
-    let mail_before = app.mailer.count();
+    let mail_before = app.mailer.sent_count();
     let (status, problem) = send_json(
         app.router(),
         "POST",
@@ -467,7 +223,7 @@ async fn requesting_an_email_another_account_holds_is_409_with_no_token_and_no_m
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(problem["type"], "/errors/email-taken");
     assert_eq!(
-        app.mailer.count(),
+        app.mailer.sent_count(),
         mail_before,
         "a taken target issues no confirmation mail"
     );
@@ -638,6 +394,7 @@ async fn confirming_an_expired_token_is_401_email_change_expired() {
     let raw = b"expired-change-token-32-bytes!!!";
     let hash = hash_token(raw);
     app.state
+        .identity
         .email_changes
         .issue(account_id, "new@example.com", hash, 1_000)
         .await
@@ -915,7 +672,7 @@ async fn an_authenticated_caller_draws_the_reserve_without_known_addresses_membe
     let mut app = two_tier_capped_app(1, 2).await;
     // The sign-in spends the general pool's only cell; the reserve is untouched.
     let (cookie, _) = sign_in_and_consent(&app, "op@example.com").await;
-    app.state.known_addresses = Arc::new(KnownAddresses::new());
+    app.state.identity.known_addresses = Arc::new(KnownAddresses::new());
     let tokens_before = email_change_token_count(&app.pool).await;
 
     // Two reserve cells, two admits — each to an address that has NEVER signed
@@ -1122,7 +879,7 @@ async fn a_capped_request_never_reaches_the_taken_probe() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(app.mailer.of_kind("email-change").len(), 1);
     let tokens_before = email_change_token_count(&app.pool).await;
-    let mail_before = app.mailer.count();
+    let mail_before = app.mailer.sent_count();
 
     let taken = email_change_surface(app.router(), &cookie, "taken@example.com").await;
     let untaken = email_change_surface(app.router(), &cookie, "nobody@example.com").await;
@@ -1145,7 +902,7 @@ async fn a_capped_request_never_reaches_the_taken_probe() {
         "a capped response carries no Retry-After"
     );
     assert_eq!(
-        app.mailer.count(),
+        app.mailer.sent_count(),
         mail_before,
         "neither capped request sent any mail"
     );
@@ -1153,5 +910,78 @@ async fn a_capped_request_never_reaches_the_taken_probe() {
         email_change_token_count(&app.pool).await,
         tokens_before,
         "neither capped request wrote a token"
+    );
+}
+
+/// Requests an email change to `target` as `cookie` and returns the status.
+async fn request_change(app: &TestApp, cookie: &str, target: &str) -> StatusCode {
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        REQUEST_URI,
+        Some(json!({ "email": target })),
+        Some(cookie),
+    )
+    .await;
+    status
+}
+
+/// One account's share of the general pool. Past it, the account falls to the
+/// reserve as a spent general pool does, and once that is spent too it gets the
+/// silent 202. Another account still draws the general pool.
+#[tokio::test]
+async fn an_account_past_its_share_falls_to_the_reserve_while_the_general_pool_stays_open() {
+    // A share of two keeps every request inside the per-account quota of five,
+    // which is checked first and would otherwise answer 429 before the share
+    // is ever reached. Installed after the sign-ins, which arrive with no client
+    // address and would spend the client share's one shared bucket.
+    //
+    // The general pool is sized exactly: the two sign-ins, the account's share,
+    // and one cell for the other account. Were the general pool drawn before the
+    // share, the refused request would take that last cell.
+    const ACCOUNT_SHARE: usize = 2;
+    const SIGN_INS: usize = 2;
+    let mut app = two_tier_capped_app((SIGN_INS + ACCOUNT_SHARE + 1) as u32, 1).await;
+    let (account, _) = sign_in_and_consent(&app, "op@example.com").await;
+    let (other, _) = sign_in_and_consent(&app, "other@example.com").await;
+    app.state = app
+        .state
+        .clone()
+        .with_magic_link_share_for_tests(ACCOUNT_SHARE as u32);
+
+    for n in 0..ACCOUNT_SHARE {
+        assert_eq!(
+            request_change(&app, &account, &format!("share{n}@example.com")).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(app.mailer.of_kind("email-change").len(), ACCOUNT_SHARE);
+
+    // Past the share with the general pool still open: the reserve's one cell.
+    request_change(&app, &account, "reserve@example.com").await;
+    assert_eq!(
+        app.mailer.of_kind("email-change").len(),
+        ACCOUNT_SHARE + 1,
+        "the reserve serves the account its share refused"
+    );
+
+    let tokens_before = email_change_token_count(&app.pool).await;
+    assert_eq!(
+        request_change(&app, &account, "silent@example.com").await,
+        StatusCode::ACCEPTED,
+        "a refusal is the silent 202"
+    );
+    assert_eq!(
+        app.mailer.of_kind("email-change").len(),
+        ACCOUNT_SHARE + 1,
+        "share and reserve both spent: no mail"
+    );
+    assert_eq!(email_change_token_count(&app.pool).await, tokens_before);
+
+    request_change(&app, &other, "other-target@example.com").await;
+    assert_eq!(
+        app.mailer.of_kind("email-change").len(),
+        ACCOUNT_SHARE + 2,
+        "another account draws the general pool on its own share"
     );
 }

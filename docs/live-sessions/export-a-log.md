@@ -3,7 +3,7 @@ title: "Export a log"
 description: "Download a closed NetRoll session as CSV for the full roster or ADIF for the net-control-perspective log, both generated from the session's event log."
 docType: "howto"
 audience: ["operator"]
-lastVerified: "2026-09-04"
+lastVerified: "2026-12-03"
 ---
 
 # Export a log
@@ -22,27 +22,41 @@ worked from the net-control perspective, for your logging program.
 
 Open the session. Its summary renders from the folded event log.
 
+![A closed session's summary: Net closed: Friday Night ARES Check, who closed it and when, check-in count, traffic, duration and states](../assets/screenshots/export-a-log-step-1.png)
+
 ### Step 2: Download CSV
 
-Download the CSV export. It carries every captured field for every entry:
+Download the CSV export. It carries these columns for every check-in:
 
 - Callsign, name, location and grid
-- Role, source, entering operator
+- Source, and the entering operator
 - Signal report, staying status
 - Precedence and traffic
-- Timestamps
-- Per-station staff and public notes, and net-level notes
+- **Worked** — `true` when net control worked the station in any round of the roll call
+- **Outcomes** — the station's outcome in each round it was called, oldest first:
+  `1:worked 2:no-answer` reads worked in round 1, no answer in round 2. The round in progress
+  when the session closed is included, and a round the station was not called in is left out.
+  The cell is empty when the station was never called.
+- Per-station staff and public notes
 - **The way in** — which of the net's connections that station actually arrived on, written the
   way it reads on screen ("HF — 14.230 MHz", "EchoLink — 12345"), as that connection stood when
   the station checked in — a net that moved frequency afterwards does not rewrite it. The cell is
   empty when nobody recorded one, which is not the same as the station having arrived on the
   net's first connection. If net control typed a way in the net does not list, the cell carries
   their words.
+- **Relayed by** — the callsign of the station that relayed this one, empty when none did
+- **Checked in at** — when the station checked in
+
+![The closed summary's Download CSV button, focused, beside Download ADIF](../assets/screenshots/export-a-log-step-2.png)
+
+The net note is not in the CSV; it stays on the console.
 
 ### Step 3: Download ADIF
 
 Download the ADIF export for a valid ADIF file representing the net as worked from the net
 control station's perspective. Import it into your logging program.
+
+![The closed summary's Download ADIF button, focused, beside Download CSV](../assets/screenshots/export-a-log-step-3.png)
 
 **Each QSO is described by the way that station came in on, not by the net's headline
 frequency.** On a cross-mode net that matters: a station that checked in over EchoLink gets
@@ -64,6 +78,15 @@ nothing truthful to put there, and an ADIF file reaches LoTW and QRZ and cannot 
 Open the CSV. Its row count matches the roster in the on-screen summary, and the entries are in
 the same order — both are generated from the same event log, so the export reflects the session
 exactly as it ran.
+
+## Column changes
+
+Columns are never reordered silently. When one is added, it goes in a fixed place and is noted
+here.
+
+- **2026-10-17:** `outcomes` was inserted immediately after `worked`. Every column after it moved
+  one place to the right, so a tool that reads the CSV by column position rather than by header
+  name must re-map.
 
 ## Spreadsheet safety
 

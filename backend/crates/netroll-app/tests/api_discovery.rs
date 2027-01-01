@@ -1,160 +1,23 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for the PUBLIC discovery landing endpoint: real router,
-//! real Postgres (testcontainers), capturing mailer. Asserts status codes, the
+//! real Postgres (a database of its own), capturing mailer. Asserts status codes, the
 //! `{ activeNow, upcoming }` wire shape, the load-bearing REDACTION (no owner
 //! ids leak; a Listed net's link token is served on purpose, an Unlisted one's
 //! never is), membership, filter/sort behaviour and problem+json validation.
 
-use std::sync::{Arc, Mutex};
+mod support;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use support::accounts::sign_in_consent_callsign;
+use support::app::{TestApp, test_app};
+use support::http::send_json;
+use support::nets::start_session;
 use tower::ServiceExt;
-
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    /// Direct Postgres access, for the one test that must diverge the table's
-    /// HEAP order from its `position` order — a thing no endpoint can do,
-    /// because `replace_connections` always rewrites the set in dense position
-    /// order. `api_net_definitions.rs`'s own pin set the precedent.
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
 
 /// GET returning the RAW response body string (for substring-absence assertions
 /// that must inspect the exact bytes on the wire).
@@ -204,69 +67,6 @@ async fn get_untyped(router: Router, uri: &str) -> (StatusCode, String, String) 
     )
 }
 
-async fn sign_in_and_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    cookie
-}
-
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let cookie = sign_in_and_consent(app, email).await;
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
 /// Creates a net from `overrides` merged over the minimal valid body, returns
 /// the created definition body.
 async fn create_net(app: &TestApp, cookie: &str, overrides: Value) -> Value {
@@ -312,20 +112,6 @@ async fn schedule_future(app: &TestApp, cookie: &str, id: &str, start: &str) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-}
-
-/// Starts a live session on `id` and returns its session id.
-async fn start_session(app: &TestApp, cookie: &str, id: &str) -> String {
-    let (status, session) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    session["id"].as_str().expect("session id").to_owned()
 }
 
 #[tokio::test]
@@ -870,7 +656,7 @@ async fn a_structurally_invalid_query_string_answers_in_problem_json_unauthentic
 // IP-keyed read governor on the public reads.
 //
 // These MUST drive `api_router_ip_limited` and inject `ConnectInfo`: a
-// `SmartIpKeyExtractor` layer is only exercised when a peer/forwarded IP is
+// governor's client-IP key is only decided when a peer/forwarded IP is
 // present (the bare `api_router` used by every other test has no governor by
 // design — see the regression guard below). Modeled on the auth IP-layer
 // tests (`api_auth.rs`). Asserts LOGIC — status codes, the `/errors/rate-limited`
@@ -923,7 +709,7 @@ async fn public_reads_are_ip_throttled_eventually_with_retry_after_and_slug() {
     // by-token returns 404 under threshold (the layer runs BEFORE the handler,
     // so it throttles regardless of the handler's own status).
     //
-    // NOTE: `SmartIpKeyExtractor`'s key is an `IpAddr` — it DROPS the port. Two
+    // NOTE: the governor's key is the client `IpAddr` — it DROPS the port. Two
     // peers that differ only in port (e.g. `127.0.0.1:41001` vs `127.0.0.1:41002`)
     // collapse into the SAME bucket. Each scenario below therefore varies the IP
     // octet, not the port, so the two loops genuinely exercise independent buckets
@@ -964,7 +750,7 @@ async fn public_reads_under_threshold_are_never_throttled() {
 
     let app = test_app().await;
     let router = api_router_ip_limited(app.state.clone());
-    // Distinct IPs (NOT just distinct ports — `SmartIpKeyExtractor`'s key is an
+    // Distinct IPs (NOT just distinct ports — the governor's key is an
     // `IpAddr`, which drops the port) so each endpoint's under-threshold loop
     // below spends its OWN bucket. Sharing one IP across both loops would make
     // their combined total (`under * 2`) equal `READ_BURST` exactly — the
@@ -1069,8 +855,8 @@ async fn read_governor_isolates_distinct_forwarded_client_ips() {
 async fn bare_api_router_has_no_read_governor_and_never_500s() {
     // Regression guard: the bare `api_router` (what `app.router()` builds,
     // and what every other test drives) carries NO governor and NO `ConnectInfo`
-    // dependency. If the read governor were layered here, `SmartIpKeyExtractor`
-    // would fail to extract a key and 500. Drive both public reads with no
+    // dependency. If the read governor were layered here, its key extractor
+    // would find no client IP and 500. Drive both public reads with no
     // ConnectInfo and assert the honest handler status, never a 500.
     let app = test_app().await;
 
@@ -2776,5 +2562,336 @@ async fn a_dropped_upcoming_row_inside_the_served_window_cannot_make_upcoming_re
     assert!(
         !ids.contains(&damaged_id),
         "the damaged definition is the one that dropped"
+    );
+}
+
+/// The `activeNow` card for definition `id`, or `None` when the filter excluded it.
+fn active_now_row<'a>(body: &'a Value, id: &str) -> Option<&'a Value> {
+    body["activeNow"]
+        .as_array()
+        .expect("activeNow array")
+        .iter()
+        .find(|r| r["id"].as_str() == Some(id))
+}
+
+#[tokio::test]
+async fn a_filter_narrows_active_now_and_names_the_live_cards_matched_connection() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let (two_meter, connection_ids) = multi_connection_net(
+        &app,
+        &cookie,
+        "Two Meter Live Net",
+        json!([
+            rf("hf", 14_230_000, "20m", "ssb"),
+            rf("repeater", 145_230_000, "2m", "fm"),
+        ]),
+    )
+    .await;
+    let twenty_only = create_net(&app, &cookie, json!({ "title": "HF Only Live Net" })).await;
+    let twenty_only = twenty_only["id"].as_str().expect("id").to_owned();
+    start_session(&app, &cookie, &two_meter).await;
+    start_session(&app, &cookie, &twenty_only).await;
+
+    let (status, body) = send_json(app.router(), "GET", "/api/discovery?band=2m", None, None).await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let card = active_now_row(&body, &two_meter).expect("the 2m net is live and matches");
+    assert!(
+        active_now_row(&body, &twenty_only).is_none(),
+        "the live net with no 2m way is filtered out: {}",
+        body["activeNow"]
+    );
+    assert_eq!(
+        card["matchedConnectionId"].as_str(),
+        Some(connection_ids[1].as_str()),
+        "the live card names the connection that matched, the position-1 one"
+    );
+
+    let (_, unfiltered) = send_json(app.router(), "GET", "/api/discovery", None, None).await;
+    let card = active_now_row(&unfiltered, &two_meter).expect("unfiltered lists the net");
+    assert!(
+        card["matchedConnectionId"].is_null(),
+        "no connection filter, so nothing matched"
+    );
+    assert!(active_now_row(&unfiltered, &twenty_only).is_some());
+}
+
+#[tokio::test]
+async fn a_live_card_is_filtered_on_the_sessions_connections_not_the_definitions() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let created = create_net(&app, &cookie, json!({ "title": "Rewritten Live Net" })).await;
+    let id = created["id"].as_str().expect("id").to_owned();
+    let version = created["definitionVersion"].as_i64().expect("version");
+    put_connections(
+        &app,
+        &cookie,
+        &id,
+        version,
+        json!([{ "kind": "allstar", "node": "54321" }]),
+    )
+    .await;
+    start_session(&app, &cookie, &id).await;
+    let after_start = sqlx::query_scalar::<_, i32>(
+        "SELECT definition_version FROM net_definitions WHERE id = $1",
+    )
+    .bind(uuid::Uuid::parse_str(&id).expect("uuid"))
+    .fetch_one(&app.pool)
+    .await
+    .expect("definition version");
+    put_connections(
+        &app,
+        &cookie,
+        &id,
+        after_start as i64,
+        json!([{ "kind": "echolink", "node": "99999" }]),
+    )
+    .await;
+
+    let (_, by_session) = send_json(
+        app.router(),
+        "GET",
+        "/api/discovery?kind=allstar",
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        active_now_row(&by_session, &id).is_some(),
+        "the session is still on its AllStar node: {}",
+        by_session["activeNow"]
+    );
+    let (_, by_definition) = send_json(
+        app.router(),
+        "GET",
+        "/api/discovery?kind=echolink",
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        active_now_row(&by_definition, &id).is_none(),
+        "only the definition has an EchoLink way, and the card is the session's: {}",
+        by_definition["activeNow"]
+    );
+}
+
+#[tokio::test]
+async fn the_active_now_cut_is_made_before_the_filter_so_a_cut_net_stays_unreachable() {
+    // The template session starts last, so it is the one past the bound. Title
+    // is the filter because every seeded session copies the template's
+    // snapshot: their connections cannot tell them apart, their titles can.
+    let app = test_app().await;
+    let live = seed_live_listed_sessions(&app, ACTIVE_NOW_LIMIT + 1, None).await;
+    let template_session = live.last().expect("the template session").to_string();
+
+    let (status, body) = send_json(
+        app.router(),
+        "GET",
+        "/api/discovery?q=Snapshot%20Template",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert!(
+        active_now_ids(&body).is_empty(),
+        "the only matching net was cut before filtering, so no filter reveals it"
+    );
+    assert_eq!(
+        truncated(&body),
+        vec!["activeNow".to_owned()],
+        "the cut is still named although the filtered collection is empty"
+    );
+
+    let (_, unfiltered) = send_json(app.router(), "GET", "/api/discovery", None, None).await;
+    assert_eq!(
+        active_now_ids(&unfiltered).len() as i64,
+        ACTIVE_NOW_LIMIT,
+        "unfiltered, the bound's worth of cards is served"
+    );
+    // Without this, an empty filtered answer would also be what a title filter
+    // that never matches a live card produces.
+    assert!(
+        !active_now_ids(&unfiltered).contains(&template_session),
+        "the template is the card past the bound, so its emptiness is the cut's doing"
+    );
+}
+
+#[tokio::test]
+async fn a_live_card_is_judged_on_its_definitions_title_geography_and_taxonomy() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let wanted = create_net(
+        &app,
+        &cookie,
+        json!({
+            "title": "Alpha Live Net",
+            "country": "USA",
+            "state": "CT",
+            "grid": "FN31pr",
+            "netCategory": "traffic",
+            "netType": "open"
+        }),
+    )
+    .await;
+    let other = create_net(
+        &app,
+        &cookie,
+        json!({
+            "title": "Bravo Live Net",
+            "country": "Canada",
+            "state": "ON",
+            "grid": "EN82lk",
+            "netCategory": "ares-races",
+            "netType": "roll-call"
+        }),
+    )
+    .await;
+    let wanted = wanted["id"].as_str().expect("id").to_owned();
+    let other = other["id"].as_str().expect("id").to_owned();
+    start_session(&app, &cookie, &wanted).await;
+    start_session(&app, &cookie, &other).await;
+
+    for filter in [
+        "q=alpha",
+        "country=usa",
+        "state=ct",
+        "grid=fn31pr",
+        "category=traffic",
+        "type=open",
+    ] {
+        let (status, body) = send_json(
+            app.router(),
+            "GET",
+            &format!("/api/discovery?{filter}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{filter}: got {body}");
+        assert!(
+            active_now_row(&body, &wanted).is_some(),
+            "{filter}: the live net it describes is served: {}",
+            body["activeNow"]
+        );
+        assert!(
+            active_now_row(&body, &other).is_none(),
+            "{filter}: the live net it does not describe is filtered out: {}",
+            body["activeNow"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_filtered_request_with_a_live_net_echoes_exactly_the_filters_it_applied() {
+    let app = test_app().await;
+    let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let created = create_net(&app, &cookie, json!({ "title": "Echo Live Net" })).await;
+    start_session(&app, &cookie, created["id"].as_str().expect("id")).await;
+
+    let (status, body) = send_json(
+        app.router(),
+        "GET",
+        "/api/discovery?q=echo&band=20m&kind=hf",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(
+        body["applied"],
+        json!({ "q": "echo", "band": "20m", "kind": "hf", "sort": "time" }),
+        "the echo's key set is what was applied, no more"
+    );
+    assert_eq!(
+        active_now_ids(&body).len(),
+        1,
+        "the live net matches all three"
+    );
+}
+
+#[tokio::test]
+async fn read_governor_ignores_forwarded_for_from_a_peer_outside_trusted_proxies() {
+    use netroll_app::http::api_router_ip_limited;
+    use netroll_app::http::rate_limit::{READ_BURST, read_replenish_period};
+    use std::net::SocketAddr;
+
+    let proxies = netroll_app::config::resolve_trusted_proxies(Some("10.0.0.0/8".into()))
+        .expect("valid TRUSTED_PROXIES");
+    let app = test_app().await;
+    let router = api_router_ip_limited(app.state.clone().with_trusted_proxies(proxies));
+    let direct_peer = SocketAddr::from(([192, 0, 2, 20], 41_030));
+
+    // Every read names a fresh forwarded client; from an untrusted peer they
+    // must all land in the peer's one bucket.
+    let total = 2 * READ_BURST + 5;
+    let started = std::time::Instant::now();
+    let mut statuses = Vec::new();
+    for n in 0..total {
+        let (status, _, _) = get_via_ip_limited(
+            router.clone(),
+            "/api/discovery",
+            direct_peer,
+            Some(&format!("203.0.113.{}", n % 250)),
+        )
+        .await;
+        statuses.push(status);
+    }
+    let elapsed = started.elapsed();
+
+    let burst = READ_BURST as usize;
+    assert!(
+        statuses[..burst].iter().all(|s| *s == StatusCode::OK),
+        "the burst is admitted: {statuses:?}"
+    );
+    // The governor refills on the wall clock, so the read after the burst is
+    // not always the first refused. What one bucket can never do is admit
+    // more than its burst plus what the clock refilled in a window that
+    // encloses every read.
+    let refilled = (elapsed.as_nanos() / read_replenish_period().as_nanos()) as usize;
+    let admitted = statuses
+        .iter()
+        .filter(|s| **s != StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert!(
+        admitted <= burst + refilled,
+        "a spoofed header must not buy fresh read buckets: {admitted} of {total} admitted in \
+         {elapsed:?}, one bucket allows {burst} + {refilled} refilled"
+    );
+}
+
+#[tokio::test]
+async fn ip_limited_router_without_a_peer_address_answers_500() {
+    use netroll_app::http::api_router_ip_limited;
+
+    let app = test_app().await;
+    let unset = api_router_ip_limited(app.state.clone());
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/discovery")
+        .body(Body::empty())
+        .expect("build request");
+    let status = unset.oneshot(request).await.expect("route").status();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unset, no peer and no header: no key"
+    );
+
+    let proxies = netroll_app::config::resolve_trusted_proxies(Some("10.0.0.0/8".into()))
+        .expect("valid TRUSTED_PROXIES");
+    let set = api_router_ip_limited(app.state.clone().with_trusted_proxies(proxies));
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/discovery")
+        .header("x-forwarded-for", "203.0.113.5")
+        .body(Body::empty())
+        .expect("build request");
+    let status = set.oneshot(request).await.expect("route").status();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "set, no peer: a header alone decides nothing"
     );
 }

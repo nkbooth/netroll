@@ -1,244 +1,21 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Full-loop API tests for the per-net delivery-config sub-resource: real
-//! router, real Postgres (testcontainers), capturing mailer.
+//! router, real Postgres (a database of its own), capturing mailer.
 //! Asserts status codes, problem+json type slugs, the reveal-once secret
 //! lifecycle, ownership refusals, and DB side-effects — never message prose
 //! (house TDD rule).
 
-use std::sync::{Arc, Mutex};
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::sign_in_consent_callsign;
+use support::app::{TestApp, test_app};
+use support::http::send_json;
+use support::nets::create_net;
+use support::staff::make_staff;
 use uuid::Uuid;
-
-#[derive(Default)]
-struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
-}
-
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("mailer lock")
-            .last()
-            .expect("at least one mail sent")
-            .1
-            .clone()
-    }
-}
-
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        new_email: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), new_email.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
-async fn test_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into());
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send_json(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let response = router.oneshot(request).await.expect("route request");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("body is JSON")
-    };
-    (status, json)
-}
-
-async fn sign_in_and_consent(app: &TestApp, email: &str) -> String {
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build request");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-
-    let (status, _) = send_json(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    cookie
-}
-
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> String {
-    let cookie = sign_in_and_consent(app, email).await;
-    let (status, _) = send_json(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    cookie
-}
-
-fn minimal_definition_json() -> Value {
-    json!({
-        "title": "Sunday Traffic Net",
-        "connections": [
-            { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-        ],
-        "netCategory": "traffic",
-        "netType": "open"
-    })
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send_json(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(minimal_definition_json()),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("id").to_owned()
-}
 
 async fn config_row_count(app: &TestApp, id: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM net_delivery_configs WHERE definition_id = $1::uuid")
@@ -264,6 +41,7 @@ async fn owner_sets_targets_and_the_secret_is_revealed_exactly_once() {
     let app = test_app().await;
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let id = create_net(&app, &cookie).await;
+    make_staff(&app.pool, &id, &["alerts@example.com", "log@example.org"]).await;
 
     // Set emails + a valid webhook — 200, secret revealed in THIS response.
     let (status, body) = send_json(
@@ -491,6 +269,7 @@ async fn delete_clears_the_config_and_is_idempotent() {
     let app = test_app().await;
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let id = create_net(&app, &cookie).await;
+    make_staff(&app.pool, &id, &["a@example.com"]).await;
 
     let (status, _) = send_json(
         app.router(),
@@ -635,6 +414,7 @@ async fn a_put_that_omits_the_discord_key_clears_a_configured_destination() {
     let app = test_app().await;
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let id = create_net(&app, &cookie).await;
+    make_staff(&app.pool, &id, &["a@example.com"]).await;
 
     let (status, _) = send_json(
         app.router(),
@@ -665,4 +445,273 @@ async fn a_put_that_omits_the_discord_key_clears_a_configured_destination() {
         json!(null),
         "an omitted key clears the destination — a PUT replaces, it does not merge"
     );
+}
+
+// --- Only the net's staff may receive its summary ----------------------------
+
+/// PUTs `emails` as the net's whole delivery config and returns the response.
+async fn put_emails(app: &TestApp, cookie: &str, id: &str, emails: &[&str]) -> (StatusCode, Value) {
+    send_json(
+        app.router(),
+        "PUT",
+        &format!("/api/net-definitions/{id}/delivery-config"),
+        Some(json!({ "emails": emails, "webhookUrl": null })),
+        Some(cookie),
+    )
+    .await
+}
+
+/// The stored addresses, read back through the API.
+async fn stored_emails(app: &TestApp, cookie: &str, id: &str) -> Value {
+    let (status, body) = send_json(
+        app.router(),
+        "GET",
+        &format!("/api/net-definitions/{id}/delivery-config"),
+        None,
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body["emails"].clone()
+}
+
+async fn add_co_owner(app: &TestApp, owner: &str, id: &str, callsign: &str) {
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-definitions/{id}/owners"),
+        Some(json!({ "callsign": callsign })),
+        Some(owner),
+    )
+    .await;
+    assert!(status.is_success(), "add co-owner: {status}");
+}
+
+/// Starts a session on `id`, grants `callsign` the logger role on it, and
+/// closes it: the grant outlives its session, which is the only state a net
+/// with no live session can be in.
+async fn grant_on_a_closed_session(app: &TestApp, owner: &str, id: &str, callsign: &str) {
+    grant_role_on_a_closed_session(app, owner, id, callsign, "logger").await;
+}
+
+/// As [`grant_on_a_closed_session`], for any role the owner may grant.
+async fn grant_role_on_a_closed_session(
+    app: &TestApp,
+    owner: &str,
+    id: &str,
+    callsign: &str,
+    role: &str,
+) {
+    let (status, session) = send_json(
+        app.router(),
+        "POST",
+        "/api/net-sessions",
+        Some(json!({ "definitionId": id })),
+        Some(owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/roles"),
+        Some(json!({ "callsign": callsign, "role": role })),
+        Some(owner),
+    )
+    .await;
+    assert!(status.is_success(), "grant: {status}");
+    let (status, _) = send_json(
+        app.router(),
+        "POST",
+        &format!("/api/net-sessions/{session_id}/close"),
+        None,
+        Some(owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_address_outside_the_nets_staff_is_refused_by_name_and_nothing_is_written() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    // An account of its own is not enough: it must own or staff THIS net.
+    sign_in_consent_callsign(&app, "stranger@example.org", "k2xyz").await;
+    let id = create_net(&app, &owner).await;
+    let (status, _) = put_emails(&app, &owner, &id, &["owner@example.com"]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, problem) = put_emails(
+        &app,
+        &owner,
+        &id,
+        &[
+            " Outsider@Example.COM ",
+            "owner@example.com",
+            "stranger@example.org",
+        ],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["type"], "/errors/delivery-recipient-not-staff");
+    assert_eq!(
+        problem["refusedEmails"],
+        json!(["outsider@example.com", "stranger@example.org"]),
+        "exactly the outside addresses, normalized, in the order sent"
+    );
+    assert!(
+        !problem
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains('@'),
+        "no address travels in detail"
+    );
+    assert_eq!(
+        stored_emails(&app, &owner, &id).await,
+        json!(["owner@example.com"]),
+        "a refused save writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn every_kind_of_staff_may_receive_the_summary() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    sign_in_consent_callsign(&app, "co-owner@example.com", "k1own").await;
+    sign_in_consent_callsign(&app, "logger@example.com", "k1log").await;
+    let id = create_net(&app, &owner).await;
+    add_co_owner(&app, &owner, &id, "k1own").await;
+    grant_on_a_closed_session(&app, &owner, &id, "k1log").await;
+
+    let (status, body) = put_emails(
+        &app,
+        &owner,
+        &id,
+        &[
+            "owner@example.com",
+            "co-owner@example.com",
+            "  Logger@Example.COM ",
+        ],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["emails"],
+        json!([
+            "owner@example.com",
+            "co-owner@example.com",
+            "logger@example.com"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_participant_grant_does_not_make_an_account_staff() {
+    // Participant is the floor every signed-in account already stands on, and
+    // an owner can still grant it by name. Only net control, logger and relay
+    // grants make staff.
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    sign_in_consent_callsign(&app, "net-control@example.com", "k1ncs").await;
+    sign_in_consent_callsign(&app, "relay@example.com", "k1rly").await;
+    sign_in_consent_callsign(&app, "participant@example.com", "k1par").await;
+    let id = create_net(&app, &owner).await;
+    grant_role_on_a_closed_session(&app, &owner, &id, "k1ncs", "net-control").await;
+    grant_role_on_a_closed_session(&app, &owner, &id, "k1rly", "relay").await;
+    grant_role_on_a_closed_session(&app, &owner, &id, "k1par", "participant").await;
+    let granted: Vec<String> = sqlx::query_scalar(
+        "SELECT r.role FROM net_session_roles r
+           JOIN accounts a ON a.id = r.account_id
+          WHERE a.email = 'participant@example.com'",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .expect("read the participant's grants");
+    assert_eq!(
+        granted,
+        vec!["participant"],
+        "the grant is stored, so the refusal below is the role's and not a missing row's"
+    );
+
+    let staff = ["net-control@example.com", "relay@example.com"];
+    let (status, body) = put_emails(&app, &owner, &id, &staff).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, problem) = put_emails(
+        &app,
+        &owner,
+        &id,
+        &[
+            "net-control@example.com",
+            "participant@example.com",
+            "relay@example.com",
+        ],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["type"], "/errors/delivery-recipient-not-staff");
+    assert_eq!(problem["refusedEmails"], json!(["participant@example.com"]));
+    assert_eq!(
+        stored_emails(&app, &owner, &id).await,
+        json!(staff),
+        "a refused save writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_or_deleting_co_owners_address_is_refused() {
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    sign_in_consent_callsign(&app, "disabled@example.com", "k1dis").await;
+    sign_in_consent_callsign(&app, "leaving@example.com", "k1lev").await;
+    let id = create_net(&app, &owner).await;
+    add_co_owner(&app, &owner, &id, "k1dis").await;
+    add_co_owner(&app, &owner, &id, "k1lev").await;
+    sqlx::query("UPDATE accounts SET disabled_at = now() WHERE email = 'disabled@example.com'")
+        .execute(&app.pool)
+        .await
+        .expect("disable the account");
+    sqlx::query("UPDATE accounts SET deleted_at = now() WHERE email = 'leaving@example.com'")
+        .execute(&app.pool)
+        .await
+        .expect("mark the account deleting");
+
+    let (status, problem) = put_emails(
+        &app,
+        &owner,
+        &id,
+        &[
+            "owner@example.com",
+            "disabled@example.com",
+            "leaving@example.com",
+        ],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        problem["refusedEmails"],
+        json!(["disabled@example.com", "leaving@example.com"])
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_address_is_still_the_syntax_refusal_even_beside_an_outside_one() {
+    // The syntax check runs before eligibility, so an unparsed string is never
+    // echoed back as a refused recipient.
+    let app = test_app().await;
+    let owner = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
+    let id = create_net(&app, &owner).await;
+
+    let (status, problem) =
+        put_emails(&app, &owner, &id, &["not-an-email", "outsider@example.com"]).await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["type"], "/errors/delivery-config-invalid");
+    assert!(problem.get("refusedEmails").is_none());
 }

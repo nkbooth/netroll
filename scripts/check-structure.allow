@@ -1,8 +1,12 @@
 # Values scripts/check-structure.sh accepts although their class would reject
 # them: `<class> <value>`, one per line, each with its reason. An email value
-# without an `@` admits that domain and its subdomains. The list grows only when
-# the gate fires on something that belongs in the tree.
+# without an `@` admits that domain and its subdomains; an rfc1918 or a
+# host-suffix value admits only itself. The list grows only when the gate fires
+# on something that belongs in the tree.
 email n1cck.radio                  # the project's own sending domain
 email nick@n1cck.us                # the published maintainer contact
 email n1cck@onlyhams.radio         # a commit author address, seeded once from the history
 email martin.donath@squidfunk.com  # the licence attribution NOTICE must carry
+rfc1918 10.0.0.0/8                 # podman's private pool, which the TRUSTED_PROXIES docs name
+rfc1918 172.16.0.0/12              # docker's private pool, named beside it
+host-suffix host.containers.internal  # podman's public name for the host

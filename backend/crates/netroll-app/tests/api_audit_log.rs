@@ -6,23 +6,17 @@
 //! `GET /api/admin/audit-log`, and the cross-source check that no row carries
 //! PII or a secret. Asserts rows, gating decisions and absences.
 
-use std::sync::{Arc, Mutex};
+mod support;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use netroll_app::http::{AppState, api_router};
+use axum::http::StatusCode;
 use netroll_domain::admin::AdminCapability;
 use netroll_domain::audit::AuditAction;
-use netroll_domain::consent::CURRENT_TERMS_VERSION;
-use netroll_domain::ports::{BoxFuture, MailError, Mailer};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tower::ServiceExt;
+use support::accounts::{record_consent, reserve_callsign, sign_in_with_id};
+use support::app::{TestApp, test_app_configured};
+use support::http::send_json;
+use support::nets::{create_net, start_session};
 
 const ADMIN_EMAIL: &str = "admin@example.com";
 
@@ -36,243 +30,21 @@ type RawAuditRow = (
     Option<Value>,
 );
 
-#[derive(Default)]
-struct CapturingMailer {
-    /// Every (recipient, link) pair sent — the links carry raw magic-link
-    /// tokens, which the PII test proves never leak into an audit row.
-    sent: Mutex<Vec<(String, String)>>,
-}
-impl CapturingMailer {
-    fn last_link(&self) -> String {
-        self.sent
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("a mail sent")
-            .1
-            .clone()
-    }
-    fn all_links(&self) -> Vec<String> {
-        self.sent
-            .lock()
-            .expect("lock")
-            .iter()
-            .map(|p| p.1.clone())
-            .collect()
-    }
-}
-impl Mailer for CapturingMailer {
-    fn send_magic_link<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change<'a>(
-        &'a self,
-        to: &'a str,
-        link: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), link.to_owned()));
-            Ok(())
-        })
-    }
-    fn send_email_change_notice<'a>(
-        &'a self,
-        to: &'a str,
-        n: &'a str,
-    ) -> BoxFuture<'a, Result<(), MailError>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .expect("lock")
-                .push((to.to_owned(), n.to_owned()));
-            Ok(())
-        })
-    }
-}
-
-struct TestApp {
-    _container: ContainerAsync<Postgres>,
-    state: AppState,
-    mailer: Arc<CapturingMailer>,
-    pool: PgPool,
-}
-impl TestApp {
-    fn router(&self) -> Router {
-        api_router(self.state.clone())
-    }
-}
-
 async fn audit_app() -> TestApp {
-    let container = Postgres::default().start().await.expect("start postgres");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .expect("connect");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrate");
-    let mailer = Arc::new(CapturingMailer::default());
-    let state = AppState::new(pool.clone(), mailer.clone(), "http://localhost:5173".into())
-        .with_admin_allowlist(vec![ADMIN_EMAIL.to_owned()]);
-    TestApp {
-        _container: container,
-        state,
-        mailer,
-        pool,
-    }
-}
-
-async fn send(
-    router: Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
-    }
-    let request = builder
-        .body(match body {
-            Some(v) => Body::from(v.to_string()),
-            None => Body::empty(),
-        })
-        .expect("build");
-    let response = router.oneshot(request).await.expect("route");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("json")
-    };
-    (status, json)
-}
-
-/// Signs in via the full magic-link flow; returns `(session cookie, account id)`.
-async fn sign_in(app: &TestApp, email: &str) -> (String, String) {
-    let (status, _) = send(
-        app.router(),
-        "POST",
-        "/api/magic-links",
-        Some(json!({ "email": email })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let token = app
-        .mailer
-        .last_link()
-        .split_once("token=")
-        .expect("token")
-        .1
-        .to_owned();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "token": token }).to_string()))
-        .expect("build");
-    let response = app.router().oneshot(request).await.expect("route");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("pair")
-        .to_owned();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let body: Value = serde_json::from_slice(&bytes).expect("json");
-    let id = body["id"].as_str().expect("id").to_owned();
-    (cookie, id)
+    test_app_configured(|state| state.with_admin_allowlist(vec![ADMIN_EMAIL.to_owned()])).await
 }
 
 /// Signs in + records consent + reserves a callsign — the full gate to be an
 /// owner or a role-grant target.
-async fn sign_in_consent_callsign(app: &TestApp, email: &str, callsign: &str) -> (String, String) {
-    let (cookie, id) = sign_in(app, email).await;
-    let (status, _) = send(
-        app.router(),
-        "POST",
-        "/api/consents",
-        Some(json!({ "termsVersion": CURRENT_TERMS_VERSION })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = send(
-        app.router(),
-        "PUT",
-        "/api/accounts/me/callsign",
-        Some(json!({ "callsign": callsign })),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+async fn sign_in_consent_callsign_with_id(
+    app: &TestApp,
+    email: &str,
+    callsign: &str,
+) -> (String, String) {
+    let (cookie, id) = sign_in_with_id(app, email).await;
+    record_consent(app, &cookie).await;
+    reserve_callsign(app, &cookie, callsign).await;
     (cookie, id)
-}
-
-async fn create_net(app: &TestApp, cookie: &str) -> String {
-    let (status, body) = send(
-        app.router(),
-        "POST",
-        "/api/net-definitions",
-        Some(json!({
-            "title": "Sunday Traffic Net",
-            "connections": [
-                { "kind": "hf", "plannedFrequencyHz": 14_230_000, "band": "20m", "mode": "ssb" }
-            ],
-            "netCategory": "traffic",
-            "netType": "open"
-        })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("definition id").to_owned()
-}
-
-async fn start_session(app: &TestApp, cookie: &str, definition_id: &str) -> String {
-    let (status, body) = send(
-        app.router(),
-        "POST",
-        "/api/net-sessions",
-        Some(json!({ "definitionId": definition_id })),
-        Some(cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"].as_str().expect("session id").to_owned()
 }
 
 /// All audit rows for one `action`, as `(actor, target, metadata)`.
@@ -295,7 +67,7 @@ fn uuid_of(id: &str) -> uuid::Uuid {
 #[tokio::test]
 async fn a_successful_sign_in_lands_exactly_one_signed_in_row() {
     let app = audit_app().await;
-    let (_cookie, id) = sign_in(&app, "op@example.com").await;
+    let (_cookie, id) = sign_in_with_id(&app, "op@example.com").await;
     let signed_in = rows(&app.pool, AuditAction::SignedIn.as_str()).await;
     assert_eq!(signed_in.len(), 1, "one signed-in row per sign-in");
     assert_eq!(
@@ -308,8 +80,8 @@ async fn a_successful_sign_in_lands_exactly_one_signed_in_row() {
 #[tokio::test]
 async fn signing_out_lands_one_signed_out_row_with_the_self_actor() {
     let app = audit_app().await;
-    let (cookie, id) = sign_in(&app, "op@example.com").await;
-    let (status, _) = send(
+    let (cookie, id) = sign_in_with_id(&app, "op@example.com").await;
+    let (status, _) = send_json(
         app.router(),
         "DELETE",
         "/api/sessions/current",
@@ -332,12 +104,14 @@ async fn signing_out_lands_one_signed_out_row_with_the_self_actor() {
 #[tokio::test]
 async fn granting_a_role_lands_one_role_granted_row_targeting_the_grantee() {
     let app = audit_app().await;
-    let (owner, owner_id) = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
-    let (_staff, staff_id) = sign_in_consent_callsign(&app, "staff@example.com", "w2bcd").await;
+    let (owner, owner_id) =
+        sign_in_consent_callsign_with_id(&app, "owner@example.com", "w1aw").await;
+    let (_staff, staff_id) =
+        sign_in_consent_callsign_with_id(&app, "staff@example.com", "w2bcd").await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/net-sessions/{session_id}/roles"),
@@ -369,12 +143,14 @@ async fn granting_a_role_lands_one_role_granted_row_targeting_the_grantee() {
 #[tokio::test]
 async fn revoking_a_role_lands_one_role_revoked_row_written_at_the_handler() {
     let app = audit_app().await;
-    let (owner, owner_id) = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
-    let (_staff, staff_id) = sign_in_consent_callsign(&app, "staff@example.com", "w2bcd").await;
+    let (owner, owner_id) =
+        sign_in_consent_callsign_with_id(&app, "owner@example.com", "w1aw").await;
+    let (_staff, staff_id) =
+        sign_in_consent_callsign_with_id(&app, "staff@example.com", "w2bcd").await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/net-sessions/{session_id}/roles"),
@@ -384,7 +160,7 @@ async fn revoking_a_role_lands_one_role_revoked_row_written_at_the_handler() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "DELETE",
         &format!("/api/net-sessions/{session_id}/roles/{staff_id}"),
@@ -412,8 +188,8 @@ async fn revoking_a_role_lands_one_role_revoked_row_written_at_the_handler() {
 #[tokio::test]
 async fn self_deleting_lands_one_row_where_actor_equals_target_equals_self() {
     let app = audit_app().await;
-    let (cookie, id) = sign_in(&app, "leaving@example.com").await;
-    let (status, _) = send(
+    let (cookie, id) = sign_in_with_id(&app, "leaving@example.com").await;
+    let (status, _) = send_json(
         app.router(),
         "DELETE",
         "/api/accounts/me",
@@ -433,15 +209,15 @@ async fn self_deleting_lands_one_row_where_actor_equals_target_equals_self() {
 #[tokio::test]
 async fn an_unauthenticated_caller_gets_401_on_the_audit_log_endpoint() {
     let app = audit_app().await;
-    let (status, _) = send(app.router(), "GET", "/api/admin/audit-log", None, None).await;
+    let (status, _) = send_json(app.router(), "GET", "/api/admin/audit-log", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn a_signed_in_non_admin_gets_403_on_the_audit_log_endpoint() {
     let app = audit_app().await;
-    let (cookie, _) = sign_in(&app, "regular@example.com").await;
-    let (status, problem) = send(
+    let (cookie, _) = sign_in_with_id(&app, "regular@example.com").await;
+    let (status, problem) = send_json(
         app.router(),
         "GET",
         "/api/admin/audit-log",
@@ -457,9 +233,9 @@ async fn a_signed_in_non_admin_gets_403_on_the_audit_log_endpoint() {
 async fn an_admin_reads_the_audit_log_newest_first_and_the_read_is_itself_audited() {
     let app = audit_app().await;
     // Drive a few auditable events so the log has ordered content.
-    let (admin_cookie, admin_id) = sign_in(&app, ADMIN_EMAIL).await;
-    let (leaver_cookie, leaver_id) = sign_in(&app, "leaver@example.com").await;
-    let (status, _) = send(
+    let (admin_cookie, admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
+    let (leaver_cookie, leaver_id) = sign_in_with_id(&app, "leaver@example.com").await;
+    let (status, _) = send_json(
         app.router(),
         "DELETE",
         "/api/accounts/me",
@@ -469,7 +245,7 @@ async fn an_admin_reads_the_audit_log_newest_first_and_the_read_is_itself_audite
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    let (status, body) = send(
+    let (status, body) = send_json(
         app.router(),
         "GET",
         "/api/admin/audit-log",
@@ -528,11 +304,11 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
 
     // --- Drive EVERY current write-site ---
     // Admin (four bounded actions) + auth + role + deletion.
-    let (admin_cookie, _admin_id) = sign_in(&app, ADMIN_EMAIL).await;
+    let (admin_cookie, _admin_id) = sign_in_with_id(&app, ADMIN_EMAIL).await;
 
     // Auth: a plain sign-in and a sign-out.
-    let (bystander_cookie, _bystander_id) = sign_in(&app, "bystander@example.com").await;
-    let (status, _) = send(
+    let (bystander_cookie, _bystander_id) = sign_in_with_id(&app, "bystander@example.com").await;
+    let (status, _) = send_json(
         app.router(),
         "DELETE",
         "/api/sessions/current",
@@ -543,11 +319,13 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Role grant + revoke on a real session.
-    let (owner, _owner_id) = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
-    let (_staff, staff_id) = sign_in_consent_callsign(&app, "staff@example.com", "w2bcd").await;
+    let (owner, _owner_id) =
+        sign_in_consent_callsign_with_id(&app, "owner@example.com", "w1aw").await;
+    let (_staff, staff_id) =
+        sign_in_consent_callsign_with_id(&app, "staff@example.com", "w2bcd").await;
     let definition_id = create_net(&app, &owner).await;
     let session_id = start_session(&app, &owner, &definition_id).await;
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/net-sessions/{session_id}/roles"),
@@ -556,7 +334,7 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "DELETE",
         &format!("/api/net-sessions/{session_id}/roles/{staff_id}"),
@@ -567,8 +345,8 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Self-delete.
-    let (leaver_cookie, _leaver_id) = sign_in(&app, "leaver@example.com").await;
-    let (status, _) = send(
+    let (leaver_cookie, _leaver_id) = sign_in_with_id(&app, "leaver@example.com").await;
+    let (status, _) = send_json(
         app.router(),
         "DELETE",
         "/api/accounts/me",
@@ -580,7 +358,7 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
 
     // Admin actions: an abuse report to view + resolve, and a victim to
     // disable + reenable.
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         "/api/abuse-reports",
@@ -593,8 +371,8 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
         .fetch_one(&app.pool)
         .await
         .expect("report id");
-    let (_victim_cookie, victim_id) = sign_in(&app, "victim@example.com").await;
-    let (status, _) = send(
+    let (_victim_cookie, victim_id) = sign_in_with_id(&app, "victim@example.com").await;
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/admin/abuse-reports",
@@ -603,7 +381,7 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/abuse-reports/{report_id}/resolve"),
@@ -612,7 +390,7 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{victim_id}/disable"),
@@ -621,7 +399,7 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/admin/accounts/{victim_id}/reenable"),
@@ -631,7 +409,7 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     // The admin also reads the audit log (view-audit-log write-site).
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "GET",
         "/api/admin/audit-log",
@@ -671,7 +449,7 @@ async fn no_audit_row_from_any_source_contains_pii_or_a_secret() {
     ];
     let tokens: Vec<String> = app
         .mailer
-        .all_links()
+        .links()
         .iter()
         .filter_map(|l| l.split_once("token=").map(|(_, t)| t.to_owned()))
         .collect();
@@ -757,7 +535,8 @@ async fn lifecycle_rows(
 #[tokio::test]
 async fn creating_a_net_records_it_against_the_net() {
     let app = audit_app().await;
-    let (cookie, actor) = sign_in_consent_callsign(&app, "owner@example.com", "W1OWN").await;
+    let (cookie, actor) =
+        sign_in_consent_callsign_with_id(&app, "owner@example.com", "W1OWN").await;
     let def = create_net(&app, &cookie).await;
     let def_uuid = uuid_of(&def);
 
@@ -773,7 +552,7 @@ async fn creating_a_net_records_it_against_the_net() {
 #[tokio::test]
 async fn editing_a_net_records_only_the_fields_that_actually_changed() {
     let app = audit_app().await;
-    let (cookie, _) = sign_in_consent_callsign(&app, "owner@example.com", "W1OWN").await;
+    let (cookie, _) = sign_in_consent_callsign_with_id(&app, "owner@example.com", "W1OWN").await;
     let def = create_net(&app, &cookie).await;
 
     let edited = json!({
@@ -781,7 +560,7 @@ async fn editing_a_net_records_only_the_fields_that_actually_changed() {
         "netCategory": "traffic",
         "netType": "open"
     });
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "PUT",
         &format!("/api/net-definitions/{def}"),
@@ -808,7 +587,7 @@ async fn resaving_a_net_unchanged_records_nothing() {
     // A full-replace PUT arrives on every save. Auditing no-op saves would bury
     // real edits under noise and make "who acted on this net?" useless.
     let app = audit_app().await;
-    let (cookie, _) = sign_in_consent_callsign(&app, "owner@example.com", "W1OWN").await;
+    let (cookie, _) = sign_in_consent_callsign_with_id(&app, "owner@example.com", "W1OWN").await;
     let def = create_net(&app, &cookie).await;
 
     let identical = json!({
@@ -817,7 +596,7 @@ async fn resaving_a_net_unchanged_records_nothing() {
         "netType": "open"
     });
     for _ in 0..3 {
-        let (status, _) = send(
+        let (status, _) = send_json(
             app.router(),
             "PUT",
             &format!("/api/net-definitions/{def}"),
@@ -838,11 +617,11 @@ async fn resaving_a_net_unchanged_records_nothing() {
 async fn archiving_a_net_records_the_transition_once() {
     // The endpoint is idempotent; only the transition is an event.
     let app = audit_app().await;
-    let (cookie, _) = sign_in_consent_callsign(&app, "owner@example.com", "W1OWN").await;
+    let (cookie, _) = sign_in_consent_callsign_with_id(&app, "owner@example.com", "W1OWN").await;
     let def = create_net(&app, &cookie).await;
 
     for _ in 0..2 {
-        send(
+        send_json(
             app.router(),
             "DELETE",
             &format!("/api/net-definitions/{def}"),
@@ -862,11 +641,11 @@ async fn a_session_lifecycle_carries_both_the_session_and_its_net() {
     // The net context is what makes "everything that touched this net" reach a
     // session without the admin first knowing the session's id.
     let app = audit_app().await;
-    let (cookie, _) = sign_in_consent_callsign(&app, "owner@example.com", "W1OWN").await;
+    let (cookie, _) = sign_in_consent_callsign_with_id(&app, "owner@example.com", "W1OWN").await;
     let def = create_net(&app, &cookie).await;
     let session = start_session(&app, &cookie, &def).await;
 
-    let (status, _) = send(
+    let (status, _) = send_json(
         app.router(),
         "POST",
         &format!("/api/net-sessions/{session}/close"),
@@ -892,4 +671,38 @@ async fn rows_actor(pool: &PgPool, action: &str) -> Vec<uuid::Uuid> {
         .fetch_all(pool)
         .await
         .expect("actors")
+}
+
+#[tokio::test]
+async fn a_created_net_and_a_started_session_name_their_actor_and_carry_no_metadata() {
+    let app = audit_app().await;
+    let (cookie, actor) =
+        sign_in_consent_callsign_with_id(&app, "owner@example.com", "W1OWN").await;
+    let definition = create_net(&app, &cookie).await;
+    start_session(&app, &cookie, &definition).await;
+
+    for (action, target_type) in [
+        ("net-created", "net-definition"),
+        ("session-started", "net-session"),
+    ] {
+        let row: (uuid::Uuid, Option<String>, Option<Value>) = sqlx::query_as(
+            "SELECT actor_account_id, target_type, metadata FROM audit_log WHERE action = $1",
+        )
+        .bind(action)
+        .fetch_one(&app.pool)
+        .await
+        .expect("one row");
+        assert_eq!(
+            row,
+            (uuid_of(&actor), Some(target_type.to_owned()), None),
+            "{action}"
+        );
+    }
+    let created = lifecycle_rows(&app.pool, "net-created").await;
+    let net = Some(uuid_of(&definition));
+    assert_eq!(
+        created,
+        [(net, None, net, None)],
+        "a new net has no session yet"
+    );
 }

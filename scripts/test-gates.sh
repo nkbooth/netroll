@@ -1,473 +1,454 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: RPL-1.5
 # Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-# Self-test for scripts/lint-comments.sh and scripts/check-structure.sh: every
-# rule is planted once in a throwaway repository and must fail by name, and
-# every negative case must pass. A gate nobody has seen fail is not a gate.
-#
-# WHY the planted strings are assembled at runtime: a literal violation in this
-# tracked file would fail the very gates it tests.
-#
+# Self-test for scripts/gates.sh in a throwaway repository where every tool and script it calls is
+# a stub: what it runs, in which order, what it reports for a red, missing or hung gate, and what
+# an interrupt leaves. Offline and container-free; it does not prove the real tools accept their
+# arguments, a real run does.
 #   scripts/test-gates.sh        exit 0 = every case behaved, 1 = at least one did not
 set -euo pipefail
 
-# The developer's own git config (commit signing, diff.noprefix) must not decide
-# whether a case passes; a case that wants a setting passes it explicitly.
+# The developer's own git config (commit signing, a global ignore file) must not decide a case.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 REPO="$WORK/repo"
+BIN="$WORK/bin"
+OUT="$WORK/out"
+export STUB_LOG="$WORK/log" STUB_PIDS="$WORK/pids"
+export STUB_FAIL='' STUB_HANG='' STUB_DEAF='' STUB_KILLED='' STUB_PAUSE=0
+# A limit, an index or a repository the caller exported must not reach the fixture.
+unset GATES_TIME_LIMIT GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
 failures=0
+status=0
 
-# Each scope the density rule measures gets one comment-free file, so a fresh
-# repository is clean under every rule before a case plants anything.
+# Written out, not read from the script: a gate dropped from it must fail here.
+readonly SELF_TESTS=(test-lint-gates test-gates test-github-settings test-license-notices
+    test-mutants test-resume-check)
+readonly TREE_CHECKS=(check-structure lint-comments license-notices)
+readonly PHASE_ONE=(cargo-fmt cargo-clippy npm-build oxlint check-env-docs mkdocs
+    "${TREE_CHECKS[@]}" "${SELF_TESTS[@]}")
+readonly GATES=("${PHASE_ONE[@]}" npm-test cargo-test)
+
+# --- The stand-ins ----------------------------------------------------------
+
+# One stub for every tool and script. It works out which gate called it, logs the call, and is
+# red, slow or hung as the case asks. A hung one waits on a child, as the real tools do.
+write_stub() {
+    cat >"$1" <<'STUB'
+#!/usr/bin/env bash
+name="$(basename "$0" .sh)"
+case "$name $*" in
+    "dev-cargo cargo fmt"*) gate=cargo-fmt ;;
+    "dev-cargo cargo clippy"*) gate=cargo-clippy ;;
+    "dev-cargo cargo test"*) gate=cargo-test ;;
+    "npm run build"*) gate=npm-build ;;
+    "npm test"*) gate=npm-test ;;
+    "npx "*) gate=oxlint ;;
+    "podman run "*) gate=mkdocs ;;
+    "podman "*) echo "cleanup $*" >>"$STUB_LOG"; exit 0 ;;
+    *) gate="$name" ;;
+esac
+echo "start $gate" >>"$STUB_LOG"
+echo "call $gate|${PWD##*/}|$name|$*" >>"$STUB_LOG"
+echo "index $gate ${GIT_INDEX_FILE:-none}" >>"$STUB_LOG"
+echo "repository $gate ${GIT_DIR:-none} ${GIT_WORK_TREE:-none}" >>"$STUB_LOG"
+echo "output of $gate"
+echo "complaint of $gate" >&2
+status=0
+case "$gate" in
+    check-structure | lint-comments | license-notices)
+        # As the real three do: only what git lists is seen.
+        [[ -z "$(git ls-files | grep violation)" ]] || status=1 ;;
+esac
+if [[ " $STUB_HANG " == *" $gate "* ]]; then
+    # As dev-cargo.sh does: told to stop, it takes a moment, and only then is it gone.
+    trap 'trap "" TERM; sleep 0.5; echo "stopped $gate" >>"$STUB_LOG"; exit 143' TERM
+    sleep 60 &
+    echo "$$ $!" >>"$STUB_PIDS"
+    wait
+fi
+if [[ "$STUB_DEAF" == "$gate" ]]; then
+    trap '' TERM
+    sleep 60 &
+    echo "$$ $!" >>"$STUB_PIDS"
+    wait
+fi
+[[ "$STUB_KILLED" != "$gate" ]] || kill -s KILL "$$"
+sleep "$STUB_PAUSE"
+echo "end $gate" >>"$STUB_LOG"
+[[ "$STUB_FAIL" != "$gate" ]] || status=3
+exit "$status"
+STUB
+    chmod +x "$1"
+}
+
+# The real one, with the minute a gate gets after TERM cut to a second. A script that gives none
+# gets none here.
+write_timeout() {
+    cat >"$1" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == -k ]]; then set -- -k 1 "${@:3}"; fi
+exec /usr/bin/timeout "$@"
+STUB
+    chmod +x "$1"
+}
+
 fresh_repo() {
-    rm -rf "$REPO"
-    mkdir -p "$REPO/scripts" "$REPO/docs" "$REPO/deploy" "$REPO/frontend/src" \
-        "$REPO/backend/crates/netroll-domain/src" "$REPO/backend/crates/netroll-adapters/src" \
-        "$REPO/backend/crates/netroll-app/src"
-    cp "$ROOT/scripts/lint-comments.sh" "$ROOT/scripts/check-structure.sh" \
-        "$ROOT/scripts/check-structure.allow" "$REPO/scripts/"
-    mkdir -p "$REPO/scripts/git-hooks"
-    cp "$ROOT/scripts/git-hooks/pre-push" "$REPO/scripts/git-hooks/"
-    # commitlint has cases of its own below; here it must not decide a push.
-    printf '#!/bin/sh\nexit 0\n' >"$REPO/scripts/git-hooks/commit-msg"
-    chmod +x "$REPO/scripts/git-hooks/commit-msg"
-    local crate
-    for crate in netroll-domain netroll-adapters netroll-app; do
-        echo 'pub fn f() {}' >"$REPO/backend/crates/$crate/src/lib.rs"
+    rm -rf "$REPO" "$BIN" "$STUB_LOG" "$STUB_PIDS" "$WORK/tmp"
+    mkdir -p "$REPO/scripts" "$REPO/frontend" "$REPO/docs" "$REPO/backend" "$BIN" "$WORK/tmp"
+    touch "$STUB_LOG" "$STUB_PIDS"
+    cp "$ROOT/scripts/gates.sh" "$REPO/scripts/"
+    local name
+    for name in npm npx podman; do write_stub "$BIN/$name"; done
+    write_timeout "$BIN/timeout"
+    for name in dev-cargo check-env-docs "${TREE_CHECKS[@]}" "${SELF_TESTS[@]}"; do
+        write_stub "$REPO/scripts/$name.sh"
     done
-    echo 'export const f = 1;' >"$REPO/frontend/src/main.ts"
-    echo 'target/' >"$REPO/.containerignore"
-    cp "$REPO/.containerignore" "$REPO/.dockerignore"
-    git -C "$REPO" init -q -b main
-    git -C "$REPO" config user.email gate@example.com
-    git -C "$REPO" config user.name gate
-    commit_all baseline
-}
-
-commit_all() {
+    echo page >"$REPO/docs/index.md"
+    echo 'backend/target/' >"$REPO/.gitignore"
+    git -C "$REPO" init -q
     git -C "$REPO" add -A
-    git -C "$REPO" commit -q --no-verify -m "$1"
+    git -C "$REPO" -c user.name=t -c user.email=t@example.com commit -qm start
 }
 
-plant() {
-    mkdir -p "$(dirname "$REPO/$1")"
-    printf '%s\n' "$2" >"$REPO/$1"
-    git -C "$REPO" add -A
+# gates [dir]: runs the script to its end from a directory of the fixture. /usr/bin and /bin only,
+# after the stubs, so that a stub a case removes is missing rather than replaced by a real tool.
+gates() {
+    status=0
+    (cd "$REPO/${1:-.}" && TMPDIR="$WORK/tmp" PATH="$BIN:/usr/bin:/bin" \
+        "$REPO/scripts/gates.sh") >"$OUT" 2>&1 || status=$?
 }
 
-run_gate() {
-    local out status=0
-    out="$(cd "$REPO" && "$@" 2>&1)" || status=$?
-    printf '%s\n' "$out" >"$WORK/out"
-    return "$status"
-}
+# --- What a case can ask ----------------------------------------------------
 
-# Exit status only, for errors that have no rule name to report.
-expect_status() {
-    local name="$1" want="$2" status=0
-    shift 2
-    run_gate "$@" || status=$?
-    if [[ "$status" -ne "$want" ]]; then fail "$name" "expected exit $want, got $status"; return; fi
-    pass "$name"
-}
-
-pass() { echo "PASS  $1"; }
-fail() { echo "FAIL  $1: $2"; sed 's/^/        /' "$WORK/out"; failures=$((failures + 1)); }
-
-# The gate must exit 1 and name the rule in a `<location>: <rule>:` line.
-expect_rule() {
-    local name="$1" rule="$2" status=0
-    shift 2
-    run_gate "$@" || status=$?
-    if [[ "$status" -ne 1 ]]; then fail "$name" "expected exit 1, got $status"; return; fi
-    if ! grep -q ": $rule:" "$WORK/out"; then fail "$name" "no '$rule' hit reported"; return; fi
-    pass "$name"
-}
-
-expect_clean() {
-    local name="$1" status=0
+expect() {
+    local name="$1"
     shift
-    run_gate "$@" || status=$?
-    if [[ "$status" -ne 0 ]]; then fail "$name" "expected exit 0, got $status"; return; fi
-    pass "$name"
-}
-
-lint() { expect_rule "$1" "$2" scripts/lint-comments.sh; }
-lint_clean() { expect_clean "$1" scripts/lint-comments.sh; }
-structure() { expect_rule "$1" "$2" scripts/check-structure.sh; }
-structure_clean() { expect_clean "$1" scripts/check-structure.sh; }
-
-STORY="Sto""ry"
-CGNAT="$(printf '%s.%s.0.1' 100 64)"
-PRIVATE="$(printf '%s.%s.1.10' 192 168)"
-
-# --- lint-comments.sh -------------------------------------------------------
-
-fresh_repo
-lint_clean "lint: a clean tree passes"
-
-fresh_repo; plant docs/a.md "As decided in ${STORY} 13.4."
-lint "lint: a capitalised citation in Markdown" citation
-
-fresh_repo; plant docs/a.js "// fixes the flash (${STORY,,} 9.4)"
-lint "lint: a lowercase citation in a comment" citation
-
-fresh_repo; plant docs/a.md "Covers A""C 5 and the rest."
-lint "lint: an acceptance-criterion id with a space" citation
-
-fresh_repo; plant docs/a.md "Per F""R64."
-lint "lint: a requirement id" citation
-
-fresh_repo; plant docs/a.md "fix: handle AC power loss"
-lint_clean "lint: AC with no number passes"
-
-fresh_repo; plant CHANGELOG.md "* ${STORY} 13.4 shipped"
-lint_clean "lint: CHANGELOG.md is excluded"
-
-fresh_repo; plant docs/a.md "${STORY} 13.4"; plant docs/b.md "${STORY} 13.5"
-run_gate scripts/lint-comments.sh || true
-if [[ "$(grep -c ': citation:' "$WORK/out")" -eq 2 ]]; then
-    pass "lint: every hit is reported, not just the first"
-else
-    fail "lint: every hit is reported, not just the first" "expected 2 citation lines"
-fi
-
-fresh_repo; plant backend/crates/netroll-app/src/x.rs "// keeps D""3 true"
-lint "lint: a decision id on a Rust comment line" decision-id
-
-fresh_repo; plant frontend/src/x.css "/* D""12 */"
-lint "lint: a decision id on a CSS comment line" decision-id
-
-fresh_repo; plant backend/crates/netroll-app/src/x.rs "$(printf '/*\n * see D%s\n */' 4)"
-lint "lint: a decision id inside a block comment" decision-id
-
-fresh_repo; plant backend/crates/netroll-app/src/x.rs 'const D''3: u8 = 3;'
-lint_clean "lint: a decision id on a code line passes"
-
-fresh_repo; plant docs/a.md "D""3 in prose"
-lint_clean "lint: a decision id outside source comments passes"
-
-# One plant per alternation, so a typo in any branch of a pattern is seen.
-for cite in "ep""ic 3" "Ep""ics 4" "ep""ic 3a" "Stor""ies 4.7" "NF""R12" "A""R12" "UX-D""R19" "O""Q4" "F""R-64"; do
-    fresh_repo; plant docs/a.md "As decided in $cite."
-    lint "lint: the citation spelling '$cite'" citation
-done
-
-for ext in ts tsx js; do
-    fresh_repo; plant "frontend/src/x.$ext" "// keeps D""3 true"
-    lint "lint: a decision id on a .$ext comment line" decision-id
-done
-
-for name in "epics"".md" "project-context"".md"; do
-    fresh_repo; plant docs/a.md "see $name"
-    lint "lint: the planning file name '$name'" planning-file
-done
-
-fresh_repo; plant frontend/src/x.ts "// tracked in deferred""-work"
-lint "lint: a planning file name" planning-file
-
-fresh_repo; plant docs/a.md "see sprint-status"".yaml"
-lint "lint: the sprint register's file name" planning-file
-
-fresh_repo; plant backend/crates/netroll-domain/src/x.rs "$(printf '// %s\n' a b c d e f g h)"
-lint "lint: a scope over its density ceiling" density
-
-# The license notice heads every source file; counted as comment it would
-# push every scope over its ceiling without a word of commentary being added.
-fresh_repo
-for i in 1 2 3 4 5 6 7 8; do
-    printf '// SPDX-License-Identifier: RPL-1.5\n// Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.\npub fn f%s() {}\n' "$i" \
-        >"$REPO/backend/crates/netroll-domain/src/n$i.rs"
-done
-git -C "$REPO" add -A
-lint_clean "lint: license notice lines are not counted as comments"
-
-fresh_repo
-printf 'pub fn a() {}\npub fn b() {}\npub fn c() {}\npub fn d() {}\npub fn e() {}\n%s\n' \
-    "$(printf '// Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.\n%.0s' 1 2 3 4 5 6 7 8)" \
-    >"$REPO/backend/crates/netroll-domain/src/deep.rs"
-git -C "$REPO" add -A
-lint "lint: a notice-shaped line below a file's head still counts" density
-
-# More files than one xargs batch, so the per-batch counts have to be summed:
-# the comment-only files sort first and the code-only files last, and a run
-# that kept only one batch's figures would report a different total.
-fresh_repo
-for i in $(seq -w 0 1999); do
-    echo '// c' >"$REPO/backend/crates/netroll-domain/src/c$i.rs"
-    echo 'fn z() {}' >"$REPO/backend/crates/netroll-domain/src/z$i.rs"
-done
-commit_all many
-run_gate scripts/lint-comments.sh || true
-if grep -q 'netroll-domain comment=2000 total=4001 ' "$WORK/out"; then
-    pass "lint: density sums every xargs batch"
-else
-    fail "lint: density sums every xargs batch" "expected comment=2000 total=4001"
-fi
-
-# --- check-structure.sh -----------------------------------------------------
-
-fresh_repo
-structure_clean "structure: a clean tree passes"
-
-fresh_repo; plant backend/crates/netroll-domain/src/x.rs "let ip = \"$CGNAT\";"
-structure "structure: a CGNAT address" cgnat
-
-fresh_repo; plant docs/a.md "Reach it at $CGNAT."
-structure "structure: a CGNAT address before a full stop" cgnat
-
-fresh_repo; plant docs/vendor.min.js "var a=\"$CGNAT\";"
-structure_clean "structure: minified bundles are excluded"
-
-fresh_repo; plant docs/a.md "ssh nas.tailcafe.ts"".net"
-structure "structure: a tailnet host" host-suffix
-
-fresh_repo; plant deploy/a.yml "host: db.intern""al"
-structure "structure: an internal host suffix" host-suffix
-
-fresh_repo; plant docs/a.md "print to printer.loc""al"
-structure "structure: a .local host" host-suffix
-
-fresh_repo; plant docs/a.md "open http://nas.intern""al:8080/"
-structure "structure: a host in a URL" host-suffix
-
-fresh_repo; plant docs/a.md "ssh user""@box.tailcafe.ts"".net"
-structure "structure: a host after a user name" host-suffix
-
-fresh_repo; plant docs/a.md "scp f user""@box.tailcafe.ts"".net:/srv"
-structure "structure: an scp target" host-suffix
-
-fresh_repo; plant docs/a.md "DATABASE_URL=postgres://app:pw""@db.corp.intern""al:5432/app"
-structure "structure: a host in a credential URL" host-suffix
-
-fresh_repo; plant docs/a.md "ssh NAS.LOC""AL"
-structure "structure: an uppercase host suffix" host-suffix
-
-fresh_repo; plant docs/a.md 'cookies for ${DOMAIN}.intern''al and *.loc''al'
-structure_clean "structure: a templated or wildcard host passes"
-
-fresh_repo; plant deploy/a.tpl "KEY=op:""//someone-else/item/field"
-structure "structure: a foreign op vault" op-vault
-
-fresh_repo; plant deploy/a.tpl "KEY=op:""//netroll-deploy/item/field"
-structure_clean "structure: the project vault passes"
-
-fresh_repo; plant docs/a.md "mail someone@""corp-mail.org"
-structure "structure: an unlisted email" email
-
-fresh_repo; plant docs/a.md "mail someone@""example.com or x@""y.test"
-structure_clean "structure: reserved email domains pass"
-
-fresh_repo; plant docs/a.md "mail nick@n1cck"".us"
-structure_clean "structure: an allowlisted address passes"
-
-fresh_repo; plant docs/a.md "git clone git@""github.com:owner/repo.git"
-structure_clean "structure: an scp-style SSH URL is not an email"
-
-fresh_repo; plant deploy/a.yml "addr: $PRIVATE"
-structure "structure: a private address in deploy config" rfc1918
-
-fresh_repo; plant .github/workflows/a.yml "addr: $PRIVATE"
-structure "structure: a private address in a workflow" rfc1918
-
-fresh_repo; plant docs/a.md "Reach it at $PRIVATE."
-structure "structure: a private address in Markdown" rfc1918
-
-fresh_repo; plant backend/crates/netroll-app/tests/x.rs "let ip = \"$PRIVATE\";"
-structure_clean "structure: a private address in a backend fixture passes"
-
-fresh_repo
-rm "$REPO/.dockerignore"; ln -s .containerignore "$REPO/.dockerignore"; git -C "$REPO" add -A
-structure "structure: a symlinked .dockerignore" ignore-files
-
-fresh_repo; plant .dockerignore "node_modules/"
-structure "structure: diverging ignore files" ignore-files
-
-# Range mode reads every commit's added lines: a value added and then removed
-# inside one push is still published, though the range's net diff is empty.
-fresh_repo
-base="$(git -C "$REPO" rev-parse HEAD)"
-plant docs/a.md "Reach it at $CGNAT."; commit_all add
-leaked="$(git -C "$REPO" rev-parse --short=12 HEAD)"
-plant docs/a.md "Reach it via the gateway."; commit_all remove
-structure_clean "structure: worktree mode sees only the final tree"
-expect_rule "structure: range mode sees an added-then-removed value" cgnat \
-    scripts/check-structure.sh --range "$base..HEAD"
-if grep -q "^${leaked}[0-9a-f]*:docs/a.md:1: cgnat:" "$WORK/out"; then
-    pass "structure: range mode names the commit, file and line"
-else
-    fail "structure: range mode names the commit, file and line" "expected $leaked…:docs/a.md:1"
-fi
-
-fresh_repo
-base="$(git -C "$REPO" rev-parse HEAD)"
-plant docs/a.md "nothing to see"; commit_all clean
-expect_clean "structure: a clean range passes" scripts/check-structure.sh --range "$base..HEAD"
-
-fresh_repo
-base="$(git -C "$REPO" rev-parse HEAD)"
-rm "$REPO/.dockerignore"; ln -s .containerignore "$REPO/.dockerignore"; commit_all link
-expect_rule "structure: range mode checks the ignore files at its tip" ignore-files \
-    scripts/check-structure.sh --range "$base..HEAD"
-
-# A merge whose tree equals its first parent's must not hide the commits it
-# brings in: history simplification would drop that whole side of the graph.
-fresh_repo
-base="$(git -C "$REPO" rev-parse HEAD)"
-git -C "$REPO" checkout -q -b side
-plant docs/a.md "Reach it at $CGNAT."; commit_all add
-git -C "$REPO" rm -q docs/a.md; commit_all remove
-git -C "$REPO" checkout -q main
-git -C "$REPO" merge -q --no-ff --no-edit side
-expect_rule "structure: range mode sees a value added and removed on a merged branch" cgnat \
-    scripts/check-structure.sh --range "$base..HEAD"
-
-fresh_repo
-base="$(git -C "$REPO" rev-parse HEAD)"
-git -C "$REPO" checkout -q -b side
-plant docs/b.md "side"; commit_all side
-git -C "$REPO" checkout -q main
-git -C "$REPO" merge -q --no-ff --no-commit side >/dev/null
-plant docs/c.md "Reach it at $CGNAT."
-git -C "$REPO" commit -q --no-verify -m merge
-expect_rule "structure: range mode sees a line the merge commit adds itself" cgnat \
-    scripts/check-structure.sh --range "$base..HEAD"
-
-fresh_repo
-base="$(git -C "$REPO" rev-parse HEAD)"
-plant deploy/a.yml "addr: $PRIVATE"; commit_all add
-expect_rule "structure: range mode ignores the user's diff.noprefix" rfc1918 \
-    env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.noprefix GIT_CONFIG_VALUE_0=true \
-    scripts/check-structure.sh --range "$base..HEAD"
-
-fresh_repo
-base="$(git -C "$REPO" rev-parse HEAD)"
-plant "docs/a b.md" "Reach it at $PRIVATE."; commit_all add
-expect_rule "structure: range mode reads a path with a space in it" rfc1918 \
-    scripts/check-structure.sh --range "$base..HEAD"
-
-# Enough paths after the bad one that the listing outlives an early-exiting
-# reader: the guard must not lose the match to SIGPIPE.
-fresh_repo
-plant "docs/a:b.md" "x"
-for i in $(seq -w 0 3999); do echo x >"$REPO/z-file-with-a-long-name-$i.txt"; done
-commit_all colon
-expect_status "structure: a tracked path containing ':' is refused" 2 scripts/check-structure.sh
-
-rm -rf "$WORK/nogit"; mkdir -p "$WORK/nogit/scripts"
-cp "$ROOT/scripts/check-structure.sh" "$ROOT/scripts/check-structure.allow" "$WORK/nogit/scripts/"
-status=0; (cd "$WORK/nogit" && scripts/check-structure.sh) >"$WORK/out" 2>&1 || status=$?
-if [[ "$status" -eq 2 ]]; then pass "structure: a git failure exits 2"; else fail "structure: a git failure exits 2" "expected exit 2, got $status"; fi
-
-fresh_repo; echo "op-vault" >>"$REPO/scripts/check-structure.allow"; commit_all allow
-expect_status "structure: an allowlist line with no value is refused" 2 scripts/check-structure.sh
-
-# --- pre-push ---------------------------------------------------------------
-
-# gitleaks has its own CI step; a stub keeps these cases about the hook itself.
-mkdir -p "$WORK/bin"
-printf '#!/bin/sh\nexit 0\n' >"$WORK/bin/gitleaks"; chmod +x "$WORK/bin/gitleaks"
-ZERO=0000000000000000000000000000000000000000
-
-# Feeds one `<local ref> <local sha> <remote ref> <remote sha>` line to the
-# hook, as git does, pushing to the remote named origin.
-push_hook() {
-    local name="$1" want="$2" refs="$3" status=0
-    (cd "$REPO" && PATH="$WORK/bin:$PATH" scripts/git-hooks/pre-push origin "$WORK/origin.git" \
-        <<<"$refs") >"$WORK/out" 2>&1 || status=$?
-    if [[ "$status" -ne "$want" ]]; then fail "$name" "expected exit $want, got $status"; return; fi
-    pass "$name"
-}
-
-fresh_remotes() {
-    fresh_repo
-    rm -rf "$WORK/origin.git" "$WORK/mirror.git"
-    git init -q --bare "$WORK/origin.git"
-    git init -q --bare "$WORK/mirror.git"
-    git -C "$REPO" remote add origin "$WORK/origin.git"
-    git -C "$REPO" remote add mirror "$WORK/mirror.git"
-}
-
-fresh_remotes
-plant docs/a.md "nothing to see"; commit_all clean
-head="$(git -C "$REPO" rev-parse HEAD)"
-push_hook "pre-push: a clean new branch passes" 0 "refs/heads/x $head refs/heads/x $ZERO"
-push_hook "pre-push: a wip/ branch is refused" 1 "refs/heads/wip/x $head refs/heads/wip/x $ZERO"
-push_hook "pre-push: deleting a wip/ branch is allowed" 0 "(delete) $ZERO refs/heads/wip/x $head"
-
-# A commit another remote already has is still unpublished on this one.
-fresh_remotes
-plant docs/a.md "Reach it at $CGNAT."; commit_all leak
-git -C "$REPO" push -q --no-verify mirror HEAD:refs/heads/x
-head="$(git -C "$REPO" rev-parse HEAD)"
-push_hook "pre-push: a new branch is checked against the push target only" 1 \
-    "refs/heads/x $head refs/heads/x $ZERO"
-
-fresh_remotes
-push_hook "pre-push: a commit that cannot be listed blocks the push" 1 \
-    "refs/heads/x 1234567890123456789012345678901234567890 refs/heads/x $ZERO"
-
-# --- commitlint -------------------------------------------------------------
-
-# The hook's own runner: a host commitlint, else its pinned image.
-COMMITLINT_IMAGE="$(sed -n 's/^COMMITLINT_IMAGE="\(.*\)"$/\1/p' "$ROOT/scripts/git-hooks/commit-msg")"
-commitlint_run() { # [config]
-    local config="${1:-commitlint.config.cjs}"
-    if command -v commitlint >/dev/null 2>&1; then
-        (cd "$ROOT" && commitlint --config "$config")
-    elif command -v podman >/dev/null 2>&1; then
-        podman run --rm -i --security-opt label=disable -v "$ROOT:/repo:ro" -w /repo \
-            "$COMMITLINT_IMAGE" --config "$config"
-    elif command -v docker >/dev/null 2>&1; then
-        docker run --rm -i -v "$ROOT:/repo:ro" -w /repo "$COMMITLINT_IMAGE" --config "$config"
+    if "$@"; then
+        echo "ok   $name"
     else
-        echo "neither commitlint, podman nor docker is available" >&2
-        return 2
+        echo "FAIL $name (exit $status)" >&2
+        sed 's/^/     | /' "$OUT" >&2
+        failures=$((failures + 1))
     fi
 }
 
-# Status 1 is commitlint's rejection; anything else means it did not run.
-# A rule name pins WHICH rule refused: a case about one lifted rule must not
-# pass on another rule's rejection.
-expect_message() { # name want message [config] [rule]
-    local name="$1" want="$2" message="$3" config="${4:-}" rule="${5:-}" status=0
-    commitlint_run "$config" <<<"$message" >"$WORK/out" 2>&1 || status=$?
-    if [[ "$status" -ne "$want" ]]; then fail "$name" "expected exit $want, got $status"; return; fi
-    if [[ -n "$rule" ]] && ! command grep -qF "[$rule]" "$WORK/out"; then fail "$name" "expected rule $rule"; return; fi
-    pass "$name"
+exited() { [[ "$status" == "$1" ]]; }
+sorted() { printf '%s\n' "$@" | sort; }
+reported() { sed -n 's/^\([a-z-]*\) EXIT=[0-9]*$/\1/p' "$OUT" | sort; }
+reds() { sed -n 's/^\([a-z-]*\) EXIT=[1-9][0-9]*$/\1/p' "$OUT" | sort; }
+started() { sed -n 's/^start //p' "$STUB_LOG" | sort; }
+all_ran() { [[ "$(started)" == "$(sorted "${GATES[@]}")" ]]; }
+all_reported() { [[ "$(reported)" == "$(sorted "${GATES[@]}")" ]]; }
+all_green() { exited 0 && all_reported && [[ -z "$(reds)" ]]; }
+log_of() { echo "$REPO/backend/target/gates/$1.log"; }
+
+# The last lines carry the red gate's name and its log, so the reader need not scroll.
+summary_names() {
+    local gate
+    for gate in "$@"; do
+        tail -n "$#" "$OUT" | grep -qF -- "backend/target/gates/$gate.log" || return 1
+    done
+}
+log_ends_with() { [[ "$(tail -n 1 "$(log_of "$1")" 2>/dev/null)" == "$1 EXIT=$2" ]]; }
+every_log_is_whole() {
+    local gate
+    for gate in "${GATES[@]}"; do
+        grep -qxF "output of $gate" "$(log_of "$gate")" || return 1
+        grep -qxF "complaint of $gate" "$(log_of "$gate")" || return 1
+        log_ends_with "$gate" 0 || return 1
+    done
+}
+leaves_no_temporary_file() { [[ -z "$(ls -A "$WORK/tmp")" ]]; }
+only_red() {
+    ((status != 0)) && all_reported && [[ "$(reds)" == "$1" ]] && summary_names "$1"
+}
+only_red_others_ran() { only_red "$1" && all_ran; }
+
+line_of() { grep -nxF -- "$1" "$STUB_LOG" | cut -d: -f1; }
+before() {
+    local first second
+    first="$(line_of "$1")" second="$(line_of "$2")"
+    [[ -n "$first" && -n "$second" ]] && ((first < second))
+}
+phase_one_ends_before() {
+    local gate
+    for gate in "${PHASE_ONE[@]}"; do before "end $gate" "start $1" || return 1; done
+}
+# In sequence, the first gate would end before a second one started.
+phase_one_overlaps() {
+    [[ "$(grep -E '^(start|end) ' "$STUB_LOG" | sed -n '2s/ .*//p')" == start ]]
+}
+called() { grep -qxF -- "call $1" "$STUB_LOG"; }
+call_has() { grep "^call $1|" "$STUB_LOG" | grep -qF -- "$2"; }
+
+own_index_only_for_tree_checks() {
+    local gate index
+    for gate in "${GATES[@]}"; do
+        index="$(sed -n "s/^index $gate //p" "$STUB_LOG")"
+        if [[ " ${TREE_CHECKS[*]} " == *" $gate "* ]]; then
+            [[ "$index" == /* ]] || return 1
+        else
+            [[ "$index" == none ]] || return 1
+        fi
+    done
 }
 
-expect_message "commitlint: a conventional message passes" 0 "fix: handle AC power loss"
-expect_message "commitlint: a citation in the body is refused" 1 "$(printf 'fix: x\n\nCovers %s 13.4.' "$STORY")"
-expect_message "commitlint: a hyphenated requirement id is refused" 1 "$(printf 'fix: x\n\nRefs F%s-64' R)"
-expect_message "commitlint: a revert cannot carry a citation" 1 "Revert \"fix: covers ${STORY} 13.4\""
-expect_message "commitlint: a fixup cannot carry a citation" 1 "fixup! fix: covers ${STORY} 13.4"
-expect_message "commitlint: a GitHub pull request merge passes" 0 "Merge pull request #56 from owner/feat/x"
-expect_message "commitlint: a GitHub update-branch merge passes" 0 "Merge branch 'main' into feat/x"
-expect_message "commitlint: a local merge of a ref passes" 0 "Merge origin/main into feat/x"
-expect_message "commitlint: a local merge of a remote-tracking branch passes" 0 "Merge remote-tracking branch 'origin/main' into feat/x"
-expect_message "commitlint: a local merge into the default branch passes" 0 "Merge branch 'feat/x'"
-expect_message "commitlint: a local merge of two branches passes" 0 "Merge branches 'a', 'b' and 'c' into feat/x"
-expect_message "commitlint: a bare merged name cannot be a citation" 1 "Merge A""C5 into main"
-expect_message "commitlint: a merge-shaped subject with prose cannot carry a citation" 1 "Merge branch 'x' and fix ${STORY} 13.4"
+# A self-test's throwaway repository would otherwise be the caller's own.
+no_gate_got_the_callers_repository() {
+    [[ "$(grep -c '^repository ' "$STUB_LOG")" == "${#GATES[@]}" ]] &&
+        ! grep '^repository ' "$STUB_LOG" | grep -qv ' none none$'
+}
 
-# Dependabot writes a compare URL longer than the body limit into every
-# version-update PR. CI lints a PR that GitHub records as Dependabot's with
-# commitlint.dependabot.cjs, which lifts that one rule and no other.
-DEPENDABOT_BODY="$(printf 'ci(deps): bump example/action from 1.0.0 to 1.1.0\n\nBumps example/action.\n- [Commits](https://github.com/example/action/compare/%s...%s)' \
-    "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})")"
-expect_message "commitlint: a Dependabot PR may carry a long body line" 0 "$DEPENDABOT_BODY" commitlint.dependabot.cjs
-expect_message "commitlint: anyone else's long body line is refused" 1 "$DEPENDABOT_BODY" "" body-max-line-length
-expect_message "commitlint: a Dependabot PR still cannot cite a plan" 1 "$(printf 'ci(deps): bump x for %s 13.1' "$STORY")" commitlint.dependabot.cjs no-story-refs
-expect_message "commitlint: a Dependabot PR is still conventional" 1 "Bump example/action from 1.0.0 to 1.1.0" commitlint.dependabot.cjs type-empty
+index_state() {
+    git -C "$REPO" status --porcelain
+    sha256sum <"$REPO/.git/index"
+}
 
-echo
-if [[ "$failures" -ne 0 ]]; then
-    echo "test-gates: $failures case(s) failed"
+# Retried: an orphan already killed still answers until something reaps it.
+hung_processes_are_gone() {
+    local pid deadline=$((SECONDS + 3))
+    [[ -s "$STUB_PIDS" ]] || return 1
+    for pid in $(cat "$STUB_PIDS"); do
+        while kill -0 "$pid" 2>/dev/null; do
+            ((SECONDS < deadline)) || return 1
+            sleep 0.1
+        done
+    done
+}
+run_label() { sed -n 's/.*--label[ =]\(netroll\.run=[^ ]*\).*/\1/p' "$STUB_LOG" | head -1; }
+# By force, for this run's label, and only once the last gate has started, ended or stopped.
+removed_its_containers() {
+    local label removed last_gate
+    label="$(run_label)"
+    [[ -n "$label" ]] || return 1
+    removed="$(grep -nE '^cleanup rm .*(-f|--force)( |$)' "$STUB_LOG" | grep -F -- "label=$label" |
+        tail -n 1 | cut -d: -f1)"
+    last_gate="$(grep -nE '^(start|end|stopped) ' "$STUB_LOG" | tail -n 1 | cut -d: -f1)"
+    [[ -n "$removed" ]] && ((removed > last_gate))
+}
+
+# --- A green run --------------------------------------------------------------
+
+fresh_repo
+mkdir -p "$REPO/backend/target/gates"
+echo stale >"$(log_of retired)"
+STUB_PAUSE=0.3 gates
+expect "every gate green exits 0, one line per gate" all_green
+expect "every gate ran once" all_ran
+expect "an earlier run's logs are cleared" test ! -e "$(log_of retired)" -a -s "$(log_of oxlint)"
+expect "each gate's output and errors are in its own log, which ends with its status" every_log_is_whole
+expect "a green run leaves no temporary file" leaves_no_temporary_file
+first_label="$(run_label)"
+expect "the static gates run together" phase_one_overlaps
+expect "npm test starts after every static gate" phase_one_ends_before npm-test
+expect "the build ends before cargo test starts" before 'end npm-build' 'start cargo-test'
+expect "npm test ends before cargo test starts" before 'end npm-test' 'start cargo-test'
+# Each dev-cargo container relabels the checkout for itself, so on a host that enforces SELinux a
+# second one started beside it takes the files away from the first.
+expect "fmt ends before clippy starts" before 'end cargo-fmt' 'start cargo-clippy'
+expect "only the checks that list files get a private index" own_index_only_for_tree_checks
+expect "its containers are removed after a green run" removed_its_containers
+
+expect "fmt checks the whole workspace" \
+    called 'cargo-fmt|repo|dev-cargo|cargo fmt --all -- --check'
+expect "clippy covers every target and refuses warnings" \
+    called 'cargo-clippy|repo|dev-cargo|cargo clippy --workspace --all-targets --locked -- -D warnings'
+expect "cargo test covers the workspace and does not stop at a red" \
+    called 'cargo-test|repo|dev-cargo|cargo test --workspace --locked --no-fail-fast'
+expect "the build runs in frontend/" called 'npm-build|frontend|npm|run build'
+expect "npm test runs in frontend/" called 'npm-test|frontend|npm|test'
+expect "oxlint is the pinned local one" called 'oxlint|frontend|npx|--no-install oxlint'
+expect "the notices are checked, not written" called 'license-notices|repo|license-notices|check'
+expect "the docs are built" call_has mkdocs ' build '
+expect "the docs build is strict" grep -qE '^call mkdocs\|.* --strict( |$)' "$STUB_LOG"
+expect "the docs container removes itself" call_has mkdocs ' --rm '
+
+ci_self_tests() {
+    sed -n '/- name: gate self-test$/,/^$/s|^ *scripts/\(test-[a-z-]*\)\.sh$|\1|p' \
+        "$ROOT/.github/workflows/ci.yml"
+}
+expect "the self-tests are the ones ci.yml runs" \
+    test "$(ci_self_tests | sort)" = "$(started | grep '^test-')"
+
+fresh_repo
+gates docs
+expect "it runs from any directory of the checkout" all_green
+expect "each run labels its containers for itself" \
+    test -n "$first_label" -a "$first_label" != "$(run_label)"
+
+# --- A red one ----------------------------------------------------------------
+
+for gate in "${GATES[@]}"; do
+    fresh_repo
+    STUB_FAIL="$gate" gates
+    expect "$gate red fails the run by name, and the others still run" only_red_others_ran "$gate"
+    expect "$gate red is the last line of its log" log_ends_with "$gate" 3
+done
+expect "its containers are removed after a red run" removed_its_containers
+
+fresh_repo
+rm "$BIN/npx"
+gates
+expect "a missing tool is red" only_red oxlint
+
+fresh_repo
+rm "$REPO/scripts/check-env-docs.sh"
+gates
+expect "a missing script is red" only_red check-env-docs
+
+fresh_repo
+STUB_KILLED=cargo-test gates
+expect "a gate that a signal killed is red" only_red cargo-test
+
+# One gate of each phase, and the one that starts late in its phase.
+for gate in mkdocs cargo-clippy npm-test cargo-test; do
+    fresh_repo
+    STUB_HANG="$gate" GATES_TIME_LIMIT=1 gates
+    expect "$gate hung past the time limit is red, and the others still run" only_red_others_ran "$gate"
+    expect "$gate hung is stopped" hung_processes_are_gone
+done
+
+# Its status alone does not show it was stopped: `timeout` answers 124 too when a gate past its
+# limit ends by itself.
+fresh_repo
+began=$SECONDS
+STUB_DEAF=npm-test GATES_TIME_LIMIT=1 gates
+expect "a hung gate that ignores TERM is red, and the others still run" only_red_others_ran npm-test
+expect "a hung gate that ignores TERM is killed" test "$((SECONDS - began))" -lt 30
+expect "a hung gate that ignores TERM leaves no process" hung_processes_are_gone
+
+# --- A run that must not start ----------------------------------------------------
+
+refused() { exited 2 && [[ -z "$(started)" ]]; }
+
+# `timeout` reads 0 and 00 as no limit, and a suffix as minutes or hours.
+for limit in 0 00 -1 1.5 5m 0x10 ten; do
+    fresh_repo
+    GATES_TIME_LIMIT="$limit" gates
+    expect "a time limit of '$limit' is refused before any gate starts" refused
+done
+
+# Leaves a run going, into `first`, with npm test hung.
+start_first_run() {
+    local deadline=$((SECONDS + 20))
+    fresh_repo
+    (cd "$REPO" && TMPDIR="$WORK/tmp" PATH="$BIN:/usr/bin:/bin" STUB_HANG=npm-test \
+        exec scripts/gates.sh) >"$WORK/first" 2>&1 &
+    first=$!
+    until [[ -s "$STUB_PIDS" ]] || ((SECONDS >= deadline)); do sleep 0.1; done
+}
+
+start_first_run
+calls="$(started)"
+gates
+expect "a second run beside the first is refused" exited 2
+expect "a second run beside the first starts no gate" \
+    test -n "$calls" -a "$calls" = "$(started)"
+expect "a second run beside the first leaves its logs" log_ends_with oxlint 0
+# The refused run must not have released what the first one holds.
+gates
+expect "a third run beside the first is refused too" exited 2
+expect "a third run beside the first starts no gate" test "$calls" = "$(started)"
+# This script is itself a gate: a lock shared by every checkout would refuse the runs it makes. A
+# clone, because a copy would carry the first run's lock along.
+git clone -q "$REPO" "$WORK/other"
+mkdir "$WORK/other/frontend"
+status=0
+(cd "$WORK/other" && TMPDIR="$WORK/tmp" PATH="$BIN:/usr/bin:/bin" scripts/gates.sh) >"$OUT" 2>&1 ||
+    status=$?
+expect "a run in another checkout beside the first is not refused" all_green
+kill -s TERM "$first"
+wait "$first" || true
+gates
+expect "a run after one that was stopped is not refused" all_green
+
+# Killed, a run cannot tidy up, and the gate it left may rightly hold the next one off until it ends.
+start_first_run
+read -r gate_pid _ <"$STUB_PIDS"
+watchdog="$(ps -o ppid= -p "$gate_pid" | tr -d ' ')"
+kill -s KILL "$first"
+wait "$first" 2>/dev/null || true
+kill -s TERM "$watchdog"
+deadline=$((SECONDS + 20))
+while kill -0 "$watchdog" 2>/dev/null && ((SECONDS < deadline)); do sleep 0.1; done
+gates
+expect "a run after one that was killed is not refused" all_green
+
+# --- Files git does not know yet ------------------------------------------------
+
+fresh_repo
+echo new >"$REPO/docs/violation.md"
+before_run="$(index_state)"
+gates
+tree_checks_red() {
+    ((status != 0)) && [[ "$(reds)" == "$(sorted "${TREE_CHECKS[@]}")" ]]
+}
+expect "an untracked violation turns the tree checks red" tree_checks_red
+expect "every red gate and its log are named at the end" summary_names "${TREE_CHECKS[@]}"
+expect "the caller's index is unchanged" \
+    test "$(reported | wc -l)" -gt 0 -a "$before_run" = "$(index_state)"
+
+# As a git hook would export them.
+fresh_repo
+cp "$REPO/.git/index" "$WORK/caller-index"
+before_run="$(sha256sum <"$WORK/caller-index")"
+GIT_INDEX_FILE="$WORK/caller-index" GIT_DIR="$REPO/.git" GIT_WORK_TREE="$REPO" gates
+expect "an index the caller exported reaches no gate" own_index_only_for_tree_checks
+expect "an index the caller exported is unchanged" \
+    test "$before_run" = "$(sha256sum <"$WORK/caller-index")"
+expect "a repository the caller exported reaches no gate" no_gate_got_the_callers_repository
+
+# --- An interrupt ---------------------------------------------------------------
+
+# interrupt <signal> <gates> [STUB_DEAF]: signals the script while every one of <gates> hangs, or
+# one hangs and ignores TERM.
+interrupt() {
+    local signal="$1" gate="$2" how="${3:-STUB_HANG}" pid deadline hanging signalled
+    hanging="$(wc -w <<<"$gate")"
+    fresh_repo
+    # A background job of a non-interactive shell starts with SIGINT ignored, which no trap can
+    # undo; a terminal's foreground job does not.
+    (cd "$REPO" && TMPDIR="$WORK/tmp" PATH="$BIN:/usr/bin:/bin" \
+        exec env --default-signal "$how=$gate" scripts/gates.sh) >"$OUT" 2>&1 &
+    pid=$!
+    deadline=$((SECONDS + 20))
+    # The docs container's label is read from its call, so that must be logged before the signal.
+    until { (($(wc -l <"$STUB_PIDS") >= hanging)) && grep -q '^call mkdocs|' "$STUB_LOG"; } ||
+        ((SECONDS >= deadline)) || ! kill -0 "$pid" 2>/dev/null; do
+        sleep 0.1
+    done
+    kill -s "$signal" "$pid" 2>/dev/null || true
+    status=0
+    signalled=$SECONDS
+    wait "$pid" || status=$?
+    stopped_in=$((SECONDS - signalled))
+    # Read at once: a gate that stops after the script has gone is a gate it left behind.
+    stopped="$(sed -n 's/^stopped //p' "$STUB_LOG" | sort | paste -sd' ')"
+}
+
+for case in 'INT cargo-clippy' 'TERM npm-test' 'HUP cargo-test' 'INT cargo-test' 'TERM cargo-fmt mkdocs'; do
+    read -r signal gate <<<"$case"
+    interrupt "$signal" "$gate"
+    expect "SIG$signal during $gate exits with the signal's status" \
+        exited "$((128 + $(kill -l "$signal")))"
+    expect "SIG$signal during $gate stops within seconds" test "$stopped_in" -lt 10
+    expect "SIG$signal during $gate waits until its gates have stopped" test "$stopped" = "$gate"
+    expect "SIG$signal during $gate leaves no child" hung_processes_are_gone
+    expect "SIG$signal during $gate leaves no temporary file" leaves_no_temporary_file
+    expect "SIG$signal during $gate removes its containers" removed_its_containers
+done
+
+interrupt INT cargo-test STUB_DEAF
+expect "SIGINT during a gate that ignores TERM exits with the signal's status" exited 130
+expect "SIGINT during a gate that ignores TERM stops within seconds" test "$stopped_in" -lt 10
+expect "SIGINT during a gate that ignores TERM leaves no child" hung_processes_are_gone
+
+if ((failures > 0)); then
+    echo "test-gates: $failures case(s) misbehaved" >&2
     exit 1
 fi
 echo "test-gates: every case behaved"

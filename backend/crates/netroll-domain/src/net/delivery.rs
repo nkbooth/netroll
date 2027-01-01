@@ -251,6 +251,27 @@ pub fn parse_delivery_config(
     })
 }
 
+/// The addresses in `submitted` that are not in `eligible`, in submission order
+/// and without duplicates, compared after [`normalize_email`] on both sides.
+///
+/// Summary mail reaches only the net's own staff, so the eligible set is the
+/// emails of its verified, active owners and net-control, logger or relay
+/// grantees. The same comparison decides a save and a send, which is what
+/// keeps an address that passed one from failing the other unless the staff
+/// themselves changed.
+pub fn refused_recipients(submitted: &[String], eligible: &[String]) -> Vec<String> {
+    let eligible: std::collections::HashSet<String> = eligible
+        .iter()
+        .map(|email| normalize_email(email))
+        .collect();
+    let mut reported = std::collections::HashSet::new();
+    submitted
+        .iter()
+        .map(|email| normalize_email(email))
+        .filter(|email| !eligible.contains(email) && reported.insert(email.clone()))
+        .collect()
+}
+
 /// HMAC-SHA256 keyed by the raw webhook-secret bytes over the exact body bytes.
 type WebhookMac = Hmac<Sha256>;
 
@@ -278,6 +299,59 @@ pub fn sign_webhook(secret: &str, body: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn owned(addresses: &[&str]) -> Vec<String> {
+        addresses.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn refused_recipients_names_each_address_outside_the_eligible_set_in_submission_order() {
+        let submitted = owned(&[
+            "z-outsider@example.com",
+            "owner@example.com",
+            "a-outsider@example.org",
+        ]);
+        let eligible = owned(&["owner@example.com", "logger@example.com"]);
+
+        assert_eq!(
+            refused_recipients(&submitted, &eligible),
+            owned(&["z-outsider@example.com", "a-outsider@example.org"]),
+        );
+    }
+
+    #[test]
+    fn refused_recipients_compares_after_normalizing_both_sides() {
+        let submitted = owned(&["  Owner@Example.COM ", "Outsider@Example.com"]);
+        let eligible = owned(&["OWNER@example.com "]);
+
+        assert_eq!(
+            refused_recipients(&submitted, &eligible),
+            owned(&["outsider@example.com"]),
+            "a staff address matches in any case, and a refusal is reported normalized"
+        );
+    }
+
+    #[test]
+    fn refused_recipients_reports_a_repeated_address_once() {
+        let submitted = owned(&["out@example.com", "OUT@example.com", "out@example.com"]);
+
+        assert_eq!(
+            refused_recipients(&submitted, &[]),
+            owned(&["out@example.com"])
+        );
+    }
+
+    #[test]
+    fn refused_recipients_is_empty_when_every_address_is_eligible() {
+        let submitted = owned(&["owner@example.com", "logger@example.com"]);
+        let eligible = owned(&[
+            "logger@example.com",
+            "owner@example.com",
+            "other@example.com",
+        ]);
+
+        assert!(refused_recipients(&submitted, &eligible).is_empty());
+    }
 
     /// Independently recomputes the expected signature with the `hmac`/`sha2`
     /// primitives directly, so the assertion pins LOGIC (a keyed hash the

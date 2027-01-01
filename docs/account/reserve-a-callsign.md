@@ -19,11 +19,19 @@ self-check-in and net ownership.
 
 ### Step 1: Open your profile
 
-Go to **Profile**.
+Go to **Profile**. While you have no callsign, the **Warning** banner under the header links
+there too.
+
+![The header with the Profile link, the Warning banner saying no callsign is set with its your profile link, and the Profile heading](../assets/screenshots/reserve-a-callsign-step-1.png)
 
 ### Step 2: Enter your callsign
 
 Enter your callsign and save.
+
+![The Callsign section after saving: AB0XX marked Valid format, self-asserted, with the Change callsign button](../assets/screenshots/reserve-a-callsign-step-2.png)
+
+Once it is saved, a screen reader says "Callsign saved" with the callsign as NetRoll stored it,
+focus moves to **Change callsign**, and the no-callsign banner goes away.
 
 NetRoll validates international callsign formats and accepts portable suffixes — `/P` and `/M`
 are normalized. A malformed callsign is rejected with a message saying what's wrong.
@@ -35,12 +43,16 @@ A callsign already held by another account is rejected as non-unique.
 While you're here, set your display name, location, and Maidenhead grid. An invalid grid string
 is rejected with a specific message.
 
+![Display & location filled in with Jordan and Torrington, CT, and the grid FN3 rejected with the message that a grid must be 4, 6 or 8 characters](../assets/screenshots/reserve-a-callsign-step-3.png)
+
 Your avatar defaults to Gravatar derived from your account email. Upload one to override it.
 
 ## Verify
 
 Open a live net and choose **Check in**. The action is available rather than routing you to
 callsign setup.
+
+![A live net's page for the signed-in account, with the Check in button available under the roster](../assets/screenshots/reserve-a-callsign-verify.png)
 
 ## Changing your callsign
 

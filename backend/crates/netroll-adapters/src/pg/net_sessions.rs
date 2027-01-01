@@ -6,450 +6,33 @@
 //! unguarded INSERT with nothing yet to append. The roster lives only in the
 //! event log; the session never re-reads `net_definitions`.
 
-// Every write outcome carries the EXACT appended `SessionEvent` so a caller can
-// broadcast it without a second, fallible re-query. Boxing it would put a heap
-// allocation on every session write to shrink a value that is moved once and
-// immediately matched on.
-#![allow(clippy::large_enum_variant)]
-
 use chrono::{DateTime, Utc};
+use netroll_domain::arrange::{self};
+use netroll_domain::audit::{AuditEntry, session_started};
+use netroll_domain::authz::owns_check_in;
 use netroll_domain::callsign::Callsign;
-use netroll_domain::check_in::{
-    CheckInSource, Location, Name, Note, Precedence, SignalReport, StayingStatus, TrafficCount,
-};
-use netroll_domain::event::{SessionEvent, SessionEventBody};
-use netroll_domain::fold::{
-    ControlState, RosterOrderMode, SessionLifecycle, SessionState, order_by_precedence,
-    partition_worked_last, replay,
-};
+use netroll_domain::check_in::{CheckInSource, Location, Name, Note};
+use netroll_domain::event::SessionEventBody;
+use netroll_domain::fold::{ControlState, RosterOrderMode, SessionLifecycle, replay};
 use netroll_domain::net::NetDefinition;
-use netroll_domain::net::connection::Via;
-use netroll_domain::net::wire::{NetConnectionWire, kind_carries_frequency, wire_connections};
-use netroll_domain::profile::Grid;
-use serde::{Deserialize, Serialize};
+use netroll_domain::net::wire::kind_carries_frequency;
+use netroll_domain::ports::live::{
+    AddCheckInOutcome, ArrangeOutcome, ChangeFrequencyOutcome, CheckInEdit, CheckInEnrichment,
+    ClaimControlOutcome, CloseOutcome, DefinitionSnapshot, EditCheckInOutcome, EnrichOutcome,
+    HandoffOutcome, LiveSessionControl, ModerateApplied, ModerateOutcome, NetSessionRow,
+    NetSessionStore, NewCheckIn, NoteOutcome, OrderModeOutcome, ReorderOutcome, ResumeOutcome,
+    RollCallOutcome, SessionWriteStore, StallOutcome, StartOutcome, WorkedStationOutcome,
+};
+use netroll_domain::ports::storage::StorageFuture;
+use netroll_domain::roll_call::{self, RollCallCommand};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decode::decode_error;
+use super::fault::storage_error;
 use super::roster_memory::{MergePolicy, upsert_roster_memory_in_tx};
 use super::session_events::{append_in_tx, events_since_in_tx};
 use super::{UnreplayableLog, millis_from_utc, utc_from_millis};
-
-/// The definition fields a live-session view renders, frozen BY VALUE at
-/// session start. Stored as JSONB, so a new definition field never forces a
-/// `net_sessions` migration. Enum-ish fields are their stable string tokens.
-///
-/// **`connections` is REQUIRED and carries no `#[serde(default)]`.** A default
-/// cannot tell "a row written before connections existed" from "the writer
-/// regressed and dropped the key", and it would render such a net with no way
-/// to reach it. A snapshot without the key fails to decode, and that failure
-/// reaches the operator as `/errors/unreplayable-log`, not as a blank roster.
-///
-/// Historical snapshots still carry `band`, `mode` and `plannedFrequencyHz`
-/// flat, since MOVED into `connections[0]` (the data survives, just relocated),
-/// and six genuinely retired flat keys whose data is gone (`repeaterOffsetHz`,
-/// `toneMode`, `toneValue`, `echolinkNode`, `reflector`, `allstarNode`); serde
-/// ignores an unknown key either way. This struct must NEVER gain
-/// `deny_unknown_fields`, which would turn every one of them into a dead
-/// session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefinitionSnapshot {
-    /// Net title.
-    pub title: String,
-    /// Free-text description, or `None` (omitted from JSON when absent).
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub description: Option<String>,
-    /// Every way to reach this net, in the owner's order. Required, with NO
-    /// `#[serde(default)]` — see the type's own doc. The ids are the
-    /// DEFINITION's, not freshly minted: a check-in's `via` keys on exactly this
-    /// value, and a re-minted id would leave every `via` dangling.
-    pub connections: Vec<NetConnectionWire>,
-    /// Net category token.
-    pub net_category: String,
-    /// Net type token.
-    pub net_type: String,
-    /// Country, or `None`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub country: Option<String>,
-    /// State/province, or `None`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub state: Option<String>,
-    /// Canonical Maidenhead grid, or `None`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub grid: Option<String>,
-}
-
-impl DefinitionSnapshot {
-    // EXHAUSTIVE destructure, no `..` rest pattern: this function once read the
-    // fields one by one, and when `NetDefinition` gained `connections` it still
-    // compiled and silently froze a snapshot with no way to reach the net. A new
-    // field must be named here, and a human must decide whether the snapshot
-    // carries it. `roster_projection_sites.rs` reds when the `_` arms move.
-    fn from_definition(definition: &NetDefinition) -> Self {
-        let NetDefinition {
-            title,
-            description,
-            connections,
-            net_category,
-            net_type,
-            country,
-            state,
-            grid,
-            // Provenance the row carries in its OWN columns.
-            id: _,
-            definition_version: _,
-            // Not render-relevant once started, and re-reading them would
-            // reintroduce exactly the cascade the snapshot exists to prevent.
-            expected_duration_minutes: _,
-            visibility: _,
-            link_token: _,
-            owner_account_ids: _,
-            created_at_millis: _,
-            updated_at_millis: _,
-            archived_at_millis: _,
-        } = definition;
-        Self {
-            title: title.clone(),
-            description: description.clone(),
-            connections: wire_connections(connections),
-            net_category: net_category.as_str().to_owned(),
-            net_type: net_type.as_str().to_owned(),
-            country: country.clone(),
-            state: state.clone(),
-            grid: grid.clone(),
-        }
-    }
-}
-
-/// A `net_sessions` row: provenance, the decoded frozen snapshot, and the
-/// projected lifecycle/timing/counter columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NetSessionRow {
-    /// UUIDv7 primary key.
-    pub id: Uuid,
-    /// The definition this session was spawned from (provenance; the FK is
-    /// non-cascading so the session outlives definition deletion).
-    pub definition_id: Uuid,
-    /// The definition version frozen at start.
-    pub definition_version: i32,
-    /// The definition's render-relevant fields, frozen at start.
-    pub definition_snapshot: DefinitionSnapshot,
-    /// The projected lifecycle.
-    pub lifecycle: SessionLifecycle,
-    /// When the session started, epoch millis, or `None`.
-    pub started_at_millis: Option<u64>,
-    /// When the session closed, epoch millis, or `None`.
-    pub closed_at_millis: Option<u64>,
-    /// Orthogonal to `lifecycle`; denormalized so the presence sweep reads it
-    /// without folding the log.
-    pub control_state: ControlState,
-    /// The single server-authoritative active NCS, or `None` when no starter
-    /// is recoverable.
-    pub active_ncs_account_id: Option<Uuid>,
-    /// When the session stalled, or `None` while active — the auto-close clock.
-    pub stalled_at_millis: Option<u64>,
-    /// The highest `seq` assigned so far (the per-session counter).
-    pub last_seq: i64,
-    /// Creation instant, epoch millis.
-    pub created_at_millis: u64,
-    /// Last-update instant, epoch millis.
-    pub updated_at_millis: u64,
-}
-
-/// The outcome of [`NetSessionRepo::start`]: success carries the row; refusal
-/// names WHY, so the HTTP layer maps each reason to its own problem+json.
-#[derive(Debug)]
-pub enum StartOutcome {
-    /// The session was created and its first `session.started` event appended,
-    /// atomically. Boxed so the unit arms do not carry the row's size.
-    Started(Box<NetSessionRow>),
-    /// The definition was archived (or vanished) at INSERT time — including a
-    /// race where it was archived AFTER the caller's own pre-flight check.
-    DefinitionArchived,
-    /// A live session already exists for this definition; the partial unique
-    /// index refused a second one.
-    AlreadyLive,
-}
-
-/// The outcome of [`NetSessionRepo::close`]: refusal names WHY, so two racing
-/// closes cannot both append `session.closed`.
-#[derive(Debug)]
-pub enum CloseOutcome {
-    /// The `session.closed` event was appended and the projection flipped,
-    /// atomically. Carries the exact appended event so the post-commit publish
-    /// never depends on a later, fallible re-query.
-    Closed(SessionEvent),
-    /// The row exists but was no longer `live` at write time (already closed
-    /// by this same request's stale pre-flight read, or by a concurrent
-    /// winner). No event was appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::change_frequency`]. The guarded UPDATE is
-/// the authority, not the caller's unlocked pre-check: a session closing
-/// between the two still refuses the change here with no phantom event.
-#[derive(Debug)]
-pub enum ChangeFrequencyOutcome {
-    /// The `frequency.changed` event was appended behind the live/active guard.
-    Changed(SessionEvent),
-    /// The named connection is not one this session froze at start. Appending
-    /// anyway would write a frequency no surface could render, because every
-    /// one of them reads the snapshot's set.
-    ConnectionUnknown,
-    /// The named connection IS on this session, and is not a thing a frequency
-    /// belongs to — an EchoLink node, a DMR talkgroup, a reflector. The same
-    /// reasoning as [`Self::ConnectionUnknown`], one kind-check further: every
-    /// renderer hides a frequency on such a connection, so appending the event
-    /// would write a permanent record no surface could ever show.
-    ConnectionCarriesNoFrequency,
-    /// The row exists but was no longer `live` at write time (already closed by
-    /// this same request's stale pre-flight read, or by a concurrent winner).
-    /// No event was appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::add_check_in`]. The roster has NO
-/// projection column — it lives entirely in the event log — so the atomic
-/// authority is a guarded `updated_at`-only UPDATE that takes the row lock and
-/// enforces liveness; the append happens only if it matched, in the SAME
-/// transaction.
-#[derive(Debug)]
-pub enum AddCheckInOutcome {
-    /// The `checkin.added` event was appended behind the live-gate, with the
-    /// follow-on worked-sink permutation when the mode called for one.
-    Added(Box<CheckInApplied>),
-    /// A `checkin.added` with the SAME `(session, clientEventId)` already
-    /// exists: the partial unique idempotency index refused the second append.
-    /// The caller returns an idempotent success and does NOT re-publish. Only
-    /// reachable when `client_event_id` is `Some`; a `NULL` id is exempt from
-    /// the partial index.
-    Duplicate,
-    /// The row exists but was no longer `live` at write time. No event appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-    /// A SELF check-in whose account is on this session's blocklist at write
-    /// time, re-checked INSIDE this transaction: a block that commits between
-    /// the handler's out-of-transaction pre-check and this append is still
-    /// caught here. A staff-logged add is never blocked.
-    AccountBlocked,
-}
-
-/// The outcome of [`NetSessionRepo::edit_check_in`] /
-/// [`NetSessionRepo::remove_check_in`]. The version compare-and-swap runs INSIDE
-/// the append transaction on the row-locked connection, so no interleaving edit
-/// can slip a lost update past it.
-#[derive(Debug)]
-pub enum EditCheckInOutcome {
-    /// The `checkin.updated`/`checkin.removed` event was appended behind the
-    /// live-gate AND the version CAS.
-    Applied(SessionEvent),
-    /// The entry's current version did not match `expectedVersion` (a
-    /// lost-update race, or the entry was already removed). No event appended.
-    StaleVersion,
-    /// The row exists but was no longer `live` at write time. No event appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::moderate_check_in`]. Removal and the
-/// optional block run in ONE transaction behind the same live-gate and version
-/// CAS as [`EditCheckInOutcome`], so they are all-or-nothing.
-#[derive(Debug)]
-pub enum ModerateOutcome {
-    /// The `checkin.removed` was appended, and the `station.blocked` too when a
-    /// block was requested AND the target carried an account.
-    Applied(Box<ModerateApplied>),
-    /// The entry's current version did not match `expectedVersion`. No event
-    /// appended.
-    StaleVersion,
-    /// A block was requested against an account-less staff-logged entry: there
-    /// is no account to key the block on. NOTHING appended, so the removal does
-    /// not partially succeed.
-    NothingToBlock,
-    /// The row exists but was no longer `live` at write time. No event appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The appended events a successful [`ModerateOutcome::Applied`] carries.
-#[derive(Debug)]
-pub struct ModerateApplied {
-    /// The `checkin.removed` event dropping the target row.
-    pub removed: SessionEvent,
-    /// The `station.blocked` event, present only when a block was requested
-    /// against an account-bearing (self-checked-in) entry; `None` for a
-    /// remove-only moderation.
-    pub blocked: Option<SessionEvent>,
-}
-
-/// The outcome of [`NetSessionRepo::reorder_roster`]. The fold, sort and append
-/// run on the row-locked connection, so no interleaving edit can slip a stale
-/// order past it.
-#[derive(Debug)]
-pub enum ReorderOutcome {
-    /// The `roster.reordered` event was appended behind the live-gate.
-    Reordered(SessionEvent),
-    /// The computed order already equals the current one: no event appended, to
-    /// avoid log churn. The caller returns the current summary, never an error.
-    NoOp,
-    /// The row exists but was no longer `live` at write time. No event appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::set_worked_station`]. Mirrors
-/// [`ReorderOutcome`]: fold, validate and append on the row-locked connection.
-#[derive(Debug)]
-pub enum WorkedStationOutcome {
-    /// The `station.worked-set` event was appended behind the live-gate, with
-    /// the follow-on worked-sink permutation when the mode called for one.
-    Set(Box<WorkedStationApplied>),
-    /// The cursor already pointed where requested: no event, no broadcast. The
-    /// caller returns the current summary, never an error.
-    NoOp,
-    /// `Some(id)` named a `check_in_id` not on the roster; refused before any
-    /// append so a phantom cursor can never be recorded.
-    UnknownCheckIn,
-    /// The row exists but was no longer `live` at write time. No event appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The appended events a successful [`AddCheckInOutcome::Added`] carries. Under
-/// [`RosterOrderMode::WorkedSink`] the fold appends a new arrival at the END of
-/// the roster, BELOW the worked block, so the command boundary re-sinks it in
-/// the SAME transaction.
-#[derive(Debug)]
-pub struct CheckInApplied {
-    /// The `checkin.added` event appending the new roster row.
-    pub added: SessionEvent,
-    /// The `roster.reordered` event re-sinking the worked block, present only
-    /// when the mode is worked-sink AND the order actually changed.
-    pub reordered: Option<SessionEvent>,
-}
-
-/// The appended events a successful [`WorkedStationOutcome::Set`] carries. Under
-/// [`RosterOrderMode::WorkedSink`] the entry the cursor LEAVES flips to `worked`
-/// in place, so the command boundary sinks it in the SAME transaction.
-#[derive(Debug)]
-pub struct WorkedStationApplied {
-    /// The `station.worked-set` event moving the cursor.
-    pub set: SessionEvent,
-    /// The `roster.reordered` event sinking the entry the cursor left, present
-    /// only when the mode is worked-sink AND the order actually changed.
-    pub reordered: Option<SessionEvent>,
-}
-
-/// The appended events a successful [`OrderModeOutcome::Set`] carries. Enabling
-/// worked-sink stable-partitions the CURRENT order in the same transaction, so
-/// the roster does not wait for the next cursor move to obey the new mode.
-#[derive(Debug)]
-pub struct OrderModeApplied {
-    /// The `roster.order-mode-set` event recording the new standing mode.
-    pub mode_set: SessionEvent,
-    /// The `roster.reordered` event sinking the already-worked stations, present
-    /// only when the new mode is worked-sink AND the order actually changed.
-    pub reordered: Option<SessionEvent>,
-}
-
-/// The outcome of [`NetSessionRepo::set_roster_order_mode`]. Mirrors
-/// [`ReorderOutcome`].
-#[derive(Debug)]
-pub enum OrderModeOutcome {
-    /// The `roster.order-mode-set` was appended behind the live-gate, with its
-    /// follow-on permutation when one was needed.
-    Set(Box<OrderModeApplied>),
-    /// The session already stood in the requested mode: no event, no
-    /// broadcast. The caller returns the current summary, never an error.
-    NoOp,
-    /// The row exists but was no longer `live` at write time. No event appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::set_net_note`]. Mirrors [`ReorderOutcome`].
-#[derive(Debug)]
-pub enum NoteOutcome {
-    /// The `session.note-set` event was appended behind the live-gate.
-    Set(SessionEvent),
-    /// The net note already equals the requested value: no event, no
-    /// broadcast. The caller returns the current summary, never an error.
-    NoOp,
-    /// The row exists but was no longer `live` at write time. No event appended.
-    NotLive,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::stall`]. The `AND control_state = 'active'`
-/// guard is the idempotency authority: a second stall tick over an
-/// already-stalled session matches zero rows.
-#[derive(Debug)]
-pub enum StallOutcome {
-    /// The session went `active → stalled`; carries the appended `ncs.stalled`.
-    Stalled(SessionEvent),
-    /// The row exists but was not `live` + `active` at write time (already
-    /// stalled, resumed, claimed, or closed). No event appended — idempotent.
-    NotApplicable,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::resume`]. Mirrors [`StallOutcome`]; the
-/// `AND control_state = 'stalled'` guard is the idempotency authority.
-#[derive(Debug)]
-pub enum ResumeOutcome {
-    /// The session went `stalled → active` (same NCS); carries `ncs.resumed`.
-    Resumed(SessionEvent),
-    /// The row exists but was not `live` + `stalled` at write time (already
-    /// active/claimed/closed). No event appended — idempotent.
-    NotApplicable,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::hand_off`], the VOLUNTARY handoff on a
-/// healthy session. The `AND control_state = 'active' AND
-/// active_ncs_account_id = caller` guard is the race authority behind the
-/// handler's fast-path checks.
-#[derive(Debug)]
-pub enum HandoffOutcome {
-    /// Control moved to the target; carries the appended `control.handed-off`.
-    /// `control_state` stays `active` (stream uninterrupted).
-    HandedOff(SessionEvent),
-    /// The row exists but was not `live` + `active` with the caller as the
-    /// current active NCS at write time (a lost race, or a stall slipped in). No
-    /// event appended — the handler maps this to a 409 conflict.
-    NotApplicable,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
-
-/// The outcome of [`NetSessionRepo::claim_control`], the INVOLUNTARY claim of a
-/// STALLED session. The `AND control_state = 'stalled'` guard is the race
-/// authority.
-#[derive(Debug)]
-pub enum ClaimControlOutcome {
-    /// The claimer took control; carries the appended `control.handed-off`.
-    /// `control_state` returns to `active` under the claimer.
-    Claimed(SessionEvent),
-    /// The row exists but was not `live` + `stalled` at write time (never
-    /// stalled, already resumed, or claimed by a racing winner). No event
-    /// appended — the handler maps this to a 409 `control-not-stalled`.
-    NotStalled,
-    /// No `net_sessions` row exists for the id.
-    Missing,
-}
 
 /// Whether a refused control write's session row is absent or merely
 /// guard-mismatched.
@@ -458,21 +41,6 @@ enum ControlNoop {
     Present,
     /// No `net_sessions` row exists for the id.
     Missing,
-}
-
-/// A live session's denormalized control snapshot: the columns the presence
-/// sweep needs each tick WITHOUT folding the event log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveSessionControl {
-    /// The session id.
-    pub session_id: Uuid,
-    /// The projected control status (`Active`/`Stalled`).
-    pub control_state: ControlState,
-    /// The single active NCS, or `None` (no active NCS → the safe/inert reading).
-    pub active_ncs_account_id: Option<Uuid>,
-    /// When the session stalled, epoch millis, or `None` while active — the
-    /// auto-close clock.
-    pub stalled_at_millis: Option<u64>,
 }
 
 /// The raw `net_sessions` row shape, shared by create/find so the decode lives
@@ -499,20 +67,12 @@ struct SessionRowRaw {
 const CHECKIN_CLIENT_EVENT_ID_IDEMPOTENCY_INDEX: &str =
     "session_events_checkin_client_event_id_idempotent";
 
-/// Maps an out-of-vocabulary stored value to a decode error.
-fn decode_error(column: &str) -> sqlx::Error {
-    sqlx::Error::Decode(format!("net_sessions.{column} holds an unrepresentable value").into())
-}
-
 /// Maps a snapshot this version can no longer read to a DISTINGUISHABLE decode
-/// error. Its own error type is the whole point: `ApiError`'s
-/// `From<sqlx::Error>` downcasts to it, so this failure cannot be swallowed
-/// into the generic `/errors/internal` 500. An operator must be TOLD the log is
-/// gone, not told to try again forever.
-fn unreplayable_log(column: &str) -> sqlx::Error {
-    sqlx::Error::Decode(Box::new(UnreplayableLog {
-        what: format!("net_sessions.{column}"),
-    }))
+/// error. Its own error type is the whole point: `storage_error` downcasts to
+/// it, so this failure cannot be swallowed into the generic `/errors/internal`
+/// 500. An operator must be TOLD the log is gone, not told to try again forever.
+fn unreplayable_log(what: &'static str) -> sqlx::Error {
+    sqlx::Error::Decode(Box::new(UnreplayableLog { what }))
 }
 
 /// Decodes a stored snapshot, distinguishing the ONE permanently unreadable
@@ -528,9 +88,9 @@ fn snapshot_from(value: serde_json::Value) -> Result<DefinitionSnapshot, sqlx::E
         .is_some_and(|object| !object.contains_key("connections"));
     serde_json::from_value(value).map_err(|_| {
         if predates_the_connection_set {
-            unreplayable_log("definition_snapshot")
+            unreplayable_log("net_sessions.definition_snapshot")
         } else {
-            decode_error("definition_snapshot")
+            decode_error("net_sessions", "definition_snapshot")
         }
     })
 }
@@ -542,7 +102,7 @@ fn lifecycle_from(value: &str) -> Result<SessionLifecycle, sqlx::Error> {
         "scheduled" => Ok(SessionLifecycle::Scheduled),
         "live" => Ok(SessionLifecycle::Live),
         "closed" => Ok(SessionLifecycle::Closed),
-        _ => Err(decode_error("lifecycle")),
+        _ => Err(decode_error("net_sessions", "lifecycle")),
     }
 }
 
@@ -552,7 +112,7 @@ fn control_state_from(value: &str) -> Result<ControlState, sqlx::Error> {
     match value {
         "active" => Ok(ControlState::Active),
         "stalled" => Ok(ControlState::Stalled),
-        _ => Err(decode_error("control_state")),
+        _ => Err(decode_error("net_sessions", "control_state")),
     }
 }
 
@@ -681,40 +241,6 @@ async fn guard_frequency_change_in_tx(
     Ok(result.rows_affected() == 1)
 }
 
-// The no-op compare matters: a 60-station net must not double its log and its
-// WS traffic on the hot path. `folded` must ALREADY include the event this
-// permutation follows, so the partition cannot disagree with what the fold
-// will project.
-async fn append_worked_sink_in_tx(
-    conn: &mut sqlx::PgConnection,
-    session_id: Uuid,
-    folded: &SessionState,
-    actor_id: Option<Uuid>,
-    at_millis: u64,
-) -> Result<Option<SessionEvent>, sqlx::Error> {
-    if folded.roster_order_mode != RosterOrderMode::WorkedSink {
-        return Ok(None);
-    }
-    let current: Vec<Uuid> = folded
-        .roster
-        .iter()
-        .map(|entry| entry.check_in_id)
-        .collect();
-    let order = partition_worked_last(&folded.roster, folded.working_check_in_id, &current);
-    if order == current {
-        return Ok(None);
-    }
-    let event = append_in_tx(
-        conn,
-        session_id,
-        &SessionEventBody::RosterReordered { order },
-        actor_id,
-        at_millis,
-    )
-    .await?;
-    Ok(Some(event))
-}
-
 // The roster has no projection column, so this `updated_at`-only UPDATE exists
 // to take the row lock and re-evaluate the live/active predicate at write time;
 // a write racing a close or a stall loses here, not at the caller's unlocked
@@ -775,12 +301,34 @@ impl NetSessionRepo {
     /// Starts a session ATOMICALLY: the row INSERT and the first
     /// `session.started` append commit in ONE transaction, or neither does, so
     /// a live session can never exist without its founding event. The starter
-    /// is recorded as the initial active NCS in the same INSERT.
+    /// is recorded as the initial active NCS in the same INSERT, and
+    /// `ncs_callsign` is stored on the event as net control's name.
     pub async fn start(
         &self,
         definition: &NetDefinition,
         actor_id: Option<Uuid>,
+        ncs_callsign: Option<&Callsign>,
         started_at_millis: u64,
+    ) -> Result<StartOutcome, sqlx::Error> {
+        self.start_audited(
+            definition,
+            actor_id,
+            ncs_callsign,
+            started_at_millis,
+            |_| None,
+        )
+        .await
+    }
+
+    /// [`Self::start`], appending the audit row `audit` builds from the new
+    /// session's id inside the same transaction. A refused start writes none.
+    pub async fn start_audited(
+        &self,
+        definition: &NetDefinition,
+        actor_id: Option<Uuid>,
+        ncs_callsign: Option<&Callsign>,
+        started_at_millis: u64,
+        audit: impl FnOnce(Uuid) -> Option<AuditEntry>,
     ) -> Result<StartOutcome, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         let mut row = match create_in_tx(&mut tx, definition, started_at_millis, actor_id).await? {
@@ -797,8 +345,10 @@ impl NetSessionRepo {
         let body = SessionEventBody::SessionStarted {
             definition_id: row.definition_id,
             definition_version: row.definition_version,
+            ncs_callsign: ncs_callsign.cloned(),
         };
         let event = append_in_tx(&mut tx, row.id, &body, actor_id, started_at_millis).await?;
+        super::audit_log::append_some_in(&mut tx, audit(row.id), started_at_millis).await?;
         tx.commit().await?;
         // The append advanced the counter; the returned row must match the
         // persisted state.
@@ -815,6 +365,19 @@ impl NetSessionRepo {
         session_id: Uuid,
         closed_at_millis: u64,
         actor_id: Option<Uuid>,
+    ) -> Result<CloseOutcome, sqlx::Error> {
+        self.close_audited(session_id, closed_at_millis, actor_id, None)
+            .await
+    }
+
+    /// [`Self::close`], appending `audit` at the close instant in the same
+    /// transaction when the session closed. A refused close writes none.
+    pub async fn close_audited(
+        &self,
+        session_id: Uuid,
+        closed_at_millis: u64,
+        actor_id: Option<Uuid>,
+        audit: Option<AuditEntry>,
     ) -> Result<CloseOutcome, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         if !mark_closed_in_tx(&mut tx, session_id, closed_at_millis).await? {
@@ -846,6 +409,7 @@ impl NetSessionRepo {
         // that a summary is owed; an enqueue after `commit()` leaves exactly
         // that window, and a restart inside it loses the summary silently.
         super::delivery_jobs::plan_in_tx(&mut tx, session_id, closed_at_millis).await?;
+        super::audit_log::append_some_in(&mut tx, audit, closed_at_millis).await?;
         tx.commit().await?;
         Ok(CloseOutcome::Closed(event))
     }
@@ -923,30 +487,33 @@ impl NetSessionRepo {
 
     /// Adds a check-in to a LIVE session ATOMICALLY: the row-locking live-gate
     /// and the `checkin.added` append commit in ONE transaction, or neither
-    /// does. A SELF check-in also re-checks the session's blocklist inside this
-    /// same transaction; see [`AddCheckInOutcome::AccountBlocked`]. Do NOT
-    /// append via the unguarded
+    /// does. A SELF check-in also re-checks, inside this same transaction, the
+    /// session's blocklist and whether the account already holds a self check-in;
+    /// see [`AddCheckInOutcome::AccountBlocked`] and
+    /// [`AddCheckInOutcome::Duplicate`]. Do NOT append via the unguarded
     /// [`super::session_events::SessionEventLog::append`]: its bare
     /// `UPDATE … last_seq WHERE id` has no lifecycle guard.
-    // A params struct would only relocate the same arity behind a name.
-    #[allow(clippy::too_many_arguments)]
     pub async fn add_check_in(
         &self,
-        session_id: Uuid,
-        callsign: &Callsign,
-        check_in_id: Uuid,
-        client_event_id: Option<Uuid>,
-        signal_report: Option<&SignalReport>,
-        staying: StayingStatus,
-        name: Option<&Name>,
-        location: Option<&Location>,
-        grid: Option<&Grid>,
-        source: CheckInSource,
-        via: Option<&Via>,
-        relayed_by: Option<&Callsign>,
-        actor_id: Option<Uuid>,
-        at_millis: u64,
+        check_in: NewCheckIn<'_>,
     ) -> Result<AddCheckInOutcome, sqlx::Error> {
+        let NewCheckIn {
+            session_id,
+            callsign,
+            check_in_id,
+            client_event_id,
+            signal_report,
+            staying,
+            name,
+            location,
+            grid,
+            source,
+            via,
+            relayed_by,
+            added_by_callsign,
+            actor_id,
+            at_millis,
+        } = check_in;
         let mut tx = self.pool.begin().await?;
         let definition_id = match guard_live_in_tx(&mut tx, session_id, at_millis).await? {
             Some(definition_id) => definition_id,
@@ -967,11 +534,9 @@ impl NetSessionRepo {
             }
         };
 
-        // The handler's blocklist pre-check reads an out-of-transaction fold, so
-        // a block committed in the gap would slip through; re-folding on this
-        // row-locked connection closes that race. The ONE fold also carries the
-        // ordering mode the permutation below needs, so it is taken
-        // unconditionally: two folds of the same connection could only diverge.
+        // The handler's own checks read an out-of-transaction fold, so a block or
+        // a rival self check-in committed in the gap would slip through;
+        // re-folding on this row-locked connection closes both races.
         let folded = replay(&events_since_in_tx(&mut tx, session_id).await?, 0);
         if source == CheckInSource::SelfService
             && let Some(acting) = actor_id
@@ -979,6 +544,19 @@ impl NetSessionRepo {
         {
             tx.rollback().await?;
             return Ok(AddCheckInOutcome::AccountBlocked);
+        }
+        // The index on `clientEventId` cannot refuse this: two tabs mint two ids.
+        // Staff may log one callsign any number of times, so only self is held to
+        // one.
+        if source == CheckInSource::SelfService
+            && let Some(acting) = actor_id
+            && folded
+                .roster
+                .iter()
+                .any(|entry| owns_check_in(entry.source, entry.added_by, acting))
+        {
+            tx.rollback().await?;
+            return Ok(AddCheckInOutcome::Duplicate);
         }
 
         let event = match append_in_tx(
@@ -996,6 +574,7 @@ impl NetSessionRepo {
                 source,
                 via: via.cloned(),
                 relayed_by: relayed_by.cloned(),
+                added_by_callsign: added_by_callsign.cloned(),
             },
             actor_id,
             at_millis,
@@ -1029,48 +608,37 @@ impl NetSessionRepo {
             MergePolicy::PreserveOnNull,
         )
         .await?;
-        // The fold appends a new check-in at the END of the roster, BELOW the
-        // worked block, so under worked-sink it is re-sunk here at the next seq.
-        let reordered = append_worked_sink_in_tx(
-            &mut tx,
-            session_id,
-            &netroll_domain::fold::fold(folded, &event),
-            actor_id,
-            at_millis,
-        )
-        .await?;
         tx.commit().await?;
-        Ok(AddCheckInOutcome::Added(Box::new(CheckInApplied {
-            added: event,
-            reordered,
-        })))
+        Ok(AddCheckInOutcome::Added(event))
     }
 
     /// Edits a roster entry ATOMICALLY behind the live-gate AND a version CAS.
     /// The row lock serializes concurrent same-session appends, so comparing
     /// the entry's current fold version to `expected_version` cannot interleave
     /// with another edit.
-    #[allow(clippy::too_many_arguments)]
     pub async fn edit_check_in(
         &self,
-        session_id: Uuid,
-        check_in_id: Uuid,
-        expected_version: u64,
-        callsign: &Callsign,
-        name: Option<&Name>,
-        location: Option<&Location>,
-        grid: Option<&Grid>,
-        signal_report: Option<&SignalReport>,
-        staying: StayingStatus,
-        precedence: Precedence,
-        traffic: Option<TrafficCount>,
-        notes: Option<&Note>,
-        public_note: Option<&Note>,
-        via: Option<&Via>,
-        relayed_by: Option<&Callsign>,
-        actor_id: Option<Uuid>,
-        at_millis: u64,
+        edit: CheckInEdit<'_>,
     ) -> Result<EditCheckInOutcome, sqlx::Error> {
+        let CheckInEdit {
+            session_id,
+            check_in_id,
+            expected_version,
+            callsign,
+            name,
+            location,
+            grid,
+            signal_report,
+            staying,
+            precedence,
+            traffic,
+            notes,
+            public_note,
+            via,
+            relayed_by,
+            actor_id,
+            at_millis,
+        } = edit;
         self.apply_guarded_check_in_edit(
             session_id,
             check_in_id,
@@ -1292,9 +860,12 @@ impl NetSessionRepo {
 
     /// Reorders the roster by precedence ATOMICALLY behind the live-gate, in ONE
     /// transaction so the order the event records is consistent with the log it
-    /// was computed from. Under [`RosterOrderMode::WorkedSink`] the precedence
-    /// order is then stable-partitioned so worked stations sink last: precedence
-    /// WITHIN each group, never across the boundary.
+    /// was computed from. Appends what
+    /// [`netroll_domain::arrange::plan_precedence`] plans: a `roster.arranged`
+    /// with `arranged: false`, which clears an arrangement. Records the plain
+    /// precedence order in every mode:
+    /// under [`RosterOrderMode::WorkedSink`] the view partitions it on read, so
+    /// precedence holds WITHIN each group and a sunk order never enters the base.
     pub async fn reorder_roster(
         &self,
         session_id: Uuid,
@@ -1323,48 +894,78 @@ impl NetSessionRepo {
 
         let events = events_since_in_tx(&mut tx, session_id).await?;
         let folded = replay(&events, 0);
-        let order = order_by_precedence(&folded.roster);
-        // Worked-sink is the OUTER key and precedence the INNER one. The
-        // partition is STABLE, so it preserves the precedence order inside each
-        // group and no "precedence mode is active" flag is needed.
-        let order = if folded.roster_order_mode == RosterOrderMode::WorkedSink {
-            partition_worked_last(&folded.roster, folded.working_check_in_id, &order)
-        } else {
-            order
-        };
-        let current: Vec<Uuid> = folded
-            .roster
-            .iter()
-            .map(|entry| entry.check_in_id)
-            .collect();
-        if order == current {
+        let Some(body) = arrange::plan_precedence(&folded) else {
             tx.rollback().await?;
             return Ok(ReorderOutcome::NoOp);
-        }
+        };
 
-        let event = append_in_tx(
-            &mut tx,
-            session_id,
-            &SessionEventBody::RosterReordered { order },
-            actor_id,
-            at_millis,
-        )
-        .await?;
+        let event = append_in_tx(&mut tx, session_id, &body, actor_id, at_millis).await?;
         tx.commit().await?;
         Ok(ReorderOutcome::Reordered(event))
     }
 
+    /// Records net control's arrangement of the base order ATOMICALLY behind the
+    /// live-gate: replays the log under the row lock, asks
+    /// [`netroll_domain::arrange::plan_arrangement`], and appends at most one
+    /// `roster.arranged`. A refusal or no-op rolls back and appends nothing.
+    pub async fn arrange_roster(
+        &self,
+        session_id: Uuid,
+        order: &[Uuid],
+        expected_order_seq: u64,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> Result<ArrangeOutcome, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        if guard_live_in_tx(&mut tx, session_id, at_millis)
+            .await?
+            .is_none()
+        {
+            let exists = sqlx::query!(
+                "SELECT 1 as one FROM net_sessions WHERE id = $1",
+                session_id
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+            tx.rollback().await?;
+            return Ok(if exists {
+                ArrangeOutcome::NotLive
+            } else {
+                ArrangeOutcome::Missing
+            });
+        }
+
+        let events = events_since_in_tx(&mut tx, session_id).await?;
+        let folded = replay(&events, 0);
+        let body = match arrange::plan_arrangement(&folded, expected_order_seq, order) {
+            Ok(Some(body)) => body,
+            Ok(None) => {
+                tx.rollback().await?;
+                return Ok(ArrangeOutcome::NoOp);
+            }
+            Err(refusal) => {
+                tx.rollback().await?;
+                return Ok(ArrangeOutcome::Refused(refusal));
+            }
+        };
+        let event = append_in_tx(&mut tx, session_id, &body, actor_id, at_millis).await?;
+        tx.commit().await?;
+        Ok(ArrangeOutcome::Arranged(event))
+    }
+
     /// Moves the working-station cursor ATOMICALLY behind the live-gate,
-    /// mirroring [`NetSessionRepo::reorder_roster`]. Under
-    /// [`RosterOrderMode::WorkedSink`] this appends UP TO TWO events, the cursor
-    /// move then a `roster.reordered` sinking the entry the cursor left, at
-    /// consecutive `seq` values in the SAME transaction: marking a station
-    /// worked DOES change the roster order, even though the fold arm itself only
-    /// moves a pointer.
+    /// mirroring [`NetSessionRepo::reorder_roster`]. Appends exactly the one
+    /// event in every ordering mode; under [`RosterOrderMode::WorkedSink`] the
+    /// entry the cursor left sinks only in the view.
+    ///
+    /// `expected_roll_seq`, when `Some`, is the roll-call commands' stale check:
+    /// a mismatch is [`WorkedStationOutcome::StaleCursor`]. `None` skips it.
     pub async fn set_worked_station(
         &self,
         session_id: Uuid,
         check_in_id: Option<Uuid>,
+        expected_roll_seq: Option<u64>,
         actor_id: Option<Uuid>,
         at_millis: u64,
     ) -> Result<WorkedStationOutcome, sqlx::Error> {
@@ -1390,6 +991,12 @@ impl NetSessionRepo {
 
         let events = events_since_in_tx(&mut tx, session_id).await?;
         let folded = replay(&events, 0);
+        // Before the roster and no-op checks: an operator acting on a stale view
+        // is told so even when the target is already where they think.
+        if expected_roll_seq.is_some_and(|expected| expected != folded.roll_seq) {
+            tx.rollback().await?;
+            return Ok(WorkedStationOutcome::StaleCursor);
+        }
         if let Some(id) = check_in_id
             && !folded.roster.iter().any(|e| e.check_in_id == id)
         {
@@ -1409,22 +1016,156 @@ impl NetSessionRepo {
             at_millis,
         )
         .await?;
-        // Apply the just-appended event rather than re-deriving `worked` by
-        // hand, then sink the entry the cursor LEFT in this same transaction, so
-        // a failure appends neither event.
-        let reordered = append_worked_sink_in_tx(
+        tx.commit().await?;
+        Ok(WorkedStationOutcome::Set(event))
+    }
+
+    /// Applies one roll-call command ATOMICALLY behind the live-gate: replays
+    /// the log under the row lock, asks [`netroll_domain::roll_call::plan`],
+    /// and appends every planned event at consecutive `seq`s in ONE transaction,
+    /// or nothing. Never appends a worked-sink permutation.
+    pub async fn roll_call(
+        &self,
+        session_id: Uuid,
+        command: &RollCallCommand,
+        expected_roll_seq: u64,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> Result<RollCallOutcome, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        if guard_live_in_tx(&mut tx, session_id, at_millis)
+            .await?
+            .is_none()
+        {
+            let exists = sqlx::query!(
+                "SELECT 1 as one FROM net_sessions WHERE id = $1",
+                session_id
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+            tx.rollback().await?;
+            return Ok(if exists {
+                RollCallOutcome::NotLive
+            } else {
+                RollCallOutcome::Missing
+            });
+        }
+
+        let events = events_since_in_tx(&mut tx, session_id).await?;
+        let folded = replay(&events, 0);
+        let bodies = match roll_call::plan(&folded, expected_roll_seq, command) {
+            Ok(bodies) => bodies,
+            Err(refusal) => {
+                tx.rollback().await?;
+                return Ok(RollCallOutcome::Refused(refusal));
+            }
+        };
+        let mut appended = Vec::with_capacity(bodies.len());
+        for body in &bodies {
+            appended.push(append_in_tx(&mut tx, session_id, body, actor_id, at_millis).await?);
+        }
+        tx.commit().await?;
+        Ok(RollCallOutcome::Applied(appended))
+    }
+
+    /// Appends a late callbook answer ATOMICALLY behind the live-gate, keeping
+    /// only the candidates whose field is still empty in the fold read on this
+    /// row-locked connection, so a concurrent edit can neither be overwritten
+    /// nor bumped past. `NoOp` when nothing would fill, or when the entry no
+    /// longer carries `looked_up`, the callsign the answer was asked for. Server-minted:
+    /// `actor_id` is `None`. The filled name and location are remembered for
+    /// this net under `PreserveOnNull`, in the same transaction, exactly as an
+    /// add's are.
+    pub async fn enrich_check_in(
+        &self,
+        enrichment: CheckInEnrichment<'_>,
+    ) -> Result<EnrichOutcome, sqlx::Error> {
+        let CheckInEnrichment {
+            session_id,
+            check_in_id,
+            looked_up,
+            name,
+            location,
+            grid,
+            source,
+            at_millis,
+        } = enrichment;
+        let mut tx = self.pool.begin().await?;
+        let definition_id = match guard_live_in_tx(&mut tx, session_id, at_millis).await? {
+            Some(definition_id) => definition_id,
+            None => {
+                let exists = sqlx::query!(
+                    "SELECT 1 as one FROM net_sessions WHERE id = $1",
+                    session_id
+                )
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+                tx.rollback().await?;
+                return Ok(if exists {
+                    EnrichOutcome::NotLive
+                } else {
+                    EnrichOutcome::Missing
+                });
+            }
+        };
+
+        // Read on the row-locked connection, so what counts as "still empty"
+        // cannot move between this fold and the append.
+        let folded = replay(&events_since_in_tx(&mut tx, session_id).await?, 0);
+        // A callsign corrected while the lookup ran makes the answer describe
+        // another station: it must not fill this entry nor teach the corrected
+        // callsign's memory.
+        let Some(entry) = folded
+            .roster
+            .iter()
+            .find(|entry| entry.check_in_id == check_in_id && entry.callsign == *looked_up)
+        else {
+            tx.rollback().await?;
+            return Ok(EnrichOutcome::NoOp);
+        };
+        // Keep only what will fill, so the log says what the event did and a
+        // fill-less enrichment is never written: that is what lets every
+        // client, the public page included, bump in step with the server.
+        let name = name.filter(|_| entry.name.is_none());
+        let location = location.filter(|_| entry.location.is_none());
+        let grid = grid.filter(|_| entry.grid.is_none());
+        if name.is_none() && location.is_none() && grid.is_none() {
+            tx.rollback().await?;
+            return Ok(EnrichOutcome::NoOp);
+        }
+        let callsign = entry.callsign.clone();
+
+        let event = append_in_tx(
             &mut tx,
             session_id,
-            &netroll_domain::fold::fold(folded, &event),
-            actor_id,
+            &SessionEventBody::CheckinEnriched {
+                check_in_id,
+                name: name.cloned(),
+                location: location.cloned(),
+                grid: grid.cloned(),
+                source,
+            },
+            None,
             at_millis,
         )
         .await?;
+        // The same policy as the add's own upsert: a fill never erases what a
+        // person typed on an earlier net, and the next check-in of this
+        // callsign here prefills what the callbook answered.
+        upsert_roster_memory_in_tx(
+            &mut tx,
+            definition_id,
+            callsign.as_str(),
+            name.map(Name::as_str),
+            location.map(Location::as_str),
+            at_millis,
+            MergePolicy::PreserveOnNull,
+        )
+        .await?;
         tx.commit().await?;
-        Ok(WorkedStationOutcome::Set(Box::new(WorkedStationApplied {
-            set: event,
-            reordered,
-        })))
+        Ok(EnrichOutcome::Enriched(event))
     }
 
     /// Sets or clears the net-level note ATOMICALLY behind the live-gate,
@@ -1476,10 +1217,9 @@ impl NetSessionRepo {
     }
 
     /// Sets the session's standing ROSTER ORDERING MODE atomically behind the
-    /// live-gate, mirroring [`NetSessionRepo::set_net_note`]. Turning worked-sink
-    /// ON also stable-partitions the CURRENT order in the same transaction, so
-    /// already-worked stations sink immediately; that second append is skipped
-    /// when the order is already correct.
+    /// live-gate, mirroring [`NetSessionRepo::set_net_note`]. Appends only the
+    /// mode event: turning worked-sink on sinks already-worked stations in the
+    /// view at once, and turning it off shows the base order again.
     pub async fn set_roster_order_mode(
         &self,
         session_id: Uuid,
@@ -1522,19 +1262,8 @@ impl NetSessionRepo {
             at_millis,
         )
         .await?;
-        let reordered = append_worked_sink_in_tx(
-            &mut tx,
-            session_id,
-            &netroll_domain::fold::fold(folded, &mode_set),
-            actor_id,
-            at_millis,
-        )
-        .await?;
         tx.commit().await?;
-        Ok(OrderModeOutcome::Set(Box::new(OrderModeApplied {
-            mode_set,
-            reordered,
-        })))
+        Ok(OrderModeOutcome::Set(mode_set))
     }
 
     /// Marks a LIVE + ACTIVE session STALLED atomically: the guarded flip and
@@ -1626,12 +1355,13 @@ impl NetSessionRepo {
     /// `new_ncs_account_id` atomically, keeping `control_state` `active`.
     /// Guarded on `control_state = 'active' AND active_ncs_account_id = caller`
     /// so only the CURRENT active NCS can hand off. Both handoff paths mint the
-    /// same `control.handed-off` kind.
+    /// same `control.handed-off` kind; `new_ncs_callsign` is stored on it.
     pub async fn hand_off(
         &self,
         session_id: Uuid,
         caller: Uuid,
         new_ncs_account_id: Uuid,
+        new_ncs_callsign: Option<&Callsign>,
         at_millis: u64,
     ) -> Result<HandoffOutcome, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
@@ -1662,7 +1392,10 @@ impl NetSessionRepo {
         let event = append_in_tx(
             &mut tx,
             session_id,
-            &SessionEventBody::ControlHandedOff { new_ncs_account_id },
+            &SessionEventBody::ControlHandedOff {
+                new_ncs_account_id,
+                new_ncs_callsign: new_ncs_callsign.cloned(),
+            },
             Some(caller),
             at_millis,
         )
@@ -1674,11 +1407,13 @@ impl NetSessionRepo {
     /// INVOLUNTARY claim of a STALLED session: the claimer becomes the active
     /// NCS and the net returns to `active` under them. Guarded on
     /// `control_state = 'stalled'` so a claim on a non-stalled session appends
-    /// nothing. Same `control.handed-off` kind as the voluntary path.
+    /// nothing. Same `control.handed-off` kind as the voluntary path, storing
+    /// `claimer_callsign`.
     pub async fn claim_control(
         &self,
         session_id: Uuid,
         claimer: Uuid,
+        claimer_callsign: Option<&Callsign>,
         at_millis: u64,
     ) -> Result<ClaimControlOutcome, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
@@ -1709,6 +1444,7 @@ impl NetSessionRepo {
             session_id,
             &SessionEventBody::ControlHandedOff {
                 new_ncs_account_id: claimer,
+                new_ncs_callsign: claimer_callsign.cloned(),
             },
             Some(claimer),
             at_millis,
@@ -1793,5 +1529,305 @@ impl NetSessionRepo {
             None => Ok(None),
             Some(row) => Ok(Some(row.into_row()?)),
         }
+    }
+}
+
+impl NetSessionStore for NetSessionRepo {
+    fn start_audited<'a>(
+        &'a self,
+        definition: &'a NetDefinition,
+        actor: Uuid,
+        ncs_callsign: Option<&'a Callsign>,
+        started_at_millis: u64,
+    ) -> StorageFuture<'a, StartOutcome> {
+        Box::pin(async move {
+            self.start_audited(
+                definition,
+                Some(actor),
+                ncs_callsign,
+                started_at_millis,
+                |session_id| Some(session_started(actor, session_id, definition.id)),
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn close(
+        &self,
+        session_id: Uuid,
+        closed_at_millis: u64,
+        actor_id: Option<Uuid>,
+    ) -> StorageFuture<'_, CloseOutcome> {
+        Box::pin(async move {
+            self.close(session_id, closed_at_millis, actor_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn close_audited(
+        &self,
+        session_id: Uuid,
+        closed_at_millis: u64,
+        actor_id: Option<Uuid>,
+        audit: Option<AuditEntry>,
+    ) -> StorageFuture<'_, CloseOutcome> {
+        Box::pin(async move {
+            self.close_audited(session_id, closed_at_millis, actor_id, audit)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn stall(&self, session_id: Uuid, at_millis: u64) -> StorageFuture<'_, StallOutcome> {
+        Box::pin(async move {
+            self.stall(session_id, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn resume(&self, session_id: Uuid, at_millis: u64) -> StorageFuture<'_, ResumeOutcome> {
+        Box::pin(async move {
+            self.resume(session_id, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn hand_off<'a>(
+        &'a self,
+        session_id: Uuid,
+        caller: Uuid,
+        new_ncs_account_id: Uuid,
+        new_ncs_callsign: Option<&'a Callsign>,
+        at_millis: u64,
+    ) -> StorageFuture<'a, HandoffOutcome> {
+        Box::pin(async move {
+            self.hand_off(
+                session_id,
+                caller,
+                new_ncs_account_id,
+                new_ncs_callsign,
+                at_millis,
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn claim_control<'a>(
+        &'a self,
+        session_id: Uuid,
+        claimer: Uuid,
+        claimer_callsign: Option<&'a Callsign>,
+        at_millis: u64,
+    ) -> StorageFuture<'a, ClaimControlOutcome> {
+        Box::pin(async move {
+            self.claim_control(session_id, claimer, claimer_callsign, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn list_live_control_states(&self) -> StorageFuture<'_, Vec<LiveSessionControl>> {
+        Box::pin(async move { self.list_live_control_states().await.map_err(storage_error) })
+    }
+
+    fn find_live_session_id_by_definition(
+        &self,
+        definition_id: Uuid,
+    ) -> StorageFuture<'_, Option<Uuid>> {
+        Box::pin(async move {
+            self.find_live_session_id_by_definition(definition_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn find(&self, id: Uuid) -> StorageFuture<'_, Option<NetSessionRow>> {
+        Box::pin(async move { self.find(id).await.map_err(storage_error) })
+    }
+}
+
+impl SessionWriteStore for NetSessionRepo {
+    fn add_check_in<'a>(
+        &'a self,
+        check_in: NewCheckIn<'a>,
+    ) -> StorageFuture<'a, AddCheckInOutcome> {
+        Box::pin(async move { self.add_check_in(check_in).await.map_err(storage_error) })
+    }
+
+    fn edit_check_in<'a>(&'a self, edit: CheckInEdit<'a>) -> StorageFuture<'a, EditCheckInOutcome> {
+        Box::pin(async move { self.edit_check_in(edit).await.map_err(storage_error) })
+    }
+
+    fn remove_check_in(
+        &self,
+        session_id: Uuid,
+        check_in_id: Uuid,
+        expected_version: u64,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'_, EditCheckInOutcome> {
+        Box::pin(async move {
+            self.remove_check_in(
+                session_id,
+                check_in_id,
+                expected_version,
+                actor_id,
+                at_millis,
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn moderate_check_in(
+        &self,
+        session_id: Uuid,
+        check_in_id: Uuid,
+        block: bool,
+        expected_version: u64,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'_, ModerateOutcome> {
+        Box::pin(async move {
+            self.moderate_check_in(
+                session_id,
+                check_in_id,
+                block,
+                expected_version,
+                actor_id,
+                at_millis,
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn enrich_check_in<'a>(
+        &'a self,
+        enrichment: CheckInEnrichment<'a>,
+    ) -> StorageFuture<'a, EnrichOutcome> {
+        Box::pin(async move {
+            self.enrich_check_in(enrichment)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn reorder_roster(
+        &self,
+        session_id: Uuid,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'_, ReorderOutcome> {
+        Box::pin(async move {
+            self.reorder_roster(session_id, actor_id, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn arrange_roster<'a>(
+        &'a self,
+        session_id: Uuid,
+        order: &'a [Uuid],
+        expected_order_seq: u64,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'a, ArrangeOutcome> {
+        Box::pin(async move {
+            self.arrange_roster(session_id, order, expected_order_seq, actor_id, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn set_roster_order_mode(
+        &self,
+        session_id: Uuid,
+        mode: RosterOrderMode,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'_, OrderModeOutcome> {
+        Box::pin(async move {
+            self.set_roster_order_mode(session_id, mode, actor_id, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn set_worked_station(
+        &self,
+        session_id: Uuid,
+        check_in_id: Option<Uuid>,
+        expected_roll_seq: Option<u64>,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'_, WorkedStationOutcome> {
+        Box::pin(async move {
+            self.set_worked_station(
+                session_id,
+                check_in_id,
+                expected_roll_seq,
+                actor_id,
+                at_millis,
+            )
+            .await
+            .map_err(storage_error)
+        })
+    }
+
+    fn roll_call<'a>(
+        &'a self,
+        session_id: Uuid,
+        command: &'a RollCallCommand,
+        expected_roll_seq: u64,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'a, RollCallOutcome> {
+        Box::pin(async move {
+            self.roll_call(session_id, command, expected_roll_seq, actor_id, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn set_net_note(
+        &self,
+        session_id: Uuid,
+        note: Option<Note>,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'_, NoteOutcome> {
+        Box::pin(async move {
+            self.set_net_note(session_id, note, actor_id, at_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn change_frequency(
+        &self,
+        session_id: Uuid,
+        connection_id: Uuid,
+        operating_frequency_hz: i64,
+        actor_id: Option<Uuid>,
+        at_millis: u64,
+    ) -> StorageFuture<'_, ChangeFrequencyOutcome> {
+        Box::pin(async move {
+            self.change_frequency(
+                session_id,
+                connection_id,
+                operating_frequency_hz,
+                actor_id,
+                at_millis,
+            )
+            .await
+            .map_err(storage_error)
+        })
     }
 }

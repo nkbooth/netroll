@@ -47,10 +47,8 @@ const headerStyle: CSSProperties = {
 
 const titleStyle: CSSProperties = {
   margin: 0,
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
 };
 
@@ -103,15 +101,13 @@ const columnHeadsStyle: CSSProperties = {
   padding: "var(--space-2) var(--space-row-x)",
   background: "var(--surface-2)",
   borderBottom: "1px solid var(--border)",
-  fontSize: tokens.typography.labelCaps.fontSize,
-  fontWeight: tokens.typography.labelCaps.fontWeight,
-  letterSpacing: tokens.typography.labelCaps.letterSpacing,
-  textTransform: "uppercase",
+  fontSize: tokens.typography.label.fontSize,
+  fontWeight: tokens.typography.label.fontWeight,
   color: "var(--text-muted)",
 };
 
 /**
- * The uppercase column-head strip above a panel's rows. Deliberately
+ * The column-head strip above a panel's rows. Deliberately
  * presentational — the rows beneath are cards/list items, so table semantics
  * here would promise a grid structure that does not exist.
  */

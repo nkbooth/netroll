@@ -172,6 +172,22 @@ describe("toWebSocketUrl", () => {
 });
 
 describe("createSessionStream", () => {
+  // The 1008 stale-cursor recovery ends in a snapshot below the client's cursor;
+  // it must win, or the bad cursor survives and the socket loops on 1008.
+  it("a snapshot frame below the store's cursor replaces the fold and drops pending rows", () => {
+    const { last, store, stream } = harness();
+    stream.start();
+    last().emitMessage(snapshotFrame(5));
+    last().emitMessage(checkinFrame(6, 42, "W1AW"));
+    store.getState().addPending(uuid(9), "K2ABC");
+
+    last().emitMessage(snapshotFrame(3));
+
+    expect(store.getState().session.lastSeq).toBe(3);
+    expect(store.getState().session.roster).toEqual([]);
+    expect(store.getState().pending.size).toBe(0);
+  });
+
   it("opens a fresh WS with no ?since and seeds+goes live on the snapshot", () => {
     const { last, store, stream } = harness();
     stream.start();
@@ -321,6 +337,35 @@ describe("createSessionStream", () => {
     await scheduler.flush();
     expect(sockets).toHaveLength(1);
   });
+  it("drops a frame of an unknown type: nothing is folded and the socket stays open", () => {
+    const { last, store, stream } = harness();
+    stream.start();
+    last().emitMessage(snapshotFrame(3));
+    const before = store.getState().session;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    last().onmessage?.(JSON.stringify({ type: "telemetry", seq: 9 }));
+    last().onmessage?.(JSON.stringify({ type: "telemetry" }));
+
+    expect(store.getState().session).toBe(before);
+    expect(store.getState().session.lastSeq).toBe(3);
+    expect(last().closed).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it("routes a next frame to the next slice without folding it", () => {
+    const { last, store, stream } = harness();
+    stream.start();
+    last().emitMessage(snapshotFrame(3));
+    const before = store.getState().session;
+
+    last().emitMessage({ type: "next", seq: 3, next: uuid(42), roundComplete: false });
+
+    expect(store.getState().next.checkInId).toBe(uuid(42));
+    expect(store.getState().session).toBe(before);
+  });
+
   it("routes a lock frame to the ephemeral locks slice WITHOUT advancing the cursor", () => {
     const { last, store, stream } = harness();
     stream.start();

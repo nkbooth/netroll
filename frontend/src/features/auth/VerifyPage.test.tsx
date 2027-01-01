@@ -6,18 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RouterProvider, createMemoryRouter } from "react-router";
 
 import { VerifyPage } from "./VerifyPage";
+import { publishAccount, useAccount } from "./accountStore";
 import { messageForProblemType } from "../../errors/problemMessages";
 import { expectNoAxeViolations } from "../../test/axe";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type":
-        status >= 400 ? "application/problem+json" : "application/json",
-    },
-  });
-}
+import { jsonResponse } from "../../test/fetchStubs";
 
 function renderVerify(fetchMock: ReturnType<typeof vi.fn>) {
   vi.stubGlobal("fetch", fetchMock);
@@ -151,4 +143,45 @@ describe("VerifyPage", () => {
     );
   });
 
+});
+
+describe("VerifyPage · signing in again after a sign-out", () => {
+  function StoreProbe() {
+    const known = useAccount();
+    return <div data-testid="store-account">{known === undefined ? "unknown" : known === null ? "signed-out" : known.id}</div>;
+  }
+
+  it("puts the new sign-in's account in the store, whatever sign-outs came before", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse(201, {
+          id: "7",
+          email: "op@example.com",
+          emailVerifiedAt: "2026-07-15T00:00:00Z",
+          consentRequired: false,
+          requiredTermsVersion: "2026-07-15",
+        }),
+      ),
+    );
+    publishAccount(null);
+    const router = createMemoryRouter(
+      [
+        { path: "/", element: <div data-testid="home" /> },
+        { path: "/auth/verify", element: <VerifyPage /> },
+      ],
+      { initialEntries: ["/auth/verify?token=raw-token-abc"] },
+    );
+    render(
+      <>
+        <RouterProvider router={router} />
+        <StoreProbe />
+      </>,
+    );
+    await user.click(screen.getByRole("button"));
+
+    expect(await screen.findByTestId("home")).toBeInTheDocument();
+    expect(screen.getByTestId("store-account").textContent).toBe("7");
+  });
 });

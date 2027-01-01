@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactElement } from "react";
 import { useLocation, useParams, useNavigate } from "react-router";
 import { useStore } from "zustand";
@@ -22,45 +22,51 @@ import { ConnectionStatus } from "./ConnectionStatus";
 import { ReplayingState } from "./ReplayingState";
 import { RosterColumnHeads } from "./RosterColumnHeads";
 import { RosterEntry } from "./RosterEntry";
+import { RosterGrid } from "./RosterGrid";
+import type { RosterGridHandle } from "./RosterGrid";
+import type { NowWorkingStripHandle } from "./NowWorkingStrip";
+import { rosterCounts } from "./rosterGrid";
 import { CheckInDetailModal } from "./CheckInDetailModal";
 import { StartNetControl } from "./StartNetControl";
-import { ClaimControl } from "./ClaimControl";
-import { HandoffControl } from "./HandoffControl";
-import type { HandoffTarget } from "./HandoffControl";
-import { CloseNetControl } from "./CloseNetControl";
-import { QuickAddRow } from "./QuickAddRow";
+import { MagicBar } from "./MagicBar";
+import type { MagicBarHandle } from "./MagicBar";
+import { NowWorkingStrip } from "./NowWorkingStrip";
+import { useDecisionStatus } from "./decisionStatus";
+import { useRollCall } from "./useRollCall";
+import { connectionOption, offeredActions, stationOption, tunableConnections } from "./magicBarActions";
+import type { ActionId, CorrectableField, HandoffTarget, ViewerContext } from "./magicBarActions";
 import { KeycapLegend } from "./KeycapLegend";
-import { FrequencyControl } from "./FrequencyControl";
-import { ViaStampControl } from "./ViaStampControl";
-import { ReorderControl } from "./ReorderControl";
-import { WorkedGroup } from "./WorkedGroup";
-import { WorkedSinkToggle } from "./WorkedSinkToggle";
-import { NetNotePanel } from "./NetNotePanel";
-import { RoleManagementPanel } from "./RoleManagementPanel";
-import { canViewerDo } from "./capabilities";
-import { exportUrl, listRoles, setWorkedStation } from "./sessionApi";
-import { buildRoster, countDistinctStates, displayedConnection } from "./sessionStore";
-import type { DisplayRosterEntry } from "./sessionStore";
+import { NetNoteDialog } from "./NetNoteDialog";
+import { SessionHeader } from "./SessionHeader";
+import { SessionMenu } from "./SessionMenu";
+import { sessionMenuItems } from "./sessionMenuItems";
+import { ROLE_NAMES, canViewerDo } from "./capabilities";
+import type { NetConnection } from "../nets/netsApi";
+import { exportUrl, getSession, listRoles } from "./sessionApi";
+import type { OwnCloseSignal } from "./CloseNetConfirm";
+import {
+  buildRoster,
+  countDistinctStates,
+  displayedConnection,
+  rosterView,
+} from "./sessionStore";
+import type { Closer, ConnectionState, DisplayRosterEntry } from "./sessionStore";
 import { useSessionStream } from "./useSessionStream";
+import { useRosterDigest } from "./useRosterDigest";
+import { useSessionAlerts } from "./useSessionAlerts";
+import { LiveChannelRegion } from "./LiveChannelRegion";
+import { PAUSED_LINE, useArrangement } from "./useArrangement";
+import type { MoveIntent } from "./rosterArrangement";
+import { permuted } from "./sessionReducer";
+import { visuallyHiddenStyle } from "../../ui/a11y/visuallyHidden";
 import { tokens } from "../../ui/tokens/tokens";
-
-/** True when a keydown target is a field the operator is editing (never hijack
- * it) — the SAME guard `QuickAddRow`'s `n` hotkey uses. */
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tag = target.tagName;
-  return (
-    tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable
-  );
-}
 
 /**
  * The owner-facing live-session page (route `/net-sessions/:id`). It loads
  * the folded snapshot, opens the self-recovering live stream, and renders the
- * connection status, the recovery banner, the folded summary, the live
- * roster, and thin owner Start/Close controls. Signed-out visitors
+ * session header with its Session menu, the recovery banner, the strip, the
+ * magic bar, the live roster, and Start Net before and after the run.
+ * Signed-out visitors
  * self-gate to `/sign-in`; the server remains the real authority.
  */
 
@@ -71,11 +77,11 @@ const pageStyle: CSSProperties = {
   padding: "var(--space-6) var(--space-page-x)",
 };
 
-/** The session-header band (design handoff `2b`): eyebrow + title + freq pill
- * on the left, the Live badge + Elapsed/Checked-in stat pair right-aligned —
- * the same pattern as the participant view's header, "you are NCS" eyebrow.
- * Sits flush against the panel frame on the tonal header gradient; the panel
- * clips it, so it needs no negative-margin compensation. */
+/** The pre-live and closed session-header band (design handoff `4a`): eyebrow,
+ * title and meta on the left, status or exports right-aligned. The live console
+ * draws `SessionHeader` instead. Sits flush against the panel frame on the
+ * tonal header gradient; the panel clips it, so it needs no negative-margin
+ * compensation. */
 const sessionHeaderStyle: CSSProperties = {
   display: "flex",
   justifyContent: "space-between",
@@ -88,10 +94,9 @@ const sessionHeaderStyle: CSSProperties = {
 };
 
 const eyebrowStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
+  fontSize: tokens.typography.label.fontSize,
   fontWeight: 800,
   letterSpacing: "0.11em",
-  textTransform: "uppercase",
   color: "var(--accent-ink)",
 };
 
@@ -135,6 +140,12 @@ const closedEyebrowStyle: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   gap: "var(--space-1)",
+};
+
+/** The closed summary's who-and-when and "Not saved" lines, under the heading. */
+const closedLineStyle: CSSProperties = {
+  fontSize: tokens.typography.meta.fontSize,
+  margin: "var(--space-1) 0 0",
 };
 
 const closedMetaStyle: CSSProperties = {
@@ -218,23 +229,58 @@ function ClosedCheckIcon(): ReactElement {
 
 const listStyle: CSSProperties = { listStyle: "none", padding: 0, margin: 0 };
 
-/** The merged operator toolbar strip (design handoff `2b`) — Set-frequency +
- * the keycap legend in one visual bar. See the locked decision note at its
- * call site for why the mock's Round chip / Pause-net button are omitted. */
-const toolbarStyle: CSSProperties = {
+/** Where focus lands when the net closes under the console. */
+const CLOSED_HEADING_ID = "closed-summary-heading";
+
+/** What a close this console did not ask for cost it, read before the console unmounted. */
+interface LostAtClose {
+  /** The bar's unsent text, or `null` when it held none. */
+  readonly bar: string | null;
+  /** Whether the net note dialog held a draft. */
+  readonly note: boolean;
+}
+
+/** `21:04Z`: the close in UTC, the way the log's operators read time. */
+function utcClock(iso: string): string {
+  return `${new Date(iso).toISOString().slice(11, 16)}Z`;
+}
+
+/** The who-and-when line's words for each closer. */
+function closerLine(closer: Closer, closedAt: string): string {
+  const at = utcClock(closedAt);
+  switch (closer.kind) {
+    case "operator":
+      return `Closed by ${closer.callsign} at ${at}`;
+    case "automatic":
+      return `Closed automatically at ${at}`;
+    case "unknown":
+      return `Closed at ${at}`;
+  }
+}
+
+// What a move says when net control could arrange but the console cannot now.
+function arrangeRefusalLine(stalled: boolean, transport: ConnectionState): string {
+  if (stalled) {
+    return PAUSED_LINE;
+  }
+  return transport === "out-of-sync"
+    ? "Out of sync — the roster can't be arranged until the console resyncs."
+    : "Catching up — the roster can't be arranged right now.";
+}
+
+/** The breadcrumb line: the trail, and the console's keys legend right-aligned. */
+const breadcrumbLineStyle: CSSProperties = {
   display: "flex",
   alignItems: "center",
+  justifyContent: "space-between",
   gap: "var(--space-3)",
   flexWrap: "wrap",
-  padding: "var(--space-3) var(--space-row-x)",
-  background: "var(--surface-2)",
-  borderBottom: "1px solid var(--border)",
 };
 
 const errorStyle: CSSProperties = { color: "var(--sync-text)" };
 
-/** The console panel: header band and toolbar strip run flush to its edges,
- * while everything below them (roster, controls, modals) sits in this padded
+/** The console panel: the header band and the strip run flush to its edges,
+ * while everything below them (the bar, the roster, modals) sits in this padded
  * body. */
 const panelStyle: CSSProperties = { margin: "var(--space-4) 0" };
 
@@ -275,51 +321,149 @@ function LiveSessionPageForSession({
   const meta = useStore(store, (s) => s.meta);
   const pending = useStore(store, (s) => s.pending);
   const locks = useStore(store, (s) => s.locks);
+  const nextCheckInId = useStore(store, (s) => s.next.checkInId);
+  const echoed = useStore(store, (s) => s.echoed);
+  const viaStamp = useStore(store, (s) => s.viaStamp);
+  // Channel 1 and the roll call belong to the console, not to one control:
+  // the strip, the bar and `w` all report into the one and act through the other.
+  const decisionStatus = useDecisionStatus();
+  const rollCall = useRollCall({ sessionId, store, status: decisionStatus });
   // Surface the stalled control-status as net-paused for render.
   const connection = displayedConnection(transport, session.controlState);
   const stalled = session.controlState === "stalled";
-  // The viewer's own role gates which affordances RENDER — a
-  // granted Relay's console shows the add-only quick-add and hides the
-  // edit/reorder/worked/net-note/frequency/close/role-management controls it
-  // lacks the capability for. UX ONLY: every mutation is still server-enforced
-  // This only avoids showing a control that would just 403.
+  // The viewer's own role gates which affordances RENDER: the bar and the
+  // Session menu list only what the role can run. UX ONLY: every mutation is
+  // still server-enforced; this only avoids offering what would just 403.
   const viewerRole = meta?.viewerRole ?? null;
-  // Roster/frequency WRITE affordances are additionally gated on
-  // NOT stalled — the roster is frozen while the net is paused (UX only; the
-  // server refuses every such write with 409 session-paused regardless).
-  const canReorder = canViewerDo(viewerRole, "reorder-roster") && !stalled;
+  // Roster WRITE affordances are additionally gated on NOT stalled — the
+  // roster is frozen while the net is paused (UX only; the server refuses
+  // every such write with 409 session-paused regardless).
   const canSetWorked = canViewerDo(viewerRole, "set-worked-station") && !stalled;
-  const canSetOrderMode = canViewerDo(viewerRole, "set-roster-order-mode") && !stalled;
-  const canAnnotate = canViewerDo(viewerRole, "annotate-session") && !stalled;
   const canEditCheckIn = canViewerDo(viewerRole, "edit-check-in") && !stalled;
   const canRunSession = canViewerDo(viewerRole, "run-session");
-  const canManageRoles = canViewerDo(viewerRole, "manage-roles");
-  const canSetStaffFields = canViewerDo(viewerRole, "edit-staff-fields");
+  // Handles, chords and Move station… in one place, so the grid, the bar and the
+  // menu agree; a transport that is not live cannot carry the order token.
+  const mayArrange = canViewerDo(viewerRole, "reorder-roster") && session.lifecycle === "live";
+  const canArrange = mayArrange && !stalled && transport === "live";
+  const arrangeRefusal = mayArrange && !canArrange ? arrangeRefusalLine(stalled, transport) : null;
+  const arrangement = useArrangement({
+    sessionId,
+    store,
+    status: decisionStatus,
+    canArrange,
+    refusal: arrangeRefusal,
+  });
   // CSV/ADIF export is an NCS/owner (NetControl-floor) act. The
   // UI only surfaces the download links once the session is CLOSED (the post-net
   // use case); the server enforces the capability regardless of lifecycle.
   const canExport = canViewerDo(viewerRole, "export-session");
-  // The involuntary-claim rescue capability (Logger floor). The
-  // ClaimControl affordance only RENDERS while the net is stalled.
-  const canClaimControl = canViewerDo(viewerRole, "claim-control");
   // Only the CURRENT
   // active NCS may voluntarily hand off — compare the viewer's own account id
   // (never a client-asserted role) against the folded `activeNcsAccountId`.
   const { account } = useCurrentAccount();
+  // A Relay opens the limited sheet on a check-in it logged, paused excepted as
+  // for a Logger. An unknown account logged nothing, a row with no logger included.
+  const ownId = account?.id ?? null;
+  const canOpenRow = useCallback(
+    (entry: DisplayRosterEntry): boolean =>
+      canEditCheckIn ||
+      (canViewerDo(viewerRole, "log-check-in") &&
+        !stalled &&
+        ownId !== null &&
+        // A self check-in carries its station's own id, but the server counts
+        // only a staff entry as one the Relay logged.
+        entry.source === "staff" &&
+        entry.addedBy === ownId),
+    [canEditCheckIn, viewerRole, stalled, ownId],
+  );
   const isActiveNcs =
     account !== null && session.activeNcsAccountId === account.id;
   // The check-in currently open in the detail modal, or null. Its
   // id is passed to buildRoster so THIS operator's own edit row is not flagged
   // "locked by another".
   const [editingKey, setEditingKey] = useState<string | null>(null);
-  // The roster row currently selected as the `w` hotkey target,
-  // set on row click/focus. `null` until the operator picks a row.
-  const [selectedCheckInId, setSelectedCheckInId] = useState<string | null>(null);
-  // A refused worked-station toggle (403/404/409), surfaced as an alert
-  // (review finding: the toggle used to swallow every failure silently).
-  const [workedStationProblem, setWorkedStationProblem] = useState<Problem | undefined | null>(
-    null,
+  // The field the detail modal opens at when the magic bar's Correct a field…
+  // opened it; `undefined` opens at the first field, as the grid's Enter does.
+  const [editingField, setEditingField] = useState<CorrectableField | undefined>(undefined);
+  // Where the modal was opened from, so closing it hands focus back there.
+  const modalOriginRef = useRef<"grid" | "bar" | "details">("grid");
+  const gridRef = useRef<RosterGridHandle>(null);
+  const stripRef = useRef<NowWorkingStripHandle>(null);
+  const barRef = useRef<MagicBarHandle>(null);
+  // Open while the net note dialog is up: where focus goes when it closes.
+  const [netNoteReturn, setNetNoteReturn] = useState<(() => void) | null>(null);
+  // Set from the bar's and the strip's close until the server refuses it: a
+  // close this console asked for costs it nothing it did not choose to lose.
+  // The account is not the test, as one operator may run two consoles.
+  const ownCloseRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // The event carries no closer; the summary does. A failed read leaves the
+  // line naming only the time, which is still true.
+  const rereadCloser = useCallback((): void => {
+    void getSession(sessionId)
+      .then((summary) => {
+        if (mountedRef.current && summary !== null) {
+          store.getState().seedFromSnapshot(summary);
+        }
+      })
+      .catch(() => undefined);
+  }, [store, sessionId]);
+  const closeSignal = useMemo<OwnCloseSignal>(
+    () => ({
+      requested: () => {
+        ownCloseRef.current = true;
+      },
+      refused: () => {
+        ownCloseRef.current = false;
+        // Another console's close may have landed while this one's request was
+        // out: the listener took it for this console's own and read no closer.
+        const state = store.getState();
+        if (state.session.lifecycle === "closed" && state.meta?.closer.kind === "unknown") {
+          rereadCloser();
+        }
+      },
+    }),
+    [store, rereadCloser],
   );
+  const noteDraftRef = useRef(false);
+  const [lostAtClose, setLostAtClose] = useState<LostAtClose | null>(null);
+  // The store's listener runs inside the write that closes the session, before
+  // React unmounts the console, so the bar and the note can still be read.
+  useEffect(() => {
+    const unsubscribe = store.subscribe((state, previous) => {
+      if (previous.session.lifecycle !== "live" || state.session.lifecycle !== "closed" || ownCloseRef.current) {
+        return;
+      }
+      const bar = barRef.current?.unsentText() ?? "";
+      setLostAtClose({ bar: bar === "" ? null : bar, note: noteDraftRef.current });
+      if (state.meta?.closer.kind === "unknown") {
+        rereadCloser();
+      }
+    });
+    return unsubscribe;
+  }, [store, rereadCloser]);
+  // The digest waits while the operator has text in the bar.
+  const [barHoldsText, setBarHoldsText] = useState(false);
+  const rosterDigest = useRosterDigest({
+    store,
+    accountId: account?.id ?? null,
+    viewerRole,
+    barHoldsText,
+  });
+  // Channels 4 and 3: never paused by the bar, never governed by the setting.
+  const alerts = useSessionAlerts({ store, accountId: account?.id ?? null, viewerRole });
+  const stripHostRef = useRef<HTMLDivElement>(null);
+  const barHostRef = useRef<HTMLDivElement>(null);
+  // The phone dock's height: the roster pads beneath it so no row hides there.
+  const [dockHeight, setDockHeight] = useState(0);
+  // The strip's Close the net? is up: the bar's Details stands aside for it.
+  const [stripAsksClose, setStripAsksClose] = useState(false);
   // The eligible NetControl-tier handoff targets: explicit session-scoped
   // grants at NetControl rank or
   // above, excluding the caller. Sourced from `listRoles` — the SAME
@@ -328,19 +472,27 @@ function LiveSessionPageForSession({
   // definition owner. A co-owner who was never explicitly granted a session
   // role (owners resolve implicitly, not via the grants table) will not appear
   // here — a known, documented limitation.
+  //
+  // Nothing on the stream announces a grant, so the targets are read again
+  // whenever they are about to matter: the Session menu opens, the bar lists
+  // its actions, Hand off NCS… is chosen, or this console's own grant or revoke
+  // lands. Only the latest read is kept, and it settles any earlier read's alert.
   const [handoffTargets, setHandoffTargets] = useState<HandoffTarget[]>([]);
   const [handoffTargetsProblem, setHandoffTargetsProblem] = useState<
     Problem | undefined | null
   >(null);
-  useEffect(() => {
+  const handoffReadRef = useRef(0);
+  const refreshHandoffTargets = useCallback((): void => {
+    handoffReadRef.current += 1;
+    const reading = handoffReadRef.current;
     if (!isActiveNcs || !canRunSession || stalled || account === null) {
       setHandoffTargets([]);
+      setHandoffTargetsProblem(null);
       return;
     }
-    let cancelled = false;
     void listRoles(sessionId)
       .then((grants) => {
-        if (cancelled) {
+        if (handoffReadRef.current !== reading || !mountedRef.current) {
           return;
         }
         const eligible = grants
@@ -353,16 +505,21 @@ function LiveSessionPageForSession({
             callsign: grant.callsign ?? grant.accountId,
           }));
         setHandoffTargets(eligible);
+        setHandoffTargetsProblem(null);
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
+        if (handoffReadRef.current === reading && mountedRef.current) {
           setHandoffTargetsProblem(error instanceof ProblemError ? error.problem : undefined);
         }
       });
-    return () => {
-      cancelled = true;
-    };
   }, [isActiveNcs, canRunSession, stalled, account, sessionId]);
+  useEffect(() => {
+    refreshHandoffTargets();
+    return () => {
+      // A read still in flight answers for conditions that no longer hold.
+      handoffReadRef.current += 1;
+    };
+  }, [refreshHandoffTargets]);
   // A periodic tick so a `locks` entry that outlives its own `expiresAt`
   // (a known staleness gap: a lost release frame after a
   // broadcast-channel lag, or a resumed WS connection that never re-syncs
@@ -376,10 +533,15 @@ function LiveSessionPageForSession({
   }, []);
   // Memoize on the stable roster/pending/locks refs — a selector returning a
   // fresh array would loop useSyncExternalStore.
+  // Moves not yet confirmed are drawn over the fold, so each step shows at once.
+  const shownSessionRoster = useMemo(
+    () => (arrangement.shownOrder === null ? session.roster : permuted(session.roster, arrangement.shownOrder)),
+    [session.roster, arrangement.shownOrder],
+  );
   const roster = useMemo(
     () =>
       buildRoster(
-        session.roster,
+        shownSessionRoster,
         pending,
         locks,
         editingKey,
@@ -395,7 +557,7 @@ function LiveSessionPageForSession({
         session.connections,
       ),
     [
-      session.roster,
+      shownSessionRoster,
       pending,
       locks,
       editingKey,
@@ -404,115 +566,94 @@ function LiveSessionPageForSession({
       session.connections,
     ],
   );
-  // The SERVER has already sunk the worked stations when the mode is
-  // on, so this split changes NO order — it only groups the trailing worked run
-  // so it can collapse. With the mode off nothing is grouped and the roster
-  // renders exactly as it always has (a partition here would be a client sort).
+  // The owner snapshot and its deltas carry the BASE order; the worked-sink
+  // view is applied here, by the same function the parity corpus holds equal to
+  // the server's, so the console and the public page group the same rows.
   //
-  // Gated on `isLive`, matching the toggle's own gate below: a closed session
-  // keeps the mode it was run under (the log records what was in force) but
-  // offers no way to expand the group, so grouping there would hide the whole
-  // roster on the page that exists to display it.
-  //
-  // The entry holding the working cursor is EXEMPT from the worked group. Its
-  // `worked` flag is monotonic on the server, so from the second round on
-  // the station being worked RIGHT NOW carries it; filing that row into the
-  // collapsed block would hide the one station the NCS is talking to. The
-  // server's own partition exempts the same entry, so this keeps the two splits
-  // agreeing rather than introducing a second rule.
+  // Gated on `isLive` inside `rosterView`, matching the toggle's own gate below:
+  // a closed session keeps the mode it was run under (the log records what was
+  // in force) but offers no way to expand the group, so grouping there would
+  // hide the whole roster on the page that exists to display it.
   const isLive = session.lifecycle === "live";
-  const workedSink = isLive && session.rosterOrderMode === "worked-sink";
-  const isSunk = (entry: DisplayRosterEntry): boolean => entry.worked && !entry.working;
-  const unworkedRows = workedSink ? roster.filter((entry) => !isSunk(entry)) : roster;
-  const workedRows = workedSink ? roster.filter(isSunk) : [];
+  const { waiting: waitingRows, worked: workedRows } = rosterView(
+    roster,
+    session.workingCheckInId,
+    session.rosterOrderMode,
+    session.lifecycle,
+  );
+  // The working station is in the strip, so its row leaves the roster. Filtered
+  // after `rosterView`, which stays the server's twin (it keeps the cursor's
+  // row waiting) and keeps the row's place for the focus rule below.
+  const unworkedRows = isLive
+    ? waitingRows.filter((entry) => entry.key !== session.workingCheckInId)
+    : waitingRows;
+  const rowOrder = [...waitingRows, ...workedRows].map((entry) => entry.key);
 
   const editingEntry: DisplayRosterEntry | null =
     editingKey === null ? null : (roster.find((r) => r.key === editingKey) ?? null);
+  const modalShown = isLive && editingEntry !== null;
 
-  // The `w`-hotkey selection must not outlive its row (review finding): a
-  // checkin.removed delta, or a pending row's key flipping to its real
-  // checkInId on reconciliation, would otherwise leave `selectedCheckInId`
-  // pointing at a key no longer present — and a later `w` press would
-  // silently 404 against a check-in that no longer exists.
-  useEffect(() => {
-    if (selectedCheckInId !== null && !roster.some((entry) => entry.key === selectedCheckInId)) {
-      setSelectedCheckInId(null);
-    }
-  }, [roster, selectedCheckInId]);
-
-  // Guards against overlapping `/worked-station` POSTs: a fast double
-  // press/click before the first request settles
-  // would race the still-stale `session.workingCheckInId` closure value and
-  // could flip-flop the cursor (set-then-immediately-clear). Neither the
-  // hotkey nor the inline control disables itself while busy, so the guard
-  // lives here — the single call site both share.
-  const workingToggleInFlightRef = useRef(false);
-
-  // Toggle the working cursor on a row: send `null` when the row is
-  // ALREADY working (toggle-off = complete + idle), else its id. The
-  // authoritative `station.worked-set` delta then folds for every console.
-  const toggleWorking = useCallback(
-    async (key: string): Promise<void> => {
-      if (workingToggleInFlightRef.current) {
-        return;
-      }
-      workingToggleInFlightRef.current = true;
-      const target = key === session.workingCheckInId ? null : key;
-      setWorkedStationProblem(null);
-      try {
-        const summary = await setWorkedStation(sessionId, target);
-        store.getState().seedFromSnapshot(summary);
-      } catch (error: unknown) {
-        // A refused toggle (403 non-NCS, 404 stale target, 409 closed
-        // session) never produces a WS delta to reconcile from — surface it
-        // so the operator isn't left believing the click did nothing
-        // (review finding; matches CheckInDetailModal/NetNotePanel's pattern).
-        setWorkedStationProblem(error instanceof ProblemError ? error.problem : undefined);
-      } finally {
-        workingToggleInFlightRef.current = false;
-      }
-    },
-    [session.workingCheckInId, sessionId, store],
-  );
-
-  // The document-level `w` hotkey — guarded EXACTLY like QuickAddRow's `n`:
-  // never while typing in a field or with a modifier held. It toggles the
-  // working cursor on the selected/focused roster row. Active only while live.
-  useEffect(() => {
-    if (session.lifecycle !== "live") {
+  // The bar's input, or the grid's current cell when there is no bar to take focus.
+  const focusBar = (): void => {
+    const input = barHostRef.current?.querySelector<HTMLInputElement>("[role='combobox']");
+    if (input !== null && input !== undefined && !input.disabled) {
+      input.focus();
       return;
     }
-    // The `w` working-cursor hotkey is an NCS act (SetWorkedStation) — a Relay
-    // never arms it. The server 403s regardless.
-    if (!canSetWorked) {
+    // An empty grid hands focus back here (`onEmpty`), so with no bar and no
+    // row there is nowhere left to go, and the hand-off must stop.
+    if (unworkedRows.length + workedRows.length > 0) {
+      gridRef.current?.focusCurrent();
+    }
+  };
+  const focusBarRef = useRef(focusBar);
+  focusBarRef.current = focusBar;
+
+  // The modal returns focus where it was opened from: the grid's current cell
+  // (beside it if that row left meanwhile), the phone's Details button while it
+  // stands, or the bar. Closing by save, Esc, cancel or the row vanishing under
+  // it all land here; the net closing stands this down, as the closed summary's
+  // heading takes focus and nothing this names is left.
+  const modalWasShownRef = useRef(false);
+  useLayoutEffect(() => {
+    const wasShown = modalWasShownRef.current;
+    modalWasShownRef.current = modalShown;
+    if (!wasShown || modalShown || !isLive) {
       return;
     }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "w" && event.key !== "W") {
-        return;
-      }
-      if (event.altKey || event.ctrlKey || event.metaKey) {
-        return;
-      }
-      if (isEditableTarget(event.target)) {
-        return;
-      }
-      if (selectedCheckInId === null) {
-        return;
-      }
-      // OS auto-repeat resends keydown with `repeat: true` while a key is
-      // held; unlike `n` (harmless to re-fire — it just moves focus), `w`
-      // triggers a network mutation, so a held key must not flood the
-      // endpoint with overlapping toggles.
-      if (event.repeat) {
-        return;
-      }
-      event.preventDefault();
-      void toggleWorking(selectedCheckInId);
+    if (modalOriginRef.current === "grid") {
+      gridRef.current?.focusCurrent();
+      return;
+    }
+    const details =
+      modalOriginRef.current === "details"
+        ? barHostRef.current?.querySelector<HTMLElement>("[data-details-button]")
+        : null;
+    if (details !== null && details !== undefined) {
+      details.focus();
+    } else {
+      focusBarRef.current();
+    }
+  }, [modalShown, isLive]);
+
+  // Only the move from live to closed moves focus, after the console has
+  // unmounted: a closed session loaded as closed, or rendered again, keeps it.
+  const closedHeadingRef = useRef<HTMLHeadingElement>(null);
+  const lifecycleRef = useRef(session.lifecycle);
+  useLayoutEffect(() => {
+    const was = lifecycleRef.current;
+    lifecycleRef.current = session.lifecycle;
+    if (was === "live" && session.lifecycle === "closed") {
+      closedHeadingRef.current?.focus();
+    }
+  }, [session.lifecycle]);
+
+  useEffect(() => {
+    document.documentElement.style.scrollPaddingBottom = dockHeight > 0 ? `${dockHeight}px` : "";
+    return () => {
+      document.documentElement.style.scrollPaddingBottom = "";
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [session.lifecycle, selectedCheckInId, toggleWorking, canSetWorked]);
+  }, [dockHeight]);
 
   useEffect(() => {
     if (phase.status === "signed-out") {
@@ -526,15 +667,30 @@ function LiveSessionPageForSession({
     }
   }, [phase.status, navigate, location.pathname]);
 
+  // An open aria-modal dialog hides the page from a screen reader, so its own
+  // copy takes the alert and the page's writes nothing meanwhile.
+  const dialogOpen = modalShown || (isLive && netNoteReturn !== null);
+  // The first two children of every phase's <main>, so React keeps the same
+  // nodes from loading to ready: a region mounted with its message is not heard.
+  const alertRegion = <LiveChannelRegion channel={4} line={alerts.alert} active={!dialogOpen} />;
+  const connectionRegion = <LiveChannelRegion channel={3} line={alerts.connection} />;
+
   if (phase.status === "loading" || phase.status === "signed-out") {
     // Loading the snapshot or redirecting a signed-out visitor: render the
     // shell rather than flash partial content.
-    return <main style={pageStyle} />;
+    return (
+      <main style={pageStyle}>
+        {alertRegion}
+        {connectionRegion}
+      </main>
+    );
   }
 
   if (phase.status === "error") {
     return (
       <main style={pageStyle}>
+        {alertRegion}
+        {connectionRegion}
         <p role="alert" style={errorStyle}>
           {messageForProblem(phase.problem)}
         </p>
@@ -543,6 +699,7 @@ function LiveSessionPageForSession({
   }
 
   const isClosed = session.lifecycle === "closed";
+  const closer: Closer = meta?.closer ?? { kind: "unknown" };
   const definitionTitle = meta?.definition.title ?? "Live session";
   // Band/mode moved off the snapshot's top level and into its
   // connection set, so the ONE presenter that already renders a connection set
@@ -554,11 +711,10 @@ function LiveSessionPageForSession({
     meta === null
       ? "Nets"
       : `${rfWay?.band ?? "Internet"} · ${meta.definition.netCategory}`;
-  // The post-net summary's derived values (design handoff `4a`). The NCS
-  // callsign has no dedicated field on the folded summary — it is read off
-  // the roster row whose `addedBy` matches the folded `activeNcsAccountId`
-  // (the same account-id comparison `isActiveNcs` already uses above).
-  const ncsCallsign = roster.find((r) => r.addedBy === session.activeNcsAccountId)?.callsign;
+  // The post-net summary's derived values (design handoff `4a`). The NCS is the
+  // callsign the start or the last hand-off stored, folded like the rest; a roster
+  // row it logged is a station, not net control, so nothing comes from the roster.
+  const ncsCallsign = session.activeNcsCallsign ?? undefined;
   const trafficPassed = roster.reduce((sum, r) => sum + (r.traffic ?? 0), 0);
   const statesCount = countDistinctStates(roster.map((r) => r.location));
   // The folded SessionState carries `startedAt`/`closedAt` but not a
@@ -574,49 +730,111 @@ function LiveSessionPageForSession({
         )
       : 0;
 
-  // One row renderer for both groups — the worked rows render exactly as they
-  // always have (0.55 + the green tick), just inside the collapsed group.
-  const renderRosterRow = (entry: DisplayRosterEntry): ReactElement => (
+  // The live console draws the grid; this list is the roster before the net
+  // starts and the closed summary. The summary is a frozen historical record,
+  // so it opts into the badge/report/precedence cells and an absolute
+  // "Checked" time instead of the live relative "Heard" phrase (design
+  // handoff `4a`). Staying is passed WHEREVER report and precedence are: the
+  // closed summary hiding a field every other roster shows would leave
+  // "uniform" failing on the surface nobody demoes.
+  const renderListRow = (entry: DisplayRosterEntry): ReactElement => (
     <RosterEntry
       key={entry.key}
       entry={entry}
-      // The live operator console keeps the full staff surface
-      // (`showSource`: report/staying/precedence/lock/corrections/
-      // working-cursor/edit). The post-net summary (closed) is a frozen
-      // historical record — none of the interactive/in-progress
-      // affordances apply, so it opts into just the badge/report/
-      // precedence cells plus an absolute "Checked" time instead of the
-      // live relative "Heard" phrase (design handoff `4a`, task 92/95).
-      showSource={isLive}
       showSourceBadge={isClosed}
       showReport={isClosed}
       showPrecedence={isClosed}
-      // Staying is passed WHEREVER report and precedence are.
-      // The closed summary opting into those two but not this one would leave it
-      // the single roster in the product hiding a field every other roster shows
-      // — "uniform" failing on the surface nobody demoes.
       showStaying={isClosed}
       heardAbsolute={isClosed}
-      // Edit is Logger+ (EditCheckIn); the worked cursor + row selection
-      // are NCS (SetWorkedStation). A Relay sees neither affordance
-      // — the server enforces both regardless.
-      onEdit={isLive && canEditCheckIn ? () => setEditingKey(entry.key) : undefined}
-      onSetWorking={isLive && canSetWorked ? (key) => void toggleWorking(key) : undefined}
-      onSelect={isLive && canSetWorked ? setSelectedCheckInId : undefined}
-      selected={entry.key === selectedCheckInId}
     />
   );
 
+  // Go to lands on the station's row, expanding the worked group to reach it.
+  // The working station has no row: it lands on the strip, never a neighbour
+  // that the next `Enter` or `w` would act on. The store is read at `Enter`,
+  // not at the render that ranked the result.
+  const goToRow = (key: string): void => {
+    if (store.getState().session.workingCheckInId === key) {
+      stripRef.current?.takeFocus();
+      return;
+    }
+    gridRef.current?.focusRow(key);
+  };
+
+  const counts = rosterCounts(roster);
+
+  // The registry decides what the bar, the menu and the pills offer, so the
+  // three never disagree about the viewer.
+  const viewer: ViewerContext = {
+    viewerRole,
+    isActiveNcs,
+    stalled,
+    rosterOrderMode: session.rosterOrderMode,
+    hasTunableConnection: tunableConnections(session.connections).length > 0,
+    hasHandoffTarget: handoffTargets.length > 0,
+  };
+  const canRetune = offeredActions(viewer).some((action) => action.id === "change-frequency");
+  const startFromMenu = (id: ActionId, returnFocus: () => void): void => {
+    barRef.current?.startAction(id, [], returnFocus);
+  };
+  const retune = (target: NetConnection, returnFocus: () => void): void => {
+    barRef.current?.startAction("change-frequency", [connectionOption(target)], returnFocus);
+  };
+  const openMove = (entry: DisplayRosterEntry, returnFocus: () => void): void => {
+    barRef.current?.startAction("move-station", [stationOption(entry)], returnFocus);
+  };
+  const moveFromBar = (intent: MoveIntent): void => {
+    if (arrangeRefusal !== null) {
+      decisionStatus.set(arrangeRefusal);
+      return;
+    }
+    arrangement.move(intent, "settle");
+  };
+  const closeNetNote = (): void => {
+    const back = netNoteReturn;
+    setNetNoteReturn(null);
+    back?.();
+  };
+  const hasConsole = isLive && canViewerDo(viewerRole, "log-check-in");
+
+  // `Esc` at the bar's last step: the strip toolbar's roving item.
+  const focusStripToolbar = (): void => {
+    stripHostRef.current?.querySelector<HTMLElement>("[data-strip-toolbar] [tabindex='0']")?.focus();
+  };
+
   return (
     <main style={pageStyle}>
-      <Breadcrumb
-        items={[
-          { label: "Nets", href: "/" },
-          { label: bandCategoryLabel },
-          { label: `${definitionTitle} · NCS console` },
-        ]}
-      />
+      {alertRegion}
+      {connectionRegion}
+      <div style={breadcrumbLineStyle} data-breadcrumb-line>
+        <Breadcrumb
+          items={[
+            { label: "Nets", href: "/" },
+            { label: bandCategoryLabel },
+            { label: `${definitionTitle} · NCS console` },
+          ]}
+        />
+        {isLive && <KeycapLegend role={viewerRole} decisionsOpen={!stalled} />}
+      </div>
       <Panel style={panelStyle}>
+        {hasConsole ? (
+          <SessionHeader
+            title={definitionTitle}
+            connectionState={connection}
+            connections={session.connections}
+            viaStamp={viaStamp}
+            canRetune={canRetune}
+            onRetune={retune}
+            menu={
+              <SessionMenu
+                items={sessionMenuItems(viewer, transport)}
+                roleName={viewerRole === null ? "" : ROLE_NAMES[viewerRole]}
+                onAction={startFromMenu}
+                onOpen={refreshHandoffTargets}
+              />
+            }
+          />
+        ) : (
         <div style={sessionHeaderStyle} data-session-header>
         <div>
           {isClosed ? (
@@ -625,9 +843,34 @@ function LiveSessionPageForSession({
               Net closed · logged
             </div>
           ) : (
-            <div style={eyebrowStyle}>{isLive ? "Live net · you are NCS" : "Net session"}</div>
+            <div style={eyebrowStyle}>Net session</div>
           )}
-          <h2 style={titleStyle}>{definitionTitle}</h2>
+          {isClosed ? (
+            <>
+              <h1 ref={closedHeadingRef} id={CLOSED_HEADING_ID} tabIndex={-1} style={titleStyle}>
+                Net closed: {definitionTitle}
+              </h1>
+              {session.closedAt !== null && (
+                <p data-closed-line data-closer={closer.kind} style={closedLineStyle}>
+                  {closerLine(closer, session.closedAt)}
+                </p>
+              )}
+              {/* Plain text, not a live region: the focus move is the
+                  announcement, and what was typed stays selectable. */}
+              {lostAtClose?.bar !== null && lostAtClose?.bar !== undefined && (
+                <p data-not-saved="bar" style={closedLineStyle}>
+                  Not saved: &lsquo;<span className="mono">{lostAtClose.bar}</span>&rsquo; (typed in the bar)
+                </p>
+              )}
+              {lostAtClose?.note === true && (
+                <p data-not-saved="note" style={closedLineStyle}>
+                  Not saved: your net note draft.
+                </p>
+              )}
+            </>
+          ) : (
+            <h1 style={titleStyle}>{definitionTitle}</h1>
+          )}
           {isClosed ? (
             // The closed-session meta line (design handoff `4a`): date/time
             // range, NCS callsign, frequency, band/mode — replacing the live
@@ -710,206 +953,193 @@ function LiveSessionPageForSession({
           </div>
         )}
       </div>
+        )}
 
-      {/* The merged operator toolbar strip (design handoff `2b`): Set-frequency
-          + the n/w keycap legend in ONE visual bar. The mock also shows a
-          "Round N · roll-call order" chip and a manual "Pause net" button —
-          both are explicitly OMITTED (locked decision): net-paused is derived
-          from presence, never manually toggled, and this codebase has no
-          roll-call-round tracking to back a Round chip. Frequency is a roster/
-          frequency write — frozen while stalled — so it drops out of the
-          strip in that state; the keycap legend stays (pure discoverability,
-          no write). */}
-      {isLive && (
-        <div style={toolbarStyle} data-toolbar>
-          {canRunSession && !stalled && (
-            <FrequencyControl sessionId={sessionId} connections={session.connections} />
-          )}
-          {/* The way-in stamp. Not itself a write — it never leaves
-              the browser — but it governs the quick-add, which IS frozen while
-              stalled, so it drops out of the strip with the thing it acts on
-              rather than sitting there claiming to set something unreachable.
-              It hands the stamp to nobody: `QuickAddRow` reads it from the same
-              store, so there is one path to the value and one authority. */}
-          {!stalled && <ViaStampControl store={store} connections={session.connections} />}
-          <KeycapLegend />
+      {/* The Now-working strip, under the session header and above the magic
+          bar, for every staff role (a Relay sees it without a toolbar). */}
+      {isLive && canViewerDo(viewerRole, "log-check-in") && (
+        <div ref={stripHostRef}>
+          <NowWorkingStrip
+            ref={stripRef}
+            sessionId={sessionId}
+            store={store}
+            rollCall={rollCall}
+            decisionStatus={decisionStatus}
+            mode={netMode}
+            editingCheckInId={editingKey}
+            onDockHeight={setDockHeight}
+            onToolbarLost={focusBar}
+            closeSignal={closeSignal}
+            onAskingClose={setStripAsksClose}
+          />
         </div>
       )}
 
-      <div style={panelBodyStyle}>
-      {/* ReplayingState handles the TRANSPORT degradations (catching-up/
-          out-of-sync); net-paused is a control-status render, not a transport
-          resync trigger — so it reads the pure transport, not the derived value. */}
+      <div
+        style={
+          dockHeight > 0
+            ? { ...panelBodyStyle, paddingBottom: `calc(var(--space-4) + ${dockHeight}px)` }
+            : panelBodyStyle
+        }
+      >
+      {/* ReplayingState shows the TRANSPORT degradations (catching-up/
+          out-of-sync), silently: channels 3 and 4 speak them. net-paused is a
+          control-status render, not a transport resync trigger — so it reads
+          the pure transport, not the derived value. */}
       <ReplayingState connection={transport} onResync={resync} />
+
+      {/* Channel 2, the roster digest: other consoles' roster changes, batched.
+          Present from mount so its first message is heard; the roster below
+          stays free of aria-live. */}
+      {hasConsole && (
+        <p role="status" data-roster-digest style={visuallyHiddenStyle}>
+          {/* Keyed by flush: a repeat of the same words is a new node, so it is heard. */}
+          <span key={rosterDigest.seq}>{rosterDigest.text}</span>
+        </p>
+      )}
 
       {/* Post-net export now lives as header icon-buttons in
           the closed-state session header above (design handoff `4a`) — this
           spot previously held a plain `<nav>` download-link bar. */}
 
-      {/* The pinned quick-add is at the TOP of the roster (never behind a
-          button) so a rapid-fire commit-clear-refocus loop stays in one place
-        it only exists while the session is live. */}
-      {/* The quick-add is present for every staff console (LogCheckIn = Relay+).
-          A Relay's row HIDES the staff-only Report field. Frozen
-          while stalled — the roster is suspended until resume/
-          claim/auto-close; the server 409s an add regardless (UX only). */}
-      {isLive && !stalled && (
-        <ResponsiveList>
-          <QuickAddRow
-            sessionId={sessionId}
-            store={store}
-            mode={netMode}
-            canSetReport={canSetStaffFields}
-          />
-        </ResponsiveList>
-      )}
-
-      {/* The in-console role-management panel — self-gates to
-          ManageRoles holders (NCS/Owner). Not lifecycle-gated: role grants are a
-          plain table, available whenever the console loads. */}
-      {canManageRoles && (
-        <RoleManagementPanel sessionId={sessionId} viewerRole={viewerRole} />
-      )}
-
-      {/* NCS "Order by precedence" — the authoritative roster.reordered delta
-          folds for every console; seeding the returned summary reflects it here
-          immediately. Server enforces the NCS gate; a Relay never
-          sees the control. */}
-      {/* The worked-sink toggle rides the same NCS gate. The mode is
-          SERVER state — the returned summary seeds it, and the WS delta folds it
-          for every other console. */}
-      {isLive && (canReorder || canSetOrderMode) && (
-        <div
-          style={{
-            margin: "var(--space-2) 0",
-            display: "flex",
-            gap: "var(--space-3)",
-            flexWrap: "wrap",
-            alignItems: "flex-start",
+      {/* The magic bar sits above the roster, never behind a button, for
+          every staff console (LogCheckIn = Relay+). It renders disabled before
+          the net starts and offers while stalled only what a stalled net
+          takes; the server refuses a stalled add regardless (UX only). The
+          Session menu and the pills start their actions through it. */}
+      {!isClosed && canViewerDo(viewerRole, "log-check-in") && (
+        <div ref={barHostRef}>
+        <MagicBar
+          ref={barRef}
+          sessionId={sessionId}
+          store={store}
+          mode={netMode}
+          isActiveNcs={isActiveNcs}
+          handoffTargets={handoffTargets}
+          onGoTo={goToRow}
+          decisionStatus={decisionStatus}
+          setWorking={canSetWorked ? rollCall.setWorking : undefined}
+          onEscapeToStrip={focusStripToolbar}
+          groups={{ waiting: unworkedRows, worked: workedRows }}
+          moveStation={mayArrange ? moveFromBar : undefined}
+          onOpenNetNote={(returnFocus) => setNetNoteReturn(() => returnFocus)}
+          onHoldsText={setBarHoldsText}
+          closeSignal={closeSignal}
+          onHandoffTargetsStale={refreshHandoffTargets}
+          closeAskedElsewhere={stripAsksClose}
+          onDetails={(checkInId) => {
+            modalOriginRef.current = "details";
+            setEditingField(undefined);
+            setEditingKey(checkInId);
           }}
-        >
-          {canReorder && (
-            <ReorderControl
-              sessionId={sessionId}
-              onReordered={(summary) => store.getState().seedFromSnapshot(summary)}
-            />
-          )}
-          {canSetOrderMode && (
-            <WorkedSinkToggle
-              sessionId={sessionId}
-              mode={session.rosterOrderMode}
-              onModeSet={(summary) => store.getState().seedFromSnapshot(summary)}
-            />
-          )}
+          onCorrectField={(key, field) => {
+            modalOriginRef.current = "bar";
+            setEditingField(field);
+            setEditingKey(key);
+          }}
+        />
         </div>
       )}
 
-      {/* The net-level note panel — session-scoped, live + operator
-          only; the server enforces the Logger+ gate. A Relay lacks
-          AnnotateSession, so the panel is hidden. */}
-      {isLive && canAnnotate && (
-        <NetNotePanel
+      {/* Deliberately NOT a live region: every row change, a late callbook
+          name included, would be read out mid-net. The operator's own check-in
+          is confirmed on the decision status in the strip (channel 1).
+          Wrapped in ResponsiveList: the roster's columns scroll horizontally
+          inside THIS container on a narrow desktop window, never the page
+          body. */}
+      <ResponsiveList>
+        {isLive ? (
+          <RosterGrid
+            ref={gridRef}
+            waiting={unworkedRows}
+            worked={workedRows}
+            placeOrder={rowOrder}
+            echoed={echoed}
+            nextKey={nextCheckInId}
+            stationCount={counts.stations}
+            workedCount={counts.worked}
+            noAnswerCount={counts.noAnswer}
+            elapsed={session.startedAt === null ? null : formatElapsedHms(session.startedAt, new Date(now))}
+            // Enter is Logger+ (EditCheckIn); `w` is NCS (SetWorkedStation).
+            // The server enforces both regardless.
+            canOpen={canOpenRow}
+            canSetWorking={canSetWorked}
+            onOpen={(key) => {
+              modalOriginRef.current = "grid";
+              setEditingField(undefined);
+              setEditingKey(key);
+            }}
+            onSetWorking={rollCall.setWorking}
+            onRefused={decisionStatus.set}
+            onEmpty={focusBar}
+            now={new Date(now)}
+            canArrange={canArrange}
+            viewerArranges={canViewerDo(viewerRole, "reorder-roster")}
+            arrangeRefusal={arrangeRefusal}
+            arranged={session.arranged}
+            onStep={arrangement.step}
+            onDrop={(intent) => arrangement.move(intent, "now")}
+            onOpenMove={openMove}
+          />
+        ) : (
+          <>
+            {waitingRows.length > 0 && (
+              <RosterColumnHeads
+                showBadge={isClosed}
+                showReport={isClosed}
+                showPrecedence={isClosed}
+                heardAbsolute={isClosed}
+              />
+            )}
+            <ul style={listStyle} aria-label="Roster">
+              {waitingRows.map(renderListRow)}
+            </ul>
+          </>
+        )}
+      </ResponsiveList>
+
+      {/* The net note dialog — one level deep, live only. */}
+      {isLive && netNoteReturn !== null && (
+        <NetNoteDialog
           sessionId={sessionId}
           netNote={session.netNote}
-          onSaved={(summary) => store.getState().seedFromSnapshot(summary)}
+          onSaved={(summary) => {
+            store.getState().seedFromSnapshot(summary);
+            decisionStatus.confirm("Net note saved.");
+          }}
+          onClose={closeNetNote}
+          onDraftChange={(hasDraft) => {
+            noteDraftRef.current = hasDraft;
+          }}
+          alertLine={alerts.alert}
         />
       )}
 
-      {/* A refused worked-station toggle (review finding — was silently
-          swallowed): surfaced the same way every other write path in this
-          story surfaces one. */}
-      {workedStationProblem !== null && (
-        <p role="alert" style={errorStyle}>
-          {messageForProblem(workedStationProblem)}
-        </p>
-      )}
-
-      {/* aria-live announces new/changed check-ins to assistive tech.
-          Wrapped in ResponsiveList: the roster's fixed-width columns
-          scroll horizontally inside THIS container on a narrow desktop
-          window, never the page body — the fixed columns blowing out the
-          whole page was a real bug (design-handoff column widths reused
-          without the existing scroll-containment primitive). */}
-      <ResponsiveList>
-        {/* The head strip mirrors the row flags below it, and only appears
-            when there are rows for it to label. */}
-        {roster.length > 0 && (
-          <RosterColumnHeads
-            showBadge={isLive || isClosed}
-            showReport={isLive || isClosed}
-            showPrecedence={isLive || isClosed}
-            heardAbsolute={isClosed}
-          />
-        )}
-        <ul style={listStyle} aria-label="Roster" aria-live="polite">
-          {unworkedRows.map(renderRosterRow)}
-          {/* The worked block collapses to a count rather than
-              dimming further — 0.55 on the muted token is already near the AA
-              floor, so "make it dimmer" is unavailable. */}
-          {workedRows.length > 0 && (
-            <WorkedGroup count={workedRows.length}>
-              {workedRows.map(renderRosterRow)}
-            </WorkedGroup>
-          )}
-        </ul>
-      </ResponsiveList>
-
       {/* The check-in detail modal — one level deep, live only. */}
-      {isLive && editingEntry !== null && (
+      {modalShown && editingEntry !== null && (
         <CheckInDetailModal
           sessionId={sessionId}
           entry={editingEntry}
           store={store}
           mode={netMode}
           viewerRole={viewerRole}
+          initialField={editingField}
           onClose={() => setEditingKey(null)}
+          alertLine={alerts.alert}
         />
       )}
 
-      {/* Frequency / Start / Close are RunSession acts (NCS/Owner). A Relay
-          holds none of them, so the whole control block is hidden — the server
-          403s every one regardless. */}
-      {/* While stalled, a ClaimControl-holder (Owner/NCS/
-          Logger) sees the "Take control" rescue affordance. There is NO manual
-          "resume" button — resume is presence-driven. */}
-      {isLive && stalled && canClaimControl && (
-        <div style={{ marginTop: "var(--space-4)" }}>
-          <ClaimControl
-            sessionId={sessionId}
-            onClaimed={(summary) => store.getState().seedFromSnapshot(summary)}
-          />
-        </div>
-      )}
-
-      {/* On a HEALTHY (active) net, the current active NCS
-          may voluntarily hand off to a qualified NetControl-tier target without
-          interrupting the stream. Hidden while stalled (that's the claim path
-          above) or when no eligible target is known. */}
-      {isLive && !stalled && isActiveNcs && canRunSession && handoffTargets.length > 0 && (
-        <div style={{ marginTop: "var(--space-4)" }}>
-          <HandoffControl
-            sessionId={sessionId}
-            targets={handoffTargets}
-            onHandedOff={(summary) => store.getState().seedFromSnapshot(summary)}
-          />
-        </div>
-      )}
       {handoffTargetsProblem !== null && (
         <p role="alert" style={{ color: "var(--sync-text)", marginTop: "var(--space-2)" }}>
           {messageForProblem(handoffTargetsProblem)}
         </p>
       )}
 
-      {canRunSession && (
+      {/* Start Net is a RunSession act (NCS/Owner) on a session that is not
+          live; closing a live one is the Session menu's and the bar's. */}
+      {canRunSession && !isLive && (
         <div style={{ marginTop: "var(--space-4)" }}>
-          {isLive ? (
-            <CloseNetControl
-              sessionId={sessionId}
-              onClosed={(summary) => store.getState().seedFromSnapshot(summary)}
-            />
-          ) : (
-            <StartNetControl definitionId={session.definitionId ?? ""} />
-          )}
+          <StartNetControl definitionId={session.definitionId ?? ""} />
         </div>
       )}
       </div>

@@ -2,31 +2,29 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Bounded, audit-logged platform-admin endpoints.
 //!
-//! Six routes, one capability each, each writing a PII-free `audit_log` append.
-//! The append is post-commit and its failure is swallowed and logged: the effect
-//! has landed, so a 500 would claim an action did not take when it did.
+//! Six routes, one capability each, each writing a PII-free `audit_log` row. An
+//! action's row commits in the action's own transaction and a view's row lands
+//! before the view is served, so a failed row fails the request and nothing it
+//! would have done or shown survives.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use netroll_adapters::pg::abuse_reports::ResolveOutcome;
-use netroll_adapters::pg::accounts::{DisableOutcome, ReenableOutcome};
-use netroll_adapters::pg::admin_search::SearchHit;
 use netroll_domain::admin::{
     AdminCapability, FilterFingerprint, PageCursor, clamp_limit, encode_cursor, encode_cursor_for,
     filter_fingerprint, parse_cursor, parse_cursor_for,
 };
-use netroll_domain::audit::AuditAction;
+use netroll_domain::audit::{AuditAction, AuditEntry, AuditSubject, audit_entry};
 use netroll_domain::auth::normalize_email;
+use netroll_domain::ports::moderation::SearchHit;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::middleware::admin::AdminAccount;
-
-use super::audit::{AuditSubject, append_audit};
 use super::problem::ApiError;
-use super::{AppState, AppStrictQuery, rfc3339};
+use super::{AppStrictQuery, rfc3339};
+use crate::middleware::admin::AdminAccount;
+use crate::state::{AppState, IdentityState, ModerationState, RuntimeState};
 
 /// The bounded admin routes, merged into the session-gated protected tree; each
 /// handler additionally passes the [`AdminAccount`] gate.
@@ -354,19 +352,36 @@ struct SearchBody {
     truncated_types: Vec<&'static str>,
 }
 
-/// Appends one admin action to the audit log via the shared post-commit seam
-/// ([`append_audit`], DRY refactor): the capability's stable wire
-/// spelling is the `action`; metadata is optional, bounded, and NEVER carries
-/// PII/secrets. Swallow-and-log posture lives in `append_audit` — see its doc.
-async fn audit(
-    state: &AppState,
+/// The audit row of one admin action, for the repo to append inside the
+/// action's own transaction.
+fn admin_entry(
     actor: Uuid,
     capability: AdminCapability,
     subject: AuditSubject,
     metadata: Option<serde_json::Value>,
+) -> AuditEntry {
+    audit_entry(actor, capability.as_str(), subject, metadata)
+}
+
+/// Records one admin VIEW in the audit log, inline and under the request's
+/// deadline, before the view is served: a view the log does not hold is never
+/// shown (Nick ruled admin reads fail closed on auditing). A failed append
+/// fails the request with its storage fault.
+async fn audit_view(
+    moderation: &ModerationState,
+    actor: Uuid,
+    capability: AdminCapability,
+    metadata: Option<serde_json::Value>,
     now: u64,
-) {
-    append_audit(state, actor, capability.as_str(), subject, metadata, now).await;
+) -> Result<(), ApiError> {
+    moderation
+        .audit_log
+        .append(
+            &admin_entry(actor, capability, AuditSubject::NONE, metadata),
+            now,
+        )
+        .await?;
+    Ok(())
 }
 
 /// `GET /api/admin/abuse-reports?limit=&cursor=` →
@@ -378,24 +393,24 @@ async fn audit(
 /// dashboard view. The cursor is opaque: clients echo back `nextCursor`, they
 /// never construct one.
 async fn list_abuse_reports(
-    State(state): State<AppState>,
+    State(moderation): State<ModerationState>,
+    State(runtime): State<RuntimeState>,
     AdminAccount(current): AdminAccount,
     AppStrictQuery(params): AppStrictQuery<PageQuery>,
 ) -> Result<Json<AbuseReportPageBody>, ApiError> {
-    let page = state
+    let page = moderation
         .abuse_reports
         .list_unresolved_page(clamp_limit(params.limit), params.cursor()?)
         .await?;
-    let now = state.clock.now_epoch_millis();
-    audit(
-        &state,
+    let now = runtime.clock.now_epoch_millis();
+    audit_view(
+        &moderation,
         current.account_id,
         AdminCapability::ViewReports,
-        AuditSubject::NONE,
         None,
         now,
     )
-    .await;
+    .await?;
     tracing::info!(account_id = %current.account_id, "admin viewed abuse reports");
 
     let items = page
@@ -417,30 +432,21 @@ async fn list_abuse_reports(
 
 /// `POST /api/admin/abuse-reports/{id}/resolve` → [`AdminCapability::ResolveReport`].
 async fn resolve_abuse_report(
-    State(state): State<AppState>,
+    State(moderation): State<ModerationState>,
+    State(runtime): State<RuntimeState>,
     AdminAccount(current): AdminAccount,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let now = state.clock.now_epoch_millis();
-    let outcome = match state
+    let now = runtime.clock.now_epoch_millis();
+    match moderation
         .abuse_reports
-        .resolve(id, current.account_id, now)
+        .resolve_audited(id, current.account_id, now)
         .await
     {
-        Ok(outcome) => outcome,
-        Err(sqlx::Error::RowNotFound) => return Err(ApiError::AbuseReportNotFound),
+        Ok(_outcome) => {}
+        Err(err) if err.is_not_found() => return Err(ApiError::AbuseReportNotFound),
         Err(err) => return Err(err.into()),
     };
-    let resolved = matches!(outcome, ResolveOutcome::Resolved);
-    audit(
-        &state,
-        current.account_id,
-        AdminCapability::ResolveReport,
-        AuditSubject::target("abuse-report", Some(id)),
-        Some(serde_json::json!({ "newlyResolved": resolved })),
-        now,
-    )
-    .await;
     tracing::info!(account_id = %current.account_id, report_id = %id, "admin resolved abuse report");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -466,7 +472,8 @@ async fn resolve_abuse_report(
 /// many nets crowd accounts out entirely, which reads as "no such account".
 /// A blank term is [`ApiError::Validation`], never an unbounded listing.
 async fn search_objects(
-    State(state): State<AppState>,
+    State(moderation): State<ModerationState>,
+    State(runtime): State<RuntimeState>,
     AdminAccount(current): AdminAccount,
     AppStrictQuery(params): AppStrictQuery<SearchQuery>,
 ) -> Result<Json<SearchBody>, ApiError> {
@@ -485,7 +492,7 @@ async fn search_objects(
     // every name match against a uuid-shaped string. It answers at most one
     // row, so it can never be truncated and is never split.
     if let Ok(id) = Uuid::parse_str(term) {
-        if let Some((object_type, hit)) = state.admin_search.by_id(id).await? {
+        if let Some((object_type, hit)) = moderation.admin_search.by_id(id).await? {
             items.push(SearchHitView::new(object_type, hit));
         }
     } else {
@@ -497,7 +504,7 @@ async fn search_objects(
             // stores it so casing/whitespace do not defeat the exact match.
             // The exact path answers at most one row, so it is never split.
             if term.contains('@') {
-                if let Some(hit) = state
+                if let Some(hit) = moderation
                     .admin_search
                     .account_by_exact_email(&normalize_email(term))
                     .await?
@@ -506,7 +513,7 @@ async fn search_objects(
                 }
             } else {
                 let (rows, truncated) = split_truncation(
-                    state
+                    moderation
                         .admin_search
                         .accounts_by_prefix(term, PER_TYPE_SEARCH_FETCH)
                         .await?,
@@ -523,7 +530,7 @@ async fn search_objects(
         }
         if wants("net-definition") {
             let (rows, truncated) = split_truncation(
-                state
+                moderation
                     .admin_search
                     .net_definitions_by_title(term, PER_TYPE_SEARCH_FETCH)
                     .await?,
@@ -539,7 +546,7 @@ async fn search_objects(
         }
         if wants("net-session") {
             let (rows, truncated) = split_truncation(
-                state
+                moderation
                     .admin_search
                     .net_sessions_by_snapshot_title(term, PER_TYPE_SEARCH_FETCH)
                     .await?,
@@ -555,19 +562,18 @@ async fn search_objects(
         }
     }
 
-    let now = state.clock.now_epoch_millis();
-    audit(
-        &state,
+    let now = runtime.clock.now_epoch_millis();
+    audit_view(
+        &moderation,
         current.account_id,
         AdminCapability::SearchObjects,
-        AuditSubject::NONE,
         // The term may itself BE an email, and so may a match — only the shape
         // of the outcome is recorded. `shownCount`, not `matchCount`:
         // the reads are capped, so this is what was served, not what exists.
         Some(serde_json::json!({ "shownCount": items.len() })),
         now,
     )
-    .await;
+    .await?;
     // Actor id only; never the term, never a matched account's email.
     tracing::info!(account_id = %current.account_id, shown = items.len(), "admin searched objects");
 
@@ -578,8 +584,8 @@ async fn search_objects(
 }
 
 /// `POST /api/admin/accounts/{id}/disable` → [`AdminCapability::DisableAccount`].
-/// Disables the target account and revokes its live sessions (in the repo's own
-/// transaction), then records the action. Reason capture from the request is
+/// Disables the target account, revokes its live sessions and records the
+/// action, all in the repo's one transaction. Reason capture from the request is
 /// deferred (the `disabled_reason` column exists for a future story).
 ///
 /// Refuses a SELF-target with [`ApiError::CannotDisableSelf`]: admin status is
@@ -588,29 +594,24 @@ async fn search_objects(
 /// sessions and refuse them from ever signing back in to `reenable`
 /// themselves — an unrecoverable lockout on a single-admin instance.
 async fn disable_account(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(runtime): State<RuntimeState>,
     AdminAccount(current): AdminAccount,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     if id == current.account_id {
         return Err(ApiError::CannotDisableSelf);
     }
-    let now = state.clock.now_epoch_millis();
-    let outcome = match state.accounts.disable(id, now, None).await {
-        Ok(outcome) => outcome,
-        Err(sqlx::Error::RowNotFound) => return Err(ApiError::AccountNotFound),
+    let now = runtime.clock.now_epoch_millis();
+    match identity
+        .accounts
+        .disable_audited(id, now, None, current.account_id)
+        .await
+    {
+        Ok(_outcome) => {}
+        Err(err) if err.is_not_found() => return Err(ApiError::AccountNotFound),
         Err(err) => return Err(err.into()),
     };
-    let newly = matches!(outcome, DisableOutcome::Disabled);
-    audit(
-        &state,
-        current.account_id,
-        AdminCapability::DisableAccount,
-        AuditSubject::target("account", Some(id)),
-        Some(serde_json::json!({ "newlyDisabled": newly })),
-        now,
-    )
-    .await;
     // Target account id ONLY — never the target's email.
     tracing::info!(account_id = %current.account_id, target_account_id = %id, "admin disabled account");
     Ok(StatusCode::NO_CONTENT)
@@ -619,26 +620,21 @@ async fn disable_account(
 /// `POST /api/admin/accounts/{id}/reenable` → [`AdminCapability::ReenableAccount`].
 /// The ONLY path that clears `disabled_at` (a self-sign-in never does).
 async fn reenable_account(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(runtime): State<RuntimeState>,
     AdminAccount(current): AdminAccount,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let now = state.clock.now_epoch_millis();
-    let outcome = match state.accounts.reenable(id, now).await {
-        Ok(outcome) => outcome,
-        Err(sqlx::Error::RowNotFound) => return Err(ApiError::AccountNotFound),
+    let now = runtime.clock.now_epoch_millis();
+    match identity
+        .accounts
+        .reenable_audited(id, now, current.account_id)
+        .await
+    {
+        Ok(_outcome) => {}
+        Err(err) if err.is_not_found() => return Err(ApiError::AccountNotFound),
         Err(err) => return Err(err.into()),
     };
-    let newly = matches!(outcome, ReenableOutcome::Reenabled);
-    audit(
-        &state,
-        current.account_id,
-        AdminCapability::ReenableAccount,
-        AuditSubject::target("account", Some(id)),
-        Some(serde_json::json!({ "newlyReenabled": newly })),
-        now,
-    )
-    .await;
     tracing::info!(account_id = %current.account_id, target_account_id = %id, "admin re-enabled account");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -655,7 +651,8 @@ async fn reenable_account(
 /// with `list_abuse_reports`'s `ViewReports` self-logging: an admin inspecting
 /// the audit log is itself a security-relevant admin action.
 async fn list_audit_log(
-    State(state): State<AppState>,
+    State(moderation): State<ModerationState>,
+    State(runtime): State<RuntimeState>,
     AdminAccount(current): AdminAccount,
     AppStrictQuery(params): AppStrictQuery<AuditQuery>,
 ) -> Result<Json<AuditLogPageBody>, ApiError> {
@@ -663,7 +660,7 @@ async fn list_audit_log(
     // unusable filter can never silently widen the result to the whole log.
     let (actor, action, object) = (params.actor()?, params.action()?, params.object()?);
     let fingerprint = params.fingerprint()?;
-    let page = state
+    let page = moderation
         .audit_log
         .list_page_filtered(
             clamp_limit(params.limit),
@@ -673,16 +670,15 @@ async fn list_audit_log(
             object,
         )
         .await?;
-    let now = state.clock.now_epoch_millis();
-    audit(
-        &state,
+    let now = runtime.clock.now_epoch_millis();
+    audit_view(
+        &moderation,
         current.account_id,
         AdminCapability::ViewAuditLog,
-        AuditSubject::NONE,
         None,
         now,
     )
-    .await;
+    .await?;
     tracing::info!(account_id = %current.account_id, "admin viewed audit log");
 
     let items = page

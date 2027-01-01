@@ -49,12 +49,13 @@ export interface ModerationControlsProps {
   readonly deps?: ModerationControlsDeps;
 }
 
+// The footer's inset on the sides and below, or the dialog's rounded corner
+// cuts the last button and the label sits on the dialog's edge.
 const groupStyle: CSSProperties = {
   display: "flex",
   flexDirection: "column",
   gap: "var(--space-2)",
-  paddingTop: "var(--space-3)",
-  marginTop: "var(--space-3)",
+  padding: "var(--space-3) var(--space-4) var(--space-4)",
   borderTop: "1px solid var(--border, rgba(128,128,128,.24))",
 };
 

@@ -10,9 +10,11 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use netroll_adapters::pg::UnreplayableLog;
+use netroll_domain::ports::storage::StorageError;
 use serde::Serialize;
 use thiserror::Error;
+
+use crate::post_commit::PostCommitPanicked;
 
 /// Wire shape of a problem response.
 #[derive(Debug, Serialize)]
@@ -37,6 +39,15 @@ pub struct Problem {
     /// owner at a row would name a connection the failure is not about.
     #[serde(rename = "connectionIndex", skip_serializing_if = "Option::is_none")]
     pub connection_index: Option<usize>,
+    /// RFC 9457 extension member naming every submitted delivery address that
+    /// may not receive the net's summary, normalized, in submission order.
+    ///
+    /// Addresses rather than indexes, because a client drops blank rows before
+    /// sending and its numbering would not match the server's. Echoing them is
+    /// safe: only an owner reaches the endpoint, and they typed every one.
+    /// Absent on every other problem, so no existing body changes shape.
+    #[serde(rename = "refusedEmails", skip_serializing_if = "Option::is_none")]
+    pub refused_emails: Option<Vec<String>>,
 }
 
 /// Application errors; each maps to exactly one problem shape.
@@ -129,6 +140,12 @@ pub enum ApiError {
     /// submitted URL or email.
     #[error("delivery config invalid: {0}")]
     DeliveryConfigInvalid(String),
+    /// A submitted delivery address belongs to no verified, active owner or
+    /// net-control, logger or relay grantee of the net. A variant of its own rather than a `DeliveryConfigInvalid`
+    /// detail, so the addresses travel in `refusedEmails` and never in `detail`
+    /// or a log line.
+    #[error("delivery recipient not staff")]
+    DeliveryRecipientNotStaff(Vec<String>),
     /// A callsign-gated action attempted without a reserved callsign. Inlined
     /// here rather than made an extractor, until a second consumer needs one.
     #[error("callsign required")]
@@ -218,6 +235,22 @@ pub enum ApiError {
     /// against the authoritative version it already holds from the live delta.
     #[error("stale version")]
     StaleVersion,
+    /// A roll-call command's `expectedRollSeq` is not the session's, or its
+    /// `from` is not the cursor: another operator moved the roll call on.
+    /// Detail-free; the console re-fetches the summary and retries from it.
+    #[error("stale cursor")]
+    StaleCursor,
+    /// An arrangement's `expectedOrderSeq` is not the session's: a station was
+    /// added or removed, or the order changed, since the roster was read.
+    /// Detail-free; the console re-fetches the roster and retries from it.
+    #[error("stale order")]
+    StaleOrder,
+    /// A roll-call command named a station no longer on the roster.
+    #[error("station gone")]
+    StationGone,
+    /// Start round while a station is still being worked.
+    #[error("cursor set")]
+    CursorSet,
     /// A competing soft-lock acquire while another account holds a valid lease.
     /// Carries the holder's callsign as `detail` so the client can say who is
     /// editing.
@@ -307,14 +340,29 @@ pub enum ApiError {
         /// Seconds until the window resets, surfaced as `Retry-After`.
         retry_after_secs: u64,
     },
-    /// Storage failure — the upstream detail is never logged or sent: sqlx
-    /// error text can embed row values such as email addresses.
+    /// The request ran past the server's own bound and its handler was
+    /// dropped. No `Retry-After`: a write may already have committed, so the
+    /// client checks before it repeats anything.
+    #[error("request timed out")]
+    RequestTimeout,
+    /// The instance, or this client, already holds as many live sockets as it
+    /// may. Refused before the upgrade, so no socket opens.
+    #[error("socket limit reached")]
+    SocketLimit,
+    /// Storage failure. The database's own text can embed row values such as
+    /// email addresses, so the adapter drops it and only the class and the
+    /// SQLSTATE arrive here.
     ///
-    /// **No `#[from]`.** The conversion is hand-written below so a
-    /// [`UnreplayableLog`] cannot be swallowed into this variant, and through
+    /// **No `#[from]`.** The conversion is hand-written below so an
+    /// unreplayable log cannot be swallowed into this variant, and through
     /// it into the generic `/errors/internal` 500.
     #[error("database error")]
-    Database(sqlx::Error),
+    Database(StorageError),
+    /// A storage fault a client should retry shortly: the pool or the
+    /// database could not be reached. Kept apart from [`ApiError::Database`]
+    /// so the 503 and its `Retry-After` follow the fault, not the handler.
+    #[error("storage unavailable")]
+    StorageUnavailable(StorageError),
     /// The session's stored log is too old for this version to read.
     ///
     /// Its own variant, its own slug and a populated `detail`, because this is
@@ -327,21 +375,32 @@ pub enum ApiError {
     /// Unexpected infrastructure failure.
     #[error("internal error: {0}")]
     Internal(&'static str),
+    /// A handler, or a step it spawned, panicked. Answered as
+    /// [`ApiError::Internal`] is; logged under its own class, and the payload
+    /// is never read.
+    #[error("panicked: {0}")]
+    Panicked(&'static str),
 }
 
-impl From<sqlx::Error> for ApiError {
-    fn from(error: sqlx::Error) -> Self {
+impl From<StorageError> for ApiError {
+    fn from(error: StorageError) -> Self {
         // The ONE storage fault that is not interchangeable with the others: a
         // record this version can no longer read is permanent, and the reader
-        // must be told so rather than invited to retry. Everything else keeps
-        // the opaque 500 that stops sqlx error text — which can embed row
-        // values such as email addresses — reaching a client.
-        if let sqlx::Error::Decode(inner) = &error
-            && inner.downcast_ref::<UnreplayableLog>().is_some()
-        {
+        // must be told so rather than invited to retry. Everything else
+        // answers an opaque 503 or 500.
+        if error.is_unreplayable() {
             return ApiError::UnreplayableLog;
         }
+        if error.is_transient() {
+            return ApiError::StorageUnavailable(error);
+        }
         ApiError::Database(error)
+    }
+}
+
+impl From<PostCommitPanicked> for ApiError {
+    fn from(_panicked: PostCommitPanicked) -> Self {
+        ApiError::Panicked("post-commit step panicked")
     }
 }
 
@@ -569,6 +628,12 @@ impl ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Some(detail.clone()),
             ),
+            ApiError::DeliveryRecipientNotStaff(_) => (
+                "/errors/delivery-recipient-not-staff",
+                "Delivery recipient is not staff of this net",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+            ),
             ApiError::CallsignRequired => (
                 "/errors/callsign-required",
                 "Callsign required",
@@ -734,6 +799,30 @@ impl ApiError {
                 StatusCode::CONFLICT,
                 None,
             ),
+            ApiError::StaleCursor => (
+                "/errors/stale-cursor",
+                "The roll call moved on",
+                StatusCode::CONFLICT,
+                None,
+            ),
+            ApiError::StaleOrder => (
+                "/errors/stale-order",
+                "The roster changed",
+                StatusCode::CONFLICT,
+                None,
+            ),
+            ApiError::StationGone => (
+                "/errors/station-gone",
+                "That station is no longer on the roster",
+                StatusCode::CONFLICT,
+                None,
+            ),
+            ApiError::CursorSet => (
+                "/errors/cursor-set",
+                "A station is still being worked",
+                StatusCode::CONFLICT,
+                None,
+            ),
             ApiError::LockHeld(callsign) => (
                 "/errors/lock-held",
                 "Another operator is editing this entry",
@@ -806,6 +895,18 @@ impl ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 None,
             ),
+            ApiError::RequestTimeout => (
+                "/errors/request-timeout",
+                "The server didn't answer in time",
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+            ),
+            ApiError::SocketLimit => (
+                "/errors/socket-limit",
+                "Too many live connections",
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+            ),
             // 410 Gone, not 500 and not 404: the log existed, the operator is
             // remembering it correctly, and it is permanently unreadable. A 500
             // would say "try again"; a 404 would say "you misremembered".
@@ -822,7 +923,13 @@ impl ApiError {
                         .to_owned(),
                 ),
             ),
-            ApiError::Database(_) | ApiError::Internal(_) => (
+            ApiError::StorageUnavailable(_) => (
+                "/errors/storage-unavailable",
+                "Storage is temporarily unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+            ),
+            ApiError::Database(_) | ApiError::Internal(_) | ApiError::Panicked(_) => (
                 "/errors/internal",
                 "Something went wrong on our side",
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -841,19 +948,42 @@ impl ApiError {
                 ApiError::NetConnectionsInvalid(index, _) => *index,
                 _ => None,
             },
+            refused_emails: match self {
+                ApiError::DeliveryRecipientNotStaff(refused) => Some(refused.clone()),
+                _ => None,
+            },
         }
     }
 }
 
+/// The `Retry-After` on a socket-limit refusal: long enough that a burst of
+/// reconnects does not hammer a full instance, short enough that a freed slot
+/// is taken up quickly.
+pub const SOCKET_LIMIT_RETRY_AFTER_SECS: u64 = 5;
+
+/// The `Retry-After` on a storage-unavailable answer. A fixed value, equal to
+/// the default acquire timeout and the socket-cap refusal's wait; it does not
+/// follow a configured `DATABASE_ACQUIRE_TIMEOUT_SECS`.
+pub const STORAGE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
+
+/// What the fault-logging layer needs to know about a 5xx it did not build:
+/// the class, the SQLSTATE when there is one, and a static reason. Carried on
+/// the response as an extension, so the line can name the matched route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FaultRecord {
+    /// The storage class, or `internal` / `panic`.
+    pub class: &'static str,
+    /// The SQLSTATE of a database error, when it had one.
+    pub sqlstate: Option<String>,
+    /// The static reason of an internal failure.
+    pub reason: Option<&'static str>,
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        // Display, not Debug: the Display strings here are static, while
-        // Debug would echo the upstream sqlx detail — which can carry row
-        // values like email addresses into the logs.
-        if let ApiError::Database(_) | ApiError::Internal(_) = &self {
-            tracing::error!("request failed: {self}");
-        }
-
+        // Logged by the fault layer, which alone knows the matched route; the
+        // record carries the class, never the error's text.
+        let fault = self.fault_record();
         let problem = self.problem();
         let status = StatusCode::from_u16(problem.status).expect("status built from StatusCode");
         let mut response = (status, Json(problem)).into_response();
@@ -861,14 +991,48 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/problem+json"),
         );
-        if let ApiError::RateLimited { retry_after_secs } = self {
+        let retry_after_secs = match self {
+            ApiError::RateLimited { retry_after_secs } => Some(retry_after_secs),
+            ApiError::SocketLimit => Some(SOCKET_LIMIT_RETRY_AFTER_SECS),
+            ApiError::StorageUnavailable(_) => Some(STORAGE_UNAVAILABLE_RETRY_AFTER_SECS),
+            _ => None,
+        };
+        if let Some(retry_after_secs) = retry_after_secs {
             response.headers_mut().insert(
                 header::RETRY_AFTER,
                 header::HeaderValue::from_str(&retry_after_secs.to_string())
                     .expect("integer is a valid header value"),
             );
         }
+        if let Some(fault) = fault {
+            response.extensions_mut().insert(fault);
+        }
         response
+    }
+}
+
+impl ApiError {
+    /// The record the fault layer logs: present for every 500 and every
+    /// storage 503, absent for every refusal and configuration 503.
+    fn fault_record(&self) -> Option<FaultRecord> {
+        match self {
+            ApiError::Database(error) | ApiError::StorageUnavailable(error) => Some(FaultRecord {
+                class: error.class().as_str(),
+                sqlstate: error.sqlstate().map(str::to_owned),
+                reason: None,
+            }),
+            ApiError::Internal(reason) => Some(FaultRecord {
+                class: "internal",
+                sqlstate: None,
+                reason: Some(reason),
+            }),
+            ApiError::Panicked(reason) => Some(FaultRecord {
+                class: "panic",
+                sqlstate: None,
+                reason: Some(reason),
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -943,6 +1107,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_order_is_a_detail_free_409_with_its_slug() {
+        let problem = ApiError::StaleOrder.problem();
+        assert_eq!(problem.status, 409);
+        assert_eq!(problem.r#type, "/errors/stale-order");
+        assert_eq!(problem.detail, None);
+    }
+
+    #[test]
+    fn the_roll_call_refusals_are_409s_each_with_its_own_slug() {
+        for (error, slug) in [
+            (ApiError::StaleCursor, "/errors/stale-cursor"),
+            (ApiError::StationGone, "/errors/station-gone"),
+            (ApiError::CursorSet, "/errors/cursor-set"),
+        ] {
+            let problem = error.problem();
+            assert_eq!(problem.status, 409, "{slug}");
+            assert_eq!(problem.r#type, slug);
+            assert_eq!(problem.detail, None, "{slug}");
+        }
+    }
+
+    #[test]
     fn a_held_lock_is_a_409_naming_the_holder_in_detail() {
         let problem = ApiError::LockHeld("W1AW".to_owned()).problem();
         assert_eq!(problem.status, 409);
@@ -960,6 +1146,29 @@ mod tests {
             problem.detail.as_deref(),
             Some("webhook url: must use https")
         );
+    }
+
+    #[test]
+    fn a_refused_recipient_names_each_address_in_its_own_member_and_never_in_detail() {
+        let refused = vec![
+            "outsider@example.com".to_owned(),
+            "stranger@example.org".to_owned(),
+        ];
+        let problem = ApiError::DeliveryRecipientNotStaff(refused.clone()).problem();
+        assert_eq!(problem.status, 422);
+        assert_eq!(problem.r#type, "/errors/delivery-recipient-not-staff");
+        assert_eq!(problem.refused_emails, Some(refused));
+        assert_eq!(problem.detail, None, "no address may travel in detail");
+        assert_eq!(problem.connection_index, None);
+    }
+
+    #[test]
+    fn every_other_problem_leaves_the_refused_member_absent() {
+        let body = serde_json::to_value(
+            ApiError::DeliveryConfigInvalid("emails: malformed".to_owned()).problem(),
+        )
+        .expect("serialize");
+        assert!(body.get("refusedEmails").is_none());
     }
 
     #[test]
@@ -1028,14 +1237,185 @@ mod tests {
         assert_eq!(problem.detail, None);
     }
 
+    use netroll_domain::ports::storage::{SqlState, StorageFault};
+
+    fn database(class: StorageFault, code: &str) -> StorageError {
+        StorageError::Fault {
+            class,
+            sqlstate: Some(SqlState::parse(code).expect("a SQLSTATE")),
+        }
+    }
+
+    /// The status, problem type, detail and `Retry-After` an error answers with.
+    fn answered(error: ApiError) -> (u16, &'static str, Option<String>, Option<String>) {
+        let problem = error.problem();
+        let response = error.into_response();
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .map(|value| value.to_str().expect("ascii").to_owned());
+        (problem.status, problem.r#type, problem.detail, retry_after)
+    }
+
     #[test]
-    fn the_logged_form_of_a_database_error_carries_no_upstream_detail() {
-        // IntoResponse logs `{self}` (Display); the upstream message — which
-        // here stands in for sqlx detail embedding a row's email — must not
-        // survive into that form.
-        let err = ApiError::Database(sqlx::Error::Configuration(
-            "connection blew up near op@example.com".into(),
-        ));
-        assert_eq!(err.to_string(), "database error");
+    fn a_transient_storage_fault_answers_503_with_retry_after_and_no_detail() {
+        let transient = [
+            StorageError::from(StorageFault::PoolTimeout),
+            StorageError::from(StorageFault::PoolClosed),
+            StorageError::from(StorageFault::Connection),
+            database(StorageFault::ServerUnavailable, "08006"),
+            database(StorageFault::ServerUnavailable, "57P01"),
+            database(StorageFault::ServerUnavailable, "57P02"),
+            database(StorageFault::ServerUnavailable, "57P03"),
+            database(StorageFault::ServerUnavailable, "53300"),
+        ];
+        for error in transient {
+            let name = format!("{error:?}");
+            assert_eq!(
+                answered(ApiError::from(error)),
+                (
+                    503,
+                    "/errors/storage-unavailable",
+                    None,
+                    Some("5".to_owned())
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_storage_fault_stays_a_500_without_retry_after() {
+        let permanent = [
+            StorageError::from(StorageFault::Protocol),
+            StorageError::from(StorageFault::NotFound),
+            StorageError::from(StorageFault::Other),
+            database(StorageFault::Constraint, "23514"),
+            database(StorageFault::Query, "40001"),
+            database(StorageFault::Query, "40P01"),
+            database(StorageFault::Query, "57014"),
+            database(StorageFault::Query, "P0001"),
+        ];
+        for error in permanent {
+            let name = format!("{error:?}");
+            assert_eq!(
+                answered(ApiError::from(error)),
+                (500, "/errors/internal", None, None),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_storage_fault_answers_by_whether_it_is_ruled_transient() {
+        for class in StorageFault::every() {
+            let transient = matches!(
+                class,
+                StorageFault::PoolTimeout
+                    | StorageFault::PoolClosed
+                    | StorageFault::Connection
+                    | StorageFault::ServerUnavailable
+            );
+            let expected = if transient {
+                (
+                    503,
+                    "/errors/storage-unavailable",
+                    None,
+                    Some("5".to_owned()),
+                )
+            } else {
+                (500, "/errors/internal", None, None)
+            };
+            assert_eq!(
+                answered(ApiError::from(StorageError::from(class))),
+                expected,
+                "{class:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreplayable_log_keeps_its_410() {
+        let error = StorageError::Unreplayable {
+            column: "connections",
+        };
+        assert_eq!(answered(ApiError::from(error)).0, 410);
+    }
+
+    fn fault_record(error: ApiError) -> Option<FaultRecord> {
+        error
+            .into_response()
+            .extensions()
+            .get::<FaultRecord>()
+            .cloned()
+    }
+
+    #[test]
+    fn every_500_and_storage_503_carries_a_fault_record_naming_its_class() {
+        assert_eq!(
+            fault_record(ApiError::from(database(StorageFault::Constraint, "23514"))),
+            Some(FaultRecord {
+                class: "constraint",
+                sqlstate: Some("23514".to_owned()),
+                reason: None,
+            })
+        );
+        assert_eq!(
+            fault_record(ApiError::from(StorageError::from(
+                StorageFault::PoolTimeout
+            ))),
+            Some(FaultRecord {
+                class: "pool-timeout",
+                sqlstate: None,
+                reason: None,
+            })
+        );
+        assert_eq!(
+            fault_record(ApiError::from(database(
+                StorageFault::ServerUnavailable,
+                "57P01"
+            ))),
+            Some(FaultRecord {
+                class: "server-unavailable",
+                sqlstate: Some("57P01".to_owned()),
+                reason: None,
+            })
+        );
+        assert_eq!(
+            fault_record(ApiError::Internal("post-commit step failed")),
+            Some(FaultRecord {
+                class: "internal",
+                sqlstate: None,
+                reason: Some("post-commit step failed"),
+            })
+        );
+        assert_eq!(
+            fault_record(ApiError::Panicked("handler panicked")),
+            Some(FaultRecord {
+                class: "panic",
+                sqlstate: None,
+                reason: Some("handler panicked"),
+            })
+        );
+    }
+
+    #[test]
+    fn no_other_answer_carries_a_fault_record() {
+        let others = [
+            ApiError::RequestTimeout,
+            ApiError::SocketLimit,
+            ApiError::CryptoUnavailable,
+            ApiError::AvatarStorageUnavailable,
+            ApiError::RateLimited {
+                retry_after_secs: 3,
+            },
+            ApiError::UnreplayableLog,
+            ApiError::Forbidden,
+            ApiError::validation("x"),
+        ];
+        for error in others {
+            let name = format!("{error:?}");
+            assert_eq!(fault_record(error), None, "{name}");
+        }
     }
 }

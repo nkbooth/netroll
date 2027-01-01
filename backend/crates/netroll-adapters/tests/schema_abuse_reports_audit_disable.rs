@@ -5,37 +5,23 @@
 //! The `audit_log` PII-free guarantee is asserted STRUCTURALLY: the table has no
 //! column that could carry an email, token or secret.
 
+#[path = "support/postgres.rs"]
+mod support_postgres;
+
 use std::collections::HashSet;
 
 use sqlx::PgPool;
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn migrated_pool() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let host = container.get_host().await.expect("resolve container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("resolve mapped postgres port");
+async fn migrated_pool() -> (support_postgres::TestDatabase, PgPool) {
+    let database = support_postgres::migrated_database().await;
     let pool = PgPoolOptions::new()
-        .connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
+        .connect_with(database.connect_options())
         .await
         .expect("connect to containerized postgres");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("run migrations against fresh database");
-    (container, pool)
+    (database, pool)
 }
 
 async fn columns(pool: &PgPool, table: &str) -> HashSet<String> {
@@ -51,7 +37,7 @@ async fn columns(pool: &PgPool, table: &str) -> HashSet<String> {
 
 #[tokio::test]
 async fn abuse_reports_body_is_mandatory_and_the_row_persists() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     // A report with a body persists.
     sqlx::query("INSERT INTO abuse_reports (id, created_at, body) VALUES ($1, now(), $2)")
@@ -75,7 +61,7 @@ async fn abuse_reports_body_is_mandatory_and_the_row_persists() {
 /// never land in storage even from a caller that bypasses the HTTP handler.
 #[tokio::test]
 async fn abuse_reports_columns_reject_blank_and_oversized_values_at_the_db_level() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
 
     // An empty (but non-null) body is rejected — the handler already refuses
     // an empty/whitespace-only body; the CHECK enforces it structurally too.
@@ -129,7 +115,7 @@ async fn abuse_reports_columns_reject_blank_and_oversized_values_at_the_db_level
 
 #[tokio::test]
 async fn audit_log_has_only_pii_free_columns() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let cols = columns(&pool, "audit_log").await;
 
     // The exact generic shape — actor/action/target/time/meta, plus the two
@@ -164,7 +150,7 @@ async fn audit_log_has_only_pii_free_columns() {
 
 #[tokio::test]
 async fn accounts_disabled_at_is_distinct_from_deleted_at() {
-    let (_c, pool) = migrated_pool().await;
+    let (_database, pool) = migrated_pool().await;
     let cols = columns(&pool, "accounts").await;
     assert!(cols.contains("disabled_at"), "accounts has disabled_at");
     assert!(

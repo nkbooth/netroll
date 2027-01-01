@@ -6,7 +6,9 @@
 //! from our own origin would be a stored-XSS primitive. The sniffed type then
 //! decides the stored extension, so disk and bytes cannot disagree.
 
+use strum::{EnumIter, IntoEnumIterator};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Largest accepted upload. Avatars render at 64px; a megabyte is already
 /// generous for a source image and keeps a hostile upload from filling the
@@ -22,7 +24,7 @@ pub const AVATAR_PATH_PREFIX: &str = "/avatars/";
 /// An accepted raster image type. Deliberately a closed set: SVG is excluded
 /// because it is a script-bearing document, not an image, and would execute
 /// when opened directly from our origin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
 pub enum AvatarImageType {
     /// PNG.
     Png,
@@ -35,6 +37,14 @@ pub enum AvatarImageType {
 }
 
 impl AvatarImageType {
+    /// Every accepted type, so code that must know every stored extension
+    /// derives it from here rather than restating the list. Generated from the
+    /// enum itself, so a new variant is included without anyone remembering to
+    /// add it.
+    pub fn all() -> impl Iterator<Item = AvatarImageType> {
+        Self::iter()
+    }
+
     /// The file extension this type is stored under.
     pub fn extension(self) -> &'static str {
         match self {
@@ -130,6 +140,9 @@ pub fn validate_avatar(account_id: &str, bytes: &[u8]) -> Result<ValidatedAvatar
 /// True when `path` is a reference to an avatar this instance stores itself
 /// (as opposed to an operator-supplied external `https://` URL).
 ///
+/// Shape only: it says nothing about WHOSE file the path names. Use
+/// [`is_owned_avatar_path`] before acting on a stored path for an account.
+///
 /// The check is prefix-plus-shape, not a bare `starts_with`: a stored path
 /// always names exactly one file directly under the prefix, so anything
 /// carrying a further `/` or a `..` segment is not one of ours.
@@ -143,6 +156,28 @@ pub fn is_stored_avatar_path(path: &str) -> bool {
         && file_name != "."
         && file_name != ".."
         && !file_name.contains("..")
+}
+
+/// True when `path` is a stored avatar path that `account_id` owns: the one
+/// file the upload writes for that account, `{account_id}.{ext}` for an
+/// extension [`AvatarImageType::all`] yields.
+///
+/// Ownership is by file name, because the name is the only thing that ties a
+/// file to an account: the upload derives it from the id, and nothing else
+/// writes one. Every check before deleting or accepting a stored path goes
+/// through here, so no caller re-derives the naming rule.
+pub fn is_owned_avatar_path(path: &str, account_id: Uuid) -> bool {
+    if !is_stored_avatar_path(path) {
+        return false;
+    }
+    let Some(file_name) = path.strip_prefix(AVATAR_PATH_PREFIX) else {
+        return false;
+    };
+    let Some((stem, extension)) = file_name.split_once('.') else {
+        return false;
+    };
+    stem == account_id.to_string()
+        && AvatarImageType::all().any(|image_type| image_type.extension() == extension)
 }
 
 #[cfg(test)]
@@ -243,5 +278,87 @@ mod tests {
         assert!(!is_stored_avatar_path("/avatars/..%2fetc"));
         assert!(!is_stored_avatar_path("/avatars/.."));
         assert!(!is_stored_avatar_path("/avatars/a\\b.png"));
+    }
+
+    const ACCOUNT: Uuid = Uuid::from_u128(0x0193_0a1b_2c3d_7e4f_8a9b_0c1d_2e3f_4a5b);
+    const OTHER_ACCOUNT: Uuid = Uuid::from_u128(0x0193_0a1b_2c3d_7e4f_8a9b_0c1d_2e3f_4a5c);
+
+    #[test]
+    fn an_account_owns_its_own_file_under_every_stored_extension() {
+        for ext in ["png", "jpg", "webp", "gif"] {
+            let path = format!("/avatars/{ACCOUNT}.{ext}");
+            assert!(is_owned_avatar_path(&path, ACCOUNT), "{path}");
+        }
+    }
+
+    #[test]
+    fn every_image_type_the_enum_has_is_owned_under_its_extension() {
+        // Iterates the enum through strum's derive, not through the code's own
+        // list: a variant some consumer's list leaves out fails here.
+        let mut seen = 0;
+        for image_type in AvatarImageType::iter() {
+            let path = format!("/avatars/{ACCOUNT}.{}", image_type.extension());
+            assert!(is_owned_avatar_path(&path, ACCOUNT), "{path}");
+            seen += 1;
+        }
+        assert_eq!(
+            seen,
+            AvatarImageType::all().count(),
+            "all() yields every variant once"
+        );
+    }
+
+    #[test]
+    fn another_accounts_file_is_not_owned() {
+        let path = format!("/avatars/{OTHER_ACCOUNT}.png");
+        assert!(!is_owned_avatar_path(&path, ACCOUNT));
+        // And the reverse: ownership is per account, not "any account's file".
+        let path = format!("/avatars/{ACCOUNT}.png");
+        assert!(!is_owned_avatar_path(&path, OTHER_ACCOUNT));
+    }
+
+    #[test]
+    fn an_extension_the_upload_never_writes_is_not_owned() {
+        for path in [
+            format!("/avatars/{ACCOUNT}.svg"),
+            format!("/avatars/{ACCOUNT}.txt"),
+            format!("/avatars/{ACCOUNT}.jpeg"),
+            format!("/avatars/{ACCOUNT}."),
+            format!("/avatars/{ACCOUNT}"),
+        ] {
+            assert!(!is_owned_avatar_path(&path, ACCOUNT), "{path}");
+        }
+    }
+
+    #[test]
+    fn prefix_suffix_and_case_tricks_are_not_owned() {
+        let upper = ACCOUNT.to_string().to_uppercase();
+        let simple = ACCOUNT.simple();
+        for path in [
+            format!("/avatars/{ACCOUNT}x.png"),
+            format!("/avatars/x{ACCOUNT}.png"),
+            format!("/avatars/{ACCOUNT}.png.png"),
+            format!("/avatars/{ACCOUNT}.PNG"),
+            format!("/avatars/{upper}.png"),
+            format!("/avatars/{simple}.png"),
+            format!("/avatars/{ACCOUNT}{OTHER_ACCOUNT}.png"),
+        ] {
+            assert!(!is_owned_avatar_path(&path, ACCOUNT), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_reference_that_is_not_a_stored_path_is_not_owned() {
+        for path in [
+            format!("https://example.com/avatars/{ACCOUNT}.png"),
+            format!("{ACCOUNT}.png"),
+            format!("/other/{ACCOUNT}.png"),
+            format!("/avatars/sub/{ACCOUNT}.png"),
+            format!("/avatars/../avatars/{ACCOUNT}.png"),
+            "/avatars/".to_owned(),
+            String::new(),
+        ] {
+            assert!(!is_owned_avatar_path(&path, ACCOUNT), "{path}");
+        }
     }
 }

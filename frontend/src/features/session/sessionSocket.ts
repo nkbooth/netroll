@@ -128,6 +128,10 @@ export function createSessionStream(
   let socket: StreamSocket | null = null;
   let cancelTimer: (() => void) | null = null;
 
+  // Logged once per stream, not per frame: a server newer than this client
+  // could send an unknown type on every commit.
+  const reportedUnknownTypes = new Set<string>();
+
   const clearTimer = (): void => {
     cancelTimer?.();
     cancelTimer = null;
@@ -146,19 +150,38 @@ export function createSessionStream(
       console.error("session stream: dropped an unparseable frame", error);
       return;
     }
-    if (message.type === "snapshot") {
-      store.getState().seedFromSnapshot(message.session);
-    } else if (message.type === "lock") {
-      // The ephemeral soft-lock frame: route it to the separate
-      // `locks` slice. It carries NO `seq`, so it NEVER advances the resume
-      // cursor (`lastSeq`) — it is not folded and not an event.
-      store.getState().applyLock({
-        checkInId: message.checkInId,
-        holderCallsign: message.holderCallsign,
-        expiresAt: message.expiresAt,
-      });
-    } else {
-      store.getState().applyEvent(frameToEvent(message));
+    switch (message.type) {
+      case "snapshot":
+        store.getState().resetFromSnapshot(message.session);
+        break;
+      case "event":
+        store.getState().applyEvent(frameToEvent(message));
+        break;
+      case "lock":
+        // The ephemeral soft-lock frame: route it to the separate
+        // `locks` slice. It carries NO `seq`, so it NEVER advances the resume
+        // cursor (`lastSeq`) — it is not folded and not an event.
+        store.getState().applyLock({
+          checkInId: message.checkInId,
+          holderCallsign: message.holderCallsign,
+          expiresAt: message.expiresAt,
+        });
+        break;
+      case "next":
+        // Delivered, never folded: its `seq` is the commit it answers for, not
+        // an event, so it never moves the resume cursor.
+        store.getState().applyNext(message);
+        break;
+      default: {
+        // Folding a type this client does not know would move the resume
+        // cursor to whatever `seq` it carried, or to `undefined`.
+        const type = String((message as { readonly type?: unknown }).type);
+        if (!reportedUnknownTypes.has(type)) {
+          reportedUnknownTypes.add(type);
+          console.warn("session stream: dropped a frame of unknown type", type);
+        }
+        return;
+      }
     }
     // Any successful frame proves we are current: return to live, reset backoff.
     attempt = 0;

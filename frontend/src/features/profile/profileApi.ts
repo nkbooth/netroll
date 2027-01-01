@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
-/**
- * Fetch wrapper for profile management. Cookie authenticated
- * like the other account endpoints; failures arrive as problem+json.
- */
+/** Profile management: the descriptive fields and the uploaded avatar. */
 
+import { SLOW_REQUEST_TIMEOUT_MS, requestJson } from "../../api/client";
 import type { Account } from "../auth/authApi";
-import { throwProblem } from "../auth/authApi";
 
 /** PUT full-replace body: `null` (or an omitted key) clears a field. */
 export interface ProfileFields {
@@ -22,16 +19,7 @@ export interface ProfileFields {
  * responses throw `ProblemError`.
  */
 export async function updateProfile(fields: ProfileFields): Promise<Account> {
-  const response = await fetch("/api/accounts/me/profile", {
-    method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(fields),
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as Account;
+  return requestJson("/api/accounts/me/profile", { method: "PUT", json: fields });
 }
 
 /**
@@ -45,15 +33,11 @@ export async function updateProfile(fields: ProfileFields): Promise<Account> {
 export async function uploadAvatar(file: File): Promise<Account> {
   const body = new FormData();
   body.append("file", file);
-  const response = await fetch("/api/accounts/me/avatar", {
+  return requestJson("/api/accounts/me/avatar", {
     method: "POST",
-    credentials: "same-origin",
     body,
+    timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as Account;
 }
 
 /**
@@ -61,14 +45,7 @@ export async function uploadAvatar(file: File): Promise<Account> {
  * Leaves an externally-hosted `avatarUrl` untouched (the server decides).
  */
 export async function removeAvatar(): Promise<Account> {
-  const response = await fetch("/api/accounts/me/avatar", {
-    method: "DELETE",
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    await throwProblem(response);
-  }
-  return (await response.json()) as Account;
+  return requestJson("/api/accounts/me/avatar", { method: "DELETE" });
 }
 
 /**

@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 use crate::callsign::Callsign;
 use crate::check_in::{
-    CheckInSource, Location, Name, Note, Precedence, SignalReport, StayingStatus, TrafficCount,
+    CheckInSource, EnrichmentSource, Location, Name, Note, Precedence, SignalReport, StayingStatus,
+    TrafficCount,
 };
 use crate::net::connection::Via;
 use crate::profile::Grid;
@@ -68,6 +69,12 @@ pub enum SessionEventBody {
         definition_id: Uuid,
         /// The definition version snapshotted at start (provenance).
         definition_version: i32,
+        /// The starter's callsign as their account held it at start: net
+        /// control's name for the summary, stored so a closed net keeps it
+        /// through a rename or the account's deletion. `None` for a start with
+        /// no actor, a starter with no callsign, and every start written before
+        /// the field existed. Owner surfaces only.
+        ncs_callsign: Option<Callsign>,
     },
     /// One connection's operating frequency was changed mid-session.
     ///
@@ -151,6 +158,14 @@ pub enum SessionEventBody {
         /// Every event written before the field existed has no key and folds
         /// to `None`.
         relayed_by: Option<Callsign>,
+        /// The callsign of the operator who logged a STAFF check-in, as their
+        /// account held it at add.
+        ///
+        /// Stored rather than resolved at read, so the owner payload stays the
+        /// stored bytes and the name outlives the logger's account. `None` for a
+        /// self check-in, for a logger with no callsign, and for every event
+        /// written before the field existed. Owner surfaces only.
+        added_by_callsign: Option<Callsign>,
     },
     /// A roster entry was edited in the detail modal. An edit is a new event,
     /// never a mutation of [`SessionEventBody::CheckinAdded`]. The payload
@@ -224,17 +239,62 @@ pub enum SessionEventBody {
         /// The stable id of the entry to drop from the projected roster.
         check_in_id: Uuid,
     },
+    /// A callbook answer that arrived after the check-in committed. The server
+    /// mints it (`actor_id = None`) with the SAME profile > roster-memory >
+    /// callbook merge the autofill preview runs, so a lookup the operator did
+    /// not wait for still reaches the entry. Carries only the values that will
+    /// fill: the write path drops every candidate whose field the entry already
+    /// holds and appends nothing when none remain, so an appended enrichment
+    /// always changes something.
+    ///
+    /// The fold fills each carried field only while the entry's own is still
+    /// empty, so an edit that landed while the lookup ran is never overwritten
+    /// and replay gives the same answer as live. It bumps `version` and
+    /// derives no `Correction`: the bump is what turns a form seeded before the
+    /// fill into a 409 instead of a silent wipe, and a fill is not a corrected
+    /// mis-entry. An absent `check_in_id` is a no-op.
+    CheckinEnriched {
+        /// The entry the late answer belongs to (the roster key).
+        check_in_id: Uuid,
+        /// The operator name the merge supplied, when the entry had none.
+        name: Option<Name>,
+        /// The free-text location the merge supplied, when the entry had none.
+        location: Option<Location>,
+        /// The Maidenhead grid the merge supplied, when the entry had none.
+        grid: Option<Grid>,
+        /// Which source the name came from, else the location, else the grid.
+        /// Log and owner-wire provenance only: the fold does not read it and
+        /// the roster carries no source per field.
+        source: EnrichmentSource,
+    },
     /// The NCS reordered the shared roster. Carries the EXPLICIT ordered list of
     /// `check_in_id`s (a permutation), NOT a sort-strategy token,
     /// so the fold stays a dumb, total, deterministic projection that just applies
     /// the given order — replay-safe regardless of later precedence edits. The
     /// precedence-sort LOGIC lives at the command boundary
     /// ([`crate::fold::order_by_precedence`]), never in the fold.
+    ///
+    /// No command appends it any more: the precedence reorder writes
+    /// [`Self::RosterArranged`] so it can clear an arrangement. Old logs still
+    /// replay it as a base-order change.
     RosterReordered {
         /// The `check_in_id`s in their new display order. Ids not present on the
         /// roster are ignored; roster entries not named keep their relative order,
         /// appended after the ordered ones (the fold is total/panic-free).
         order: Vec<Uuid>,
+    },
+    /// The roster's base order was set by a person: the NCS's arrangement
+    /// (`arranged: true`) or the precedence reorder (`arranged: false`). Carries
+    /// the EXPLICIT permutation, and the fold applies it exactly as it applies
+    /// [`Self::RosterReordered`], so it stays total and replay-safe. Never
+    /// appended for worked-sink, which is a view read and records nothing.
+    RosterArranged {
+        /// The `check_in_id`s in the new base order. Unknown ids are ignored and
+        /// unnamed entries keep their relative order after the named ones.
+        order: Vec<Uuid>,
+        /// Who chose this order: `true` when net control arranged it, `false`
+        /// when it is the precedence order, which clears an arrangement.
+        arranged: bool,
     },
     /// The NCS moved the single working-station cursor. `Some(id)` sets the
     /// cursor to that on-roster entry, marking any DIFFERENT prior working entry
@@ -243,15 +303,45 @@ pub enum SessionEventBody {
     /// `Some(id)` is a total no-op in the fold. Carries no version bump and
     /// derives no corrections.
     ///
-    /// The FOLD ARM reorders nothing: it moves the cursor and flips one `worked`
-    /// bool, deriving no permutation. But marking a station worked does NOT
-    /// leave the roster order unchanged — under the worked-sink ordering mode
-    /// ([`SessionEventBody::RosterOrderModeSet`]) the COMMAND BOUNDARY appends a
-    /// [`SessionEventBody::RosterReordered`] alongside this event, in the SAME
-    /// transaction at the next `seq`.
+    /// The FOLD ARM reorders nothing: it moves the cursor and writes
+    /// [`crate::fold::StationOutcome::Worked`] onto the entry the cursor left,
+    /// deriving no permutation. [`Self::StationOutcomeSet`] and
+    /// [`Self::CursorMoved`] are the two facts this kind conflates, kept apart.
+    /// Under the worked-sink ordering mode
+    /// ([`SessionEventBody::RosterOrderModeSet`]) the station sinks only in
+    /// [`crate::fold::roster_view`]. Logs written before that may carry a
+    /// [`SessionEventBody::RosterReordered`] after this event, in the same
+    /// transaction at the next `seq`, when the sink changed the order.
     StationWorkedSet {
         /// The entry to make the working station, or `None` to clear the cursor.
         check_in_id: Option<Uuid>,
+    },
+    /// One entry's outcome for the current round was set, ABSOLUTELY: the fold
+    /// stores what the event says and counts nothing, so replay is deterministic
+    /// and an undo can restore an earlier value exactly. Moves no cursor,
+    /// reorders nothing, bumps no version. An off-roster id is a no-op.
+    StationOutcomeSet {
+        /// The entry whose outcome is set.
+        check_in_id: Uuid,
+        /// The outcome, or `None` to record that the station has not been called
+        /// this round. A no-answer carries its own attempt count.
+        outcome: Option<crate::fold::StationOutcome>,
+    },
+    /// The working cursor moved, and NOTHING was marked: unlike
+    /// [`Self::StationWorkedSet`], the entry the cursor leaves keeps its outcome.
+    /// `None` clears the cursor. An off-roster `Some(id)` is ignored.
+    CursorMoved {
+        /// The entry to make the working station, or `None` to clear the cursor.
+        check_in_id: Option<Uuid>,
+    },
+    /// A new round of the roll call started. Applied only when `round` is the
+    /// round after the current one: every entry's outcome moves into its
+    /// history, tagged with the round that ended, and the cursor clears. Any
+    /// other `round` is ignored, so an out-of-order or repeated row is harmless
+    /// rather than unreadable. Bumps no version and reorders nothing.
+    RoundStarted {
+        /// The round that starts, 1-indexed: the first explicit one is `2`.
+        round: u32,
     },
     /// The net-level note was set or cleared. Folds to
     /// `SessionState.net_note` (REPLACE,
@@ -266,12 +356,12 @@ pub enum SessionEventBody {
     /// last-write-wins), mirroring [`SessionEventBody::SessionNoteSet`] exactly.
     ///
     /// The mode is DELIBERATELY INERT inside the fold: no fold arm reads it and
-    /// no fold arm sorts. It records the standing operator INTENT, while the
-    /// order itself continues to arrive only as an explicit
-    /// [`SessionEventBody::RosterReordered`] permutation appended at the command
-    /// boundary — which is what keeps replay deterministic against later
-    /// precedence edits. Storing a strategy the fold re-evaluated at replay time
-    /// would not.
+    /// no fold arm sorts, so the base order stays exactly what recorded
+    /// [`SessionEventBody::RosterReordered`] permutations made it. Worked-sink is
+    /// a view read over that base ([`crate::fold::roster_view`]); a sunk order
+    /// recorded into the base would survive a new round and a Back, which is why
+    /// no command records one. Logs written before that still carry the sink
+    /// permutations they recorded, and those replay as base-order changes.
     RosterOrderModeSet {
         /// The standing roster ordering mode from this event forward.
         mode: crate::fold::RosterOrderMode,
@@ -308,6 +398,11 @@ pub enum SessionEventBody {
         /// The account id of the new active NCS (the handoff target, or the
         /// claimer themselves). Operator id — never crosses the public wire.
         new_ncs_account_id: Uuid,
+        /// The new active NCS's callsign as their account held it at the
+        /// hand-off or claim, stored for the same reason as
+        /// [`Self::SessionStarted`]'s. `None` when they had none, and for every
+        /// event written before the field existed. Owner surfaces only.
+        new_ncs_callsign: Option<Callsign>,
     },
     /// The NCS blocked a disruptive account from re-checking-in for the rest of
     /// the session. Folds the account into
@@ -338,7 +433,9 @@ impl SessionEventBody {
             SessionEventBody::CheckinAdded { .. } => "checkin.added",
             SessionEventBody::CheckinUpdated { .. } => "checkin.updated",
             SessionEventBody::CheckinRemoved { .. } => "checkin.removed",
+            SessionEventBody::CheckinEnriched { .. } => "checkin.enriched",
             SessionEventBody::RosterReordered { .. } => "roster.reordered",
+            SessionEventBody::RosterArranged { .. } => "roster.arranged",
             SessionEventBody::StationWorkedSet { .. } => "station.worked-set",
             SessionEventBody::SessionNoteSet { .. } => "session.note-set",
             SessionEventBody::RosterOrderModeSet { .. } => "roster.order-mode-set",
@@ -347,6 +444,9 @@ impl SessionEventBody {
             SessionEventBody::NcsResumed => "ncs.resumed",
             SessionEventBody::ControlHandedOff { .. } => "control.handed-off",
             SessionEventBody::StationBlocked { .. } => "station.blocked",
+            SessionEventBody::StationOutcomeSet { .. } => "station.outcome-set",
+            SessionEventBody::CursorMoved { .. } => "cursor.moved",
+            SessionEventBody::RoundStarted { .. } => "round.started",
         }
     }
 }
@@ -364,6 +464,7 @@ mod tests {
         for (body, token) in [
             (
                 SessionEventBody::SessionStarted {
+                    ncs_callsign: None,
                     definition_id: Uuid::from_u128(1),
                     definition_version: 1,
                 },
@@ -389,6 +490,7 @@ mod tests {
                     source: CheckInSource::Staff,
                     via: None,
                     relayed_by: None,
+                    added_by_callsign: None,
                 },
                 "checkin.added",
             ),
@@ -417,10 +519,27 @@ mod tests {
                 "checkin.removed",
             ),
             (
+                SessionEventBody::CheckinEnriched {
+                    check_in_id: Uuid::from_u128(2),
+                    name: None,
+                    location: None,
+                    grid: None,
+                    source: EnrichmentSource::Hamcall,
+                },
+                "checkin.enriched",
+            ),
+            (
                 SessionEventBody::RosterReordered {
                     order: vec![Uuid::from_u128(2), Uuid::from_u128(3)],
                 },
                 "roster.reordered",
+            ),
+            (
+                SessionEventBody::RosterArranged {
+                    order: vec![Uuid::from_u128(3), Uuid::from_u128(2)],
+                    arranged: true,
+                },
+                "roster.arranged",
             ),
             (
                 SessionEventBody::StationWorkedSet {
@@ -443,6 +562,7 @@ mod tests {
             (SessionEventBody::NcsResumed, "ncs.resumed"),
             (
                 SessionEventBody::ControlHandedOff {
+                    new_ncs_callsign: None,
                     new_ncs_account_id: Uuid::from_u128(5),
                 },
                 "control.handed-off",
@@ -453,6 +573,18 @@ mod tests {
                 },
                 "station.blocked",
             ),
+            (
+                SessionEventBody::StationOutcomeSet {
+                    check_in_id: Uuid::from_u128(2),
+                    outcome: Some(crate::fold::StationOutcome::NoAnswer { attempts: 1 }),
+                },
+                "station.outcome-set",
+            ),
+            (
+                SessionEventBody::CursorMoved { check_in_id: None },
+                "cursor.moved",
+            ),
+            (SessionEventBody::RoundStarted { round: 2 }, "round.started"),
         ] {
             assert_eq!(body.kind(), token);
         }
@@ -464,11 +596,14 @@ mod tests {
         // kind, carrying the operator id of the new active NCS.
         let target = Uuid::from_u128(77);
         let body = SessionEventBody::ControlHandedOff {
+            new_ncs_callsign: None,
             new_ncs_account_id: target,
         };
         assert_eq!(body.kind(), "control.handed-off");
         match body {
-            SessionEventBody::ControlHandedOff { new_ncs_account_id } => {
+            SessionEventBody::ControlHandedOff {
+                new_ncs_account_id, ..
+            } => {
                 assert_eq!(new_ncs_account_id, target);
             }
             _ => panic!("expected ControlHandedOff"),

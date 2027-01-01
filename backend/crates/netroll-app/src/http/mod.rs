@@ -8,10 +8,12 @@
 pub mod abuse_reports;
 pub mod account_export;
 pub mod admin;
-pub mod audit;
 pub mod avatar;
+pub mod bounds;
 pub mod check_in_history;
+pub mod client_ip;
 pub mod discovery;
+mod extract;
 pub mod favorites;
 pub mod health;
 pub mod net_definitions;
@@ -19,483 +21,53 @@ pub mod net_sessions;
 pub mod problem;
 pub mod rate_limit;
 pub(crate) mod tokens;
-pub mod undefinable;
 
-use std::sync::Arc;
-
-use axum::extract::rejection::{JsonRejection, QueryRejection};
-// `Query` is denied project-wide by `clippy.toml`; this is the only place the
-// denied type enters the crate, behind the `AppQuery`/`AppStrictQuery` wrappers.
-// `expect`, not `allow`: if `clippy.toml` goes missing or stops being
-// discovered, the lint stops firing and this becomes an
-// `unfulfilled_lint_expectations` build failure instead of silence.
-#[expect(clippy::disallowed_types)]
-use axum::extract::Query;
-use axum::extract::{Extension, FromRequest, FromRequestParts, Request, State};
-use axum::http::request::Parts;
+use axum::extract::{Extension, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use netroll_adapters::crypto::EnvelopeCipher;
-use netroll_adapters::egress::SsrfSafeEgress;
-use netroll_adapters::lookup::hamcall::HamcallLookupProvider;
-use netroll_adapters::lookup::qrz::QrzLookupProvider;
+use extract::AppJson;
 use netroll_adapters::mail::is_deliverable_address;
-use netroll_adapters::pg::abuse_reports::AbuseReportRepo;
-use netroll_adapters::pg::accounts::{AccountRepo, SetCallsignOutcome, SoftDeleteOutcome};
-use netroll_adapters::pg::admin_search::AdminSearchRepo;
-use netroll_adapters::pg::audit_log::AuditLogRepo;
-use netroll_adapters::pg::consents::ConsentRepo;
-use netroll_adapters::pg::delivery_configs::DeliveryConfigRepo;
-use netroll_adapters::pg::delivery_jobs::DeliveryJobRepo;
-use netroll_adapters::pg::discovery::DiscoveryRepo;
-use netroll_adapters::pg::email_changes::{ConfirmEmailChangeOutcome, EmailChangeRepo};
-use netroll_adapters::pg::favorites::FavoritesRepo;
-use netroll_adapters::pg::health::HealthRepo;
-use netroll_adapters::pg::magic_links::MagicLinkRepo;
-use netroll_adapters::pg::net_definitions::NetDefinitionRepo;
-use netroll_adapters::pg::net_session_roles::NetSessionRoleRepo;
-use netroll_adapters::pg::net_sessions::NetSessionRepo;
-use netroll_adapters::pg::qrz_credentials::QrzCredentialRepo;
-use netroll_adapters::pg::roster_memory::RosterMemoryRepo;
-use netroll_adapters::pg::schedules::ScheduleRepo;
-use netroll_adapters::pg::session_events::SessionEventLog;
-use netroll_adapters::pg::sessions::SessionRepo;
-use netroll_domain::audit::AuditAction;
+use netroll_domain::audit::{AuditAction, AuditSubject, audit_entry};
 use netroll_domain::auth::{
     ConsumptionOutcome, EmailControlProof, MAGIC_LINK_TTL_MILLIS, MagicLinkVerdict,
     SESSION_ABSOLUTE_MILLIS, email_change_verdict, magic_link_verdict, normalize_email,
     on_magic_link_consumed,
 };
+use netroll_domain::avatar::{is_owned_avatar_path, is_stored_avatar_path};
 use netroll_domain::bot_mitigation::BotVerdict;
 use netroll_domain::callsign::parse_callsign;
 use netroll_domain::consent::{
     CURRENT_TERMS_VERSION, ConsentVerdict, consent_verdict, record_consent,
 };
 use netroll_domain::deletion::{DELETION_GRACE_MILLIS, DeletionVerdict, deletion_verdict};
-use netroll_domain::egress::Egress;
 use netroll_domain::model::account::{Account, ProfileFields};
-use netroll_domain::ports::{AvatarStore, Clock, CredentialCipher, LookupProvider, Mailer};
+use netroll_domain::ports::identity::{ConfirmEmailChangeOutcome, SetCallsignOutcome};
+use netroll_domain::ports::storage::{StorageError, StorageFault};
 use netroll_domain::profile::{
     ProfileError, describe_illegal_character, gravatar_url, parse_avatar_url, parse_display_name,
     parse_grid, parse_location,
 };
 use netroll_domain::qrz::{CipherError, QrzCredentials, parse_qrz_password, parse_qrz_username};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::clock::SystemClock;
-use crate::lookup::{LookupCache, LookupService};
 use crate::middleware::consent::ConsentedAccount;
 use crate::middleware::session::{CurrentAccount, require_session};
+use crate::state::{AppState, DeliveryState, IdentityState, LookupState, NetsState, RuntimeState};
+pub(crate) use extract::{AppQuery, AppStrictQuery, LenientQuery, QueryKeyPolicy, StrictQuery};
 use problem::ApiError;
-use rate_limit::{
-    AbuseReportRateLimiter, EmailChangeRateLimiter, EmailRateLimiter, FavoriteRateLimiter,
-    FavoritesReadRateLimiter, LookupRateLimiter, MagicLinkAggregateLimiter, NetCreationRateLimiter,
-    SelfCheckInRateLimiter,
-};
 
 /// Name of the session cookie; the `__Host-` prefix pins Secure + Path=/ +
 /// no Domain in the browser itself.
 pub(crate) const SESSION_COOKIE: &str = "__Host-netroll-session";
 
-/// Shared handler dependencies, cheap to clone per request.
-#[derive(Clone)]
-pub struct AppState {
-    /// Accounts + auth methods storage.
-    pub accounts: AccountRepo,
-    /// Magic-link token storage.
-    pub magic_links: MagicLinkRepo,
-    /// Email-change confirmation token storage.
-    pub email_changes: EmailChangeRepo,
-    /// Session storage.
-    pub sessions: SessionRepo,
-    /// Versioned consent storage.
-    pub consents: ConsentRepo,
-    /// Net-definition storage.
-    pub net_definitions: NetDefinitionRepo,
-    /// Net schedule + planned-occurrence storage.
-    pub schedules: ScheduleRepo,
-    /// Per-net delivery-config storage: email/webhook targets and the HMAC secret.
-    pub delivery_configs: DeliveryConfigRepo,
-    /// Durable on-close delivery legs: the debt `close()` records in its own
-    /// transaction and the sweeper pays off.
-    pub delivery_jobs: DeliveryJobRepo,
-    /// Public discovery read model.
-    pub discovery: DiscoveryRepo,
-    /// Per-account favorites storage — the "My Nets" bookmark list.
-    pub favorites: FavoritesRepo,
-    /// The database half of `GET /healthz`.
-    pub health: HealthRepo,
-    /// Net-session snapshot/projection storage.
-    pub net_sessions: NetSessionRepo,
-    /// Per-net session role-grant storage: the object-level authorization seam.
-    pub net_session_roles: NetSessionRoleRepo,
-    /// Append-only session event log.
-    pub session_events: SessionEventLog,
-    /// Per-account QRZ credential storage: opaque sealed bytes only, so the
-    /// plaintext never reaches this repo.
-    pub qrz_credentials: QrzCredentialRepo,
-    /// Public abuse-report storage: the queue an admin actions.
-    pub abuse_reports: AbuseReportRepo,
-    /// Bounded object search behind the admin dashboard.
-    pub admin_search: AdminSearchRepo,
-    /// Append-only audit log: actor, action, target and timestamp, PII- and
-    /// secret-free.
-    pub audit_log: AuditLogRepo,
-    /// Per-net-definition roster-memory projection: the prefill read model the
-    /// check-in hot path looks up on callsign blur.
-    pub roster_memory: RosterMemoryRepo,
-    /// Outbound mail port.
-    pub mailer: Arc<dyn Mailer + Send + Sync>,
-    /// SSRF-safe outbound HTTP client. It re-resolves and re-pins the target IP
-    /// AT DELIVERY TIME, which is the real SSRF control; the config-time
-    /// `validate_egress_url` is necessary but not sufficient. A trait object so
-    /// tests can supply a capturing fake.
-    pub egress: Arc<dyn Egress + Send + Sync>,
-    /// Envelope-encryption cipher for QRZ credentials, built once from the
-    /// config-resolved KEK. The default is fail-closed: with no KEK every
-    /// `seal`/`open` returns `KekUnavailable`, so an instance still boots and
-    /// serves every non-QRZ route while the QRZ endpoints answer 503.
-    pub credential_cipher: Arc<dyn CredentialCipher + Send + Sync>,
-    /// Bounds concurrent in-flight on-close deliveries. Built ONCE here and
-    /// threaded into every [`crate::delivery::DeliveryService`] this state hands
-    /// out, so the bound is process-wide rather than reset per instance.
-    pub delivery_concurrency: Arc<tokio::sync::Semaphore>,
-    /// Injected time source.
-    pub clock: Arc<dyn Clock + Send + Sync>,
-    /// Base URL emailed links point at (no trailing slash).
-    pub public_base_url: String,
-    /// Per-email magic-link limiter.
-    pub email_limiter: Arc<EmailRateLimiter>,
-    /// Per-account email-change limiter: bounds how much of the shared
-    /// instance-wide send budget ONE account can spend by rotating `new_email`
-    /// targets. Checked before the per-address and instance-wide checks.
-    pub email_change_limiter: Arc<EmailChangeRateLimiter>,
-    /// Instance-wide magic-link send cap. It bounds TOTAL outbound mail, which
-    /// the per-address `email_limiter` structurally cannot: that budget is
-    /// independent per address, so a harvested address list drives unbounded
-    /// mail through the relay. Both are in force, per-address first. A denial
-    /// here is a silent uniform 202, never a 429.
-    ///
-    /// Despite the name, not magic-link-exclusive: `request_email_change` draws
-    /// the same bucket, so the bound covers both endpoints.
-    pub magic_link_aggregate_limiter: Arc<MagicLinkAggregateLimiter>,
-    /// SECOND-TIER budget, drawn on only once `magic_link_aggregate_limiter` is
-    /// exhausted. It keeps returning users signing in under a saturating
-    /// campaign while leaving TOTAL mail bounded by general + reserve, which an
-    /// unbounded exemption would not.
-    ///
-    /// Who may fall back differs per caller: `create_magic_link` requires the
-    /// address to be in `known_addresses`; `request_email_change` requires only
-    /// an authenticated caller, because the address it mails is not one the
-    /// caller has proven control of and gating on the target's membership would
-    /// leak the target's account status.
-    pub magic_link_reserve_limiter: Arc<MagicLinkAggregateLimiter>,
-    /// Addresses that recently completed a sign-in here: on the anonymous
-    /// magic-link path, the only ones allowed to fall back to the reserve once
-    /// the general pool is spent. Written ONLY by `create_session`, after a
-    /// consumed link has proven control of the address and every refusal has
-    /// cleared, so an attacker can neither seed nor read it. Never an
-    /// account-existence check.
-    pub known_addresses: Arc<crate::known_addresses::KnownAddresses>,
-    /// Per-account favorite-write limiter.
-    pub favorite_limiter: Arc<FavoriteRateLimiter>,
-    /// Per-account favorites-read limiter: a SEPARATE bucket from
-    /// `favorite_limiter`, so a read never spends the write budget.
-    pub favorites_read_limiter: Arc<FavoritesReadRateLimiter>,
-    /// Participant self-check-in write limiter. Account-keyed, NOT IP-keyed, so
-    /// NAT'd participants keep independent buckets; the staff `LogCheckIn` path
-    /// is UNGOVERNED.
-    pub self_check_in_limiter: Arc<SelfCheckInRateLimiter>,
-    /// Per-account callbook-lookup limiter, so a scripted flood cannot hammer
-    /// the upstream providers or the shared egress client. Over-threshold
-    /// degrades to no lookup, never a 429.
-    pub lookup_limiter: Arc<LookupRateLimiter>,
-    /// Per-account net-creation limiter; a denial is a 429 + `Retry-After`.
-    pub net_creation_limiter: Arc<NetCreationRateLimiter>,
-    /// Abuse-report submission limiter. IP-keyed, because the reporter may have
-    /// no account; a denial is a 429 + `Retry-After`.
-    pub abuse_report_limiter: Arc<AbuseReportRateLimiter>,
-    /// Boot-resolved platform-admin email allowlist. Empty means no admins and
-    /// an unreachable admin surface, the safe default. A SEPARATE authorization
-    /// axis from the per-net `authz::Role` hierarchy.
-    pub admin_allowlist: Arc<Vec<String>>,
-    /// Boot-resolved cap on active (non-archived) nets one account may own
-    /// (`MAX_NETS_PER_USER`, default 7).
-    pub max_nets_per_user: usize,
-    /// Boot-resolved cap on owners per net (`MAX_OWNERS_PER_NET`, default 5).
-    pub max_owners_per_net: usize,
-    /// The honeypot and timing gate on signup and net creation. Disabled, a
-    /// no-op that admits everything, unless `BOT_MITIGATION_SECRET` is set.
-    pub bot_mitigation: Arc<crate::bot_mitigation::BotMitigation>,
-    /// In-process TTL cache for callbook lookups, shared process-wide so a
-    /// repeat lookup of the same callsign costs no second upstream call.
-    pub lookup_cache: Arc<LookupCache>,
-    /// Persisted QRZ callbook-lookup adapter, built ONCE so its session-key
-    /// cache survives across [`Self::lookup_service`] calls. Rebuilding it per
-    /// call forces a fresh QRZ login on every lookup.
-    pub qrz_lookup_provider: Arc<dyn LookupProvider + Send + Sync>,
-    /// Persisted hamcall.dev adapter. Stateless, but stored beside
-    /// `qrz_lookup_provider` so both are rebuilt together when the egress is swapped.
-    pub hamcall_lookup_provider: Arc<dyn LookupProvider + Send + Sync>,
-    /// Per-session broadcast fan-out for the live WS transport. Writers
-    /// `publish` strictly post-commit; WS tasks `subscribe`. The seam a
-    /// multi-process deployment swaps for Valkey.
-    pub hub: Arc<crate::ws::hub::SessionHub>,
-    /// Advisory editing-lease store the detail modal acquires, renews and
-    /// releases over HTTP. In-memory only: never persisted, never on the wire.
-    pub session_locks: Arc<crate::ws::locks::SessionLocks>,
-    /// Heartbeat store fed by the active NCS's WS keepalive Pong and read by the
-    /// presence monitor to detect stalls. Never persisted, never on the wire.
-    pub session_presence: Arc<crate::ws::presence::SessionPresence>,
-    /// WS keepalive-Ping and owner-authorization-recheck cadence. A field rather
-    /// than a `const` so tests can shrink it and prove the periodic
-    /// re-authorization eviction without a real 30-second wait.
-    pub ws_keepalive_interval: std::time::Duration,
-    /// Test-only sink for commit→WS-send propagation samples. `None` in
-    /// production, where the measurement point emits via `tracing`; a
-    /// per-live-send `Option` check is the only production cost.
-    pub ws_latency_sink: Option<Arc<std::sync::Mutex<Vec<std::time::Duration>>>>,
-    /// Blob storage for uploaded avatars. The default is FAIL-CLOSED: an
-    /// instance that never installs a store still boots and serves everything
-    /// else, with avatar upload answering 503 rather than pretending to save.
-    pub avatar_store: Arc<dyn AvatarStore + Send + Sync>,
-    /// Public instance settings served by `GET /api/app-config`. All-unset by
-    /// default, so a self-hoster gets no analytics and no donation link unless
-    /// they opt in. Nothing secret may be added: it ships to every visitor.
-    pub app_config: Arc<crate::config::AppConfig>,
-}
-
-impl AppState {
-    /// Wires the repos over one pool with the system clock.
-    pub fn new(
-        pool: PgPool,
-        mailer: Arc<dyn Mailer + Send + Sync>,
-        public_base_url: String,
-    ) -> Self {
-        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(SystemClock);
-        // Pure construction, no DNS or socket: a failure here is a TLS/runtime
-        // fault that must abort boot.
-        let egress: Arc<dyn Egress + Send + Sync> = Arc::new(
-            SsrfSafeEgress::new().expect("SSRF-safe egress client builds at construction"),
-        );
-        let qrz_lookup_provider: Arc<dyn LookupProvider + Send + Sync> =
-            Arc::new(QrzLookupProvider::new(egress.clone()));
-        let hamcall_lookup_provider: Arc<dyn LookupProvider + Send + Sync> =
-            Arc::new(HamcallLookupProvider::new(egress.clone()));
-        Self {
-            accounts: AccountRepo::new(pool.clone()),
-            magic_links: MagicLinkRepo::new(pool.clone()),
-            email_changes: EmailChangeRepo::new(pool.clone()),
-            sessions: SessionRepo::new(pool.clone()),
-            consents: ConsentRepo::new(pool.clone()),
-            net_definitions: NetDefinitionRepo::new(pool.clone()),
-            schedules: ScheduleRepo::new(pool.clone()),
-            delivery_configs: DeliveryConfigRepo::new(pool.clone()),
-            delivery_jobs: DeliveryJobRepo::new(pool.clone()),
-            discovery: DiscoveryRepo::new(pool.clone()),
-            favorites: FavoritesRepo::new(pool.clone()),
-            health: HealthRepo::new(pool.clone()),
-            net_sessions: NetSessionRepo::new(pool.clone()),
-            net_session_roles: NetSessionRoleRepo::new(pool.clone()),
-            roster_memory: RosterMemoryRepo::new(pool.clone()),
-            session_events: SessionEventLog::new(pool.clone()),
-            qrz_credentials: QrzCredentialRepo::new(pool.clone()),
-            abuse_reports: AbuseReportRepo::new(pool.clone()),
-            admin_search: AdminSearchRepo::new(pool.clone()),
-            audit_log: AuditLogRepo::new(pool),
-            mailer,
-            egress,
-            qrz_lookup_provider,
-            hamcall_lookup_provider,
-            // Fail-closed: with no KEK, seal/open return `KekUnavailable`.
-            credential_cipher: Arc::new(EnvelopeCipher::new(None)),
-            delivery_concurrency: Arc::new(tokio::sync::Semaphore::new(
-                crate::delivery::MAX_CONCURRENT_DELIVERIES,
-            )),
-            lookup_cache: Arc::new(LookupCache::new(clock.clone())),
-            clock,
-            public_base_url,
-            email_limiter: Arc::new(EmailRateLimiter::default()),
-            email_change_limiter: Arc::new(EmailChangeRateLimiter::default()),
-            // Mirrors the config resolver's fallback, so the default has one source.
-            magic_link_aggregate_limiter: Arc::new(MagicLinkAggregateLimiter::default()),
-            // A SEPARATE bucket from the general pool above.
-            magic_link_reserve_limiter: Arc::new(MagicLinkAggregateLimiter::reserve_default()),
-            known_addresses: Arc::new(crate::known_addresses::KnownAddresses::new()),
-            favorite_limiter: Arc::new(FavoriteRateLimiter::default()),
-            favorites_read_limiter: Arc::new(FavoritesReadRateLimiter::default()),
-            self_check_in_limiter: Arc::new(SelfCheckInRateLimiter::default()),
-            lookup_limiter: Arc::new(LookupRateLimiter::default()),
-            net_creation_limiter: Arc::new(NetCreationRateLimiter::default()),
-            abuse_report_limiter: Arc::new(AbuseReportRateLimiter::default()),
-            // No admins configured: the admin surface is unreachable until
-            // `main` installs the allowlist.
-            admin_allowlist: Arc::new(Vec::new()),
-            // Fail-closed: boot, serve, and refuse the one feature whose
-            // dependency is missing.
-            avatar_store: Arc::new(avatar::UnavailableAvatarStore),
-            // All integrations off until `main` installs the resolved settings.
-            app_config: Arc::new(crate::config::AppConfig::default()),
-            // Mirror the config resolver's fallbacks, so each default has one source.
-            max_nets_per_user: crate::config::resolve_max_nets_per_user(None)
-                .expect("None resolves to the default cap"),
-            max_owners_per_net: crate::config::resolve_max_owners_per_net(None)
-                .expect("None resolves to the default cap"),
-            // Disabled: signup and net creation admit everything until a
-            // secret is configured.
-            bot_mitigation: Arc::new(crate::bot_mitigation::BotMitigation::disabled()),
-            hub: Arc::new(crate::ws::hub::SessionHub::new()),
-            session_locks: Arc::new(crate::ws::locks::SessionLocks::new()),
-            session_presence: Arc::new(crate::ws::presence::SessionPresence::new()),
-            ws_keepalive_interval: std::time::Duration::from_secs(30),
-            ws_latency_sink: None,
-        }
-    }
-
-    /// Builds the shared on-close deliverer. Arc clones only. BOTH close paths
-    /// build it from here, so there is one definition and an injected fake
-    /// flows straight through.
-    pub fn delivery_service(&self) -> crate::delivery::DeliveryService {
-        crate::delivery::DeliveryService::new(
-            self.net_sessions.clone(),
-            self.session_events.clone(),
-            self.delivery_configs.clone(),
-            self.delivery_jobs.clone(),
-            self.accounts.clone(),
-            self.mailer.clone(),
-            self.egress.clone(),
-            self.clock.clone(),
-            self.public_base_url.clone(),
-            self.delivery_concurrency.clone(),
-        )
-    }
-
-    /// Builds the callbook [`LookupService`] over the persisted QRZ and hamcall
-    /// adapters, both sharing ONE outbound client, plus the credential store,
-    /// cipher, result cache and rate limiter. Arc clones only: the providers are
-    /// built once and stored, because the QRZ session-key cache must survive
-    /// across calls for session reuse to mean anything.
-    pub fn lookup_service(&self) -> LookupService {
-        LookupService::new(
-            self.qrz_lookup_provider.clone(),
-            self.hamcall_lookup_provider.clone(),
-            self.qrz_credentials.clone(),
-            self.credential_cipher.clone(),
-            self.lookup_cache.clone(),
-            self.lookup_limiter.clone(),
-        )
-    }
-
-    /// Test-only: swaps in a fake `Egress` so the delivery tests observe the
-    /// webhook POST without a real DNS-backed client. Also rebuilds the lookup
-    /// providers over it — otherwise the fake is installed but unused, because
-    /// the persisted providers still hold the original egress.
-    pub fn with_egress_for_tests(mut self, egress: Arc<dyn Egress + Send + Sync>) -> Self {
-        self.qrz_lookup_provider = Arc::new(QrzLookupProvider::new(egress.clone()));
-        self.hamcall_lookup_provider = Arc::new(HamcallLookupProvider::new(egress.clone()));
-        self.egress = egress;
-        self
-    }
-
-    /// Installs the QRZ credential cipher built from the config-resolved KEK. A
-    /// production wiring seam, not only a test one: the KEK comes from config,
-    /// so the cipher is installed after `new` rather than constructed inline.
-    pub fn with_credential_cipher(
-        mut self,
-        cipher: Arc<dyn CredentialCipher + Send + Sync>,
-    ) -> Self {
-        self.credential_cipher = cipher;
-        self
-    }
-
-    /// Installs the boot-resolved resource caps.
-    pub fn with_resource_caps(
-        mut self,
-        max_nets_per_user: usize,
-        max_owners_per_net: usize,
-    ) -> Self {
-        self.max_nets_per_user = max_nets_per_user;
-        self.max_owners_per_net = max_owners_per_net;
-        self
-    }
-
-    /// Installs the boot-resolved instance-wide magic-link send cap. Replaces
-    /// the limiter wholesale, resetting any budget already spent; harmless,
-    /// because this is a boot-time seam.
-    pub fn with_magic_link_aggregate_cap(mut self, sends_per_hour: u32) -> Self {
-        self.magic_link_aggregate_limiter =
-            Arc::new(MagicLinkAggregateLimiter::per_hour(sends_per_hour));
-        self
-    }
-
-    /// Installs the boot-resolved proven-control RESERVE budget. The same
-    /// wholesale-replacement seam as [`AppState::with_magic_link_aggregate_cap`].
-    pub fn with_magic_link_reserve_cap(mut self, sends_per_hour: u32) -> Self {
-        self.magic_link_reserve_limiter =
-            Arc::new(MagicLinkAggregateLimiter::per_hour(sends_per_hour));
-        self
-    }
-
-    /// Installs the bot-mitigation control: enabled when a secret is configured,
-    /// disabled otherwise.
-    pub fn with_bot_mitigation(
-        mut self,
-        bot_mitigation: crate::bot_mitigation::BotMitigation,
-    ) -> Self {
-        self.bot_mitigation = Arc::new(bot_mitigation);
-        self
-    }
-
-    /// Installs the avatar blob store. `main` passes the filesystem store over
-    /// the resolved `AVATAR_DIR`; integration tests pass one over a scratch
-    /// directory. Without this the fail-closed default answers 503.
-    pub fn with_avatar_store(mut self, store: Arc<dyn AvatarStore + Send + Sync>) -> Self {
-        self.avatar_store = store;
-        self
-    }
-
-    /// Installs the boot-resolved public instance settings (Plausible/Ko-fi).
-    /// Everything here ships to every visitor — never put a secret in it.
-    pub fn with_app_config(mut self, app_config: crate::config::AppConfig) -> Self {
-        self.app_config = Arc::new(app_config);
-        self
-    }
-
-    /// Installs the boot-resolved platform-admin email allowlist; empty means
-    /// no admins.
-    pub fn with_admin_allowlist(mut self, admin_allowlist: Vec<String>) -> Self {
-        self.admin_allowlist = Arc::new(admin_allowlist);
-        self
-    }
-
-    /// Test-only override of the WS keepalive cadence, so a test can observe the
-    /// owner-authorization re-check without a real 30-second wait. Not
-    /// `#[cfg(test)]`-gated because integration tests are a separate crate.
-    pub fn with_ws_keepalive_interval_for_tests(mut self, interval: std::time::Duration) -> Self {
-        self.ws_keepalive_interval = interval;
-        self
-    }
-
-    /// Test-only: captures each commit→WS-send propagation sample so a test can
-    /// assert the real-time SLO against the exact server-side latencies.
-    pub fn with_ws_latency_sink_for_tests(
-        mut self,
-        sink: Arc<std::sync::Mutex<Vec<std::time::Duration>>>,
-    ) -> Self {
-        self.ws_latency_sink = Some(sink);
-        self
-    }
-}
-
 /// Builds the `/api` route tree. Magic-link endpoints are public; account and
 /// session-management endpoints sit behind the session middleware.
 ///
-/// NO governors, so `SmartIpKeyExtractor` — which needs a `ConnectInfo` — is
-/// never invoked. This is the router a caller drives without wiring one up.
+/// NO governors, so their key extractor, which 500s when it cannot decide a
+/// client IP, is never invoked. This is the router a caller drives without wiring one up.
 pub fn api_router(state: AppState) -> Router {
     compose_router(auth_routes(), public_read_routes(), state)
 }
@@ -503,11 +75,13 @@ pub fn api_router(state: AppState) -> Router {
 /// [`api_router`] with the IP governors layered: a blunt 10/min/IP limit on the
 /// public auth routes and a more generous one on the public reads. Requires
 /// serving with `into_make_service_with_connect_info::<SocketAddr>()`, or the
-/// peer IP is not extractable.
+/// peer IP is not extractable. Both governors key on the client IP as judged
+/// against the state's `TRUSTED_PROXIES`.
 pub fn api_router_ip_limited(state: AppState) -> Router {
+    let proxies = state.runtime.trusted_proxies.clone();
     compose_router(
-        auth_routes().layer(rate_limit::ip_governor_layer()),
-        public_read_routes().layer(rate_limit::read_ip_governor_layer()),
+        auth_routes().layer(rate_limit::ip_governor_layer(proxies.clone())),
+        public_read_routes().layer(rate_limit::read_ip_governor_layer(proxies)),
         state,
     )
 }
@@ -560,11 +134,11 @@ struct AppConfigBody {
 /// A RUNTIME read rather than build-time constants: the published image is
 /// built once and run by self-hosters who cannot rebuild the SPA, so baking
 /// `VITE_*` values in would make these operator-only settings.
-async fn app_config_handler(State(state): State<AppState>) -> Json<AppConfigBody> {
+async fn app_config_handler(State(runtime): State<RuntimeState>) -> Json<AppConfigBody> {
     Json(AppConfigBody {
-        plausible_domain: state.app_config.plausible_domain.clone(),
-        plausible_script_host: state.app_config.plausible_script_host.clone(),
-        kofi_username: state.app_config.kofi_username.clone(),
+        plausible_domain: runtime.app_config.plausible_domain.clone(),
+        plausible_script_host: runtime.app_config.plausible_script_host.clone(),
+        kofi_username: runtime.app_config.kofi_username.clone(),
     })
 }
 
@@ -583,10 +157,10 @@ struct FormTokenBody {
 /// mitigation is disabled the token is `null`, so the client transparently
 /// sends nothing and the endpoints behave exactly as before. Carries no
 /// user data.
-async fn issue_form_token_handler(State(state): State<AppState>) -> Json<FormTokenBody> {
-    let now = state.clock.now_epoch_millis();
+async fn issue_form_token_handler(State(runtime): State<RuntimeState>) -> Json<FormTokenBody> {
+    let now = runtime.clock.now_epoch_millis();
     Json(FormTokenBody {
-        form_token: state.bot_mitigation.issue_token(now),
+        form_token: runtime.bot_mitigation.issue_token(now),
     })
 }
 
@@ -647,261 +221,14 @@ fn compose_router(
     // preference is what keeps those in the public set instead of falling into
     // `require_session`. The read governor wraps these handlers without
     // re-registering any path, so the routing is undisturbed.
-    public_auth
+    let request_timeout = state.runtime.request_timeout;
+    let routes = public_auth
         .merge(public_read)
         .merge(protected)
         .merge(health::health_routes())
-        .with_state(state)
+        .with_state(state);
+    bounds::with_request_bounds(routes, request_timeout)
 }
-
-/// `axum::Json` whose rejections (malformed body, missing fields, wrong
-/// content type) keep the problem+json contract instead of axum's built-in
-/// plain responses.
-struct AppJson<T>(T);
-
-impl<S, T> FromRequest<S> for AppJson<T>
-where
-    Json<T>: FromRequest<S, Rejection = JsonRejection>,
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(value)) => Ok(Self(value)),
-            Err(rejection) => Err(ApiError::from(rejection)),
-        }
-    }
-}
-
-// The query-key classification, as a compile-time fact.
-
-/// The recorded reason a query type sits on the strict or the lenient side of
-/// the query-key rule.
-///
-/// Implemented for every type an [`AppQuery`] or [`AppStrictQuery`] handler
-/// argument reads, together with exactly one of [`StrictQuery`] or
-/// [`LenientQuery`]. Both extractors bound their [`FromRequestParts`] impls on
-/// the matching marker, so a query type read through either extractor that
-/// carries no classification — or whose extractor disagrees with the one it
-/// carries — does not compile, in any file and in whatever shape the handler
-/// argument is written.
-///
-/// The qualifier is load-bearing and measured, not assumed: a handler that
-/// reads the query string off the `Uri` itself is an unclassified query-reading
-/// route and compiles clean. Nothing here reaches it. What covers it in
-/// practice is `clippy.toml`, which denies the raw axum extractors so the
-/// wrappers are the only path an author takes.
-///
-/// This replaces a text-parsing guard rather than adding to one. Reading Rust
-/// as text has now been defeated four times by a shape its author had not
-/// anticipated — two more here (a call site below an item-level `#[cfg(test)]`,
-/// and a non-destructured argument) on top of two earlier ones — and no shape
-/// can beat the compiler. The text register survives as a tripwire over the
-/// call-site count and over whether `#[serde(deny_unknown_fields)]` agrees
-/// with the extractor, never as the detector of the classification.
-pub(crate) trait QueryKeyPolicy {
-    /// Why this query type sits on the side it does.
-    ///
-    /// Never read at run time. A trait item rather than a doc comment so that
-    /// writing the classification REQUIRES writing the reason: the next author
-    /// should read a rule instead of guessing one.
-    const REASON: &'static str;
-
-    /// Compile-time proof that [`Self::REASON`] is not the empty string.
-    ///
-    /// A defaulted associated const, so no impl has to remember to write it —
-    /// the hole a per-impl `const _` assertion would leave open. It is evaluated
-    /// wherever it is NAMED, and [`assert_reason_recorded`] names it inside both
-    /// extractors, so it covers exactly the classified types a route reads.
-    ///
-    /// Measured: an empty `REASON` on a real query type once compiled with zero
-    /// errors and zero warnings, because the only non-emptiness assertion here
-    /// reached the two probe types alone. Nothing reads `REASON` at run time, so
-    /// without this the trait forced a syntactic act and not a reason.
-    const NON_EMPTY_REASON: () = assert!(
-        !Self::REASON.is_empty(),
-        "a query type's `QueryKeyPolicy::REASON` is empty: the classification was written \
-         without the reason the trait exists to record"
-    );
-}
-
-/// Forces [`QueryKeyPolicy::NON_EMPTY_REASON`] to be evaluated for `T`.
-///
-/// Called from both extractors' `from_request_parts`, which is what makes the
-/// assertion cover every classified type reached through either extractor rather
-/// than only the types that happen to be named in a `const` block. The failure
-/// is a const-evaluation error at the point `T` is monomorphised, i.e. at the
-/// route registration that reads it.
-fn assert_reason_recorded<T: QueryKeyPolicy>() {
-    T::NON_EMPTY_REASON
-}
-
-/// A query type whose routes **refuse** an unrecognised query key with a 400
-/// `application/problem+json` carrying `/errors/validation`.
-///
-/// The refusal itself comes from `#[serde(deny_unknown_fields)]` on the type;
-/// this marker is what makes [`AppStrictQuery`] legal for it, and what makes
-/// [`AppQuery`] illegal.
-///
-/// The failure is hard but the message is poor, and that is measured rather
-/// than assumed. At a route registration the bound is reached through axum's
-/// `Handler`, so rustc reports only an unsatisfied `Handler` bound at the
-/// `.route(…)` line and the `on_unimplemented` note below does NOT surface. It
-/// does surface wherever the bound is named directly. The note is carried
-/// anyway, because the alternative is a hard compile failure with nothing to
-/// read. `#[axum::debug_handler]` would name the failing argument, but it needs
-/// axum's `macros` feature, which this crate does not enable.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is not classified as a STRICT query type, so `AppStrictQuery` cannot read it",
-    label = "unclassified, or classified lenient",
-    note = "a read is FILTERED when a silently-dropped key changes the MEANING of the answer. Implement `QueryKeyPolicy` (with the reason in `REASON`) plus `StrictQuery` for a filtered read or `LenientQuery` for a public/unfiltered one, and give the type `#[serde(deny_unknown_fields)]` iff it is strict"
-)]
-pub(crate) trait StrictQuery: QueryKeyPolicy {}
-
-/// A query type whose routes **ignore** an unrecognised query key, answering as
-/// they would with the key absent.
-///
-/// This marker makes [`AppQuery`] legal for the type and [`AppStrictQuery`]
-/// illegal. It also closes the [`admin::PageQuery`]-reuse hazard: `PageQuery` is
-/// `pub(super)` with a doc comment inviting reuse and is [`StrictQuery`], so a
-/// genuinely unfiltered paged read reusing it cannot quietly inherit a
-/// strictness nobody chose — `AppQuery<PageQuery>` fails to compile.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is not classified as a LENIENT query type, so `AppQuery` cannot read it",
-    label = "unclassified, or classified strict",
-    note = "a read is FILTERED when a silently-dropped key changes the MEANING of the answer. Implement `QueryKeyPolicy` (with the reason in `REASON`) plus `LenientQuery` for a public/unfiltered read or `StrictQuery` for a filtered one, and give the type `#[serde(deny_unknown_fields)]` iff it is strict"
-)]
-pub(crate) trait LenientQuery: QueryKeyPolicy {}
-
-/// `axum::Query` whose rejections (a non-numeric `?limit=abc`, a repeated
-/// single-valued key, a wrong-typed value) keep the problem+json contract
-/// instead of axum's built-in plain-text responses.
-///
-/// Deliberately [`FromRequestParts`] and NOT [`FromRequest`] like [`AppJson`]:
-/// a query string is read off the URI, so this extractor must not consume the
-/// request body. A `FromRequest` version would compile against today's handlers
-/// — every query-reading route is a body-less GET — and then break the first
-/// time one of them grows a body, because a body-consuming extractor has to be
-/// the last handler argument and excludes every sibling.
-///
-/// `pub(crate)` rather than private, unlike [`AppJson`], because
-/// [`crate::ws`]'s two upgrade handlers also read `?since=` and are not
-/// descendants of this module.
-pub(crate) struct AppQuery<T>(pub(crate) T);
-
-#[expect(clippy::disallowed_types)]
-impl<S, T> FromRequestParts<S> for AppQuery<T>
-where
-    T: LenientQuery,
-    Query<T>: FromRequestParts<S, Rejection = QueryRejection>,
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        assert_reason_recorded::<T>();
-        match Query::<T>::from_request_parts(parts, state).await {
-            Ok(Query(value)) => Ok(Self(value)),
-            Err(rejection) => Err(ApiError::from(rejection)),
-        }
-    }
-}
-
-/// [`AppQuery`] for a FILTERED read: an unrecognised query parameter is refused
-/// rather than silently dropped.
-///
-/// A read is filtered when a silently-dropped key changes the MEANING of the
-/// answer — the audit log, the abuse-report queue, admin search, check-in
-/// history. Public unfiltered reads stay on [`AppQuery`].
-///
-/// The strictness lives in two places on purpose, and this type is the half
-/// visible where the choice is made. `#[serde(deny_unknown_fields)]` on the
-/// struct is what refuses the key; this extractor declares in the handler
-/// signature that the route intends it. Otherwise strictness would be readable
-/// only from a struct definition hundreds of lines away.
-/// `tests/query_key_strictness.rs` reds if the attribute and the extractor
-/// disagree in either direction.
-pub(crate) struct AppStrictQuery<T>(pub(crate) T);
-
-#[expect(clippy::disallowed_types)]
-impl<S, T> FromRequestParts<S> for AppStrictQuery<T>
-where
-    T: StrictQuery,
-    Query<T>: FromRequestParts<S, Rejection = QueryRejection>,
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        assert_reason_recorded::<T>();
-        match Query::<T>::from_request_parts(parts, state).await {
-            Ok(Query(value)) => Ok(Self(value)),
-            Err(rejection) => Err(problem::strict_query_rejection(rejection)),
-        }
-    }
-}
-
-/// Both extractors MUST be [`FromRequestParts`], and whether the compiler
-/// notices a `FromRequest` version depends on how it is written — for one of
-/// them, on nothing more than how handler signatures happen to be ordered. Do
-/// not plan against "the build will catch it".
-///
-/// A naive copy of [`AppJson`]'s shape is unsatisfiable, because `Query`
-/// implements `FromRequest` only through axum's `ViaParts` blanket impl, so it
-/// reds every route registration. A WELL-FORMED `FromRequest` impl compiles,
-/// because a body-consuming extractor is legal, and reds only the registrations
-/// where the extractor is not the last handler argument — so on the day every
-/// query-reading handler happens to take it last, that branch goes silent and
-/// the extractor quietly forbids any sibling body extractor from then on.
-///
-/// This assertion is the detector that does NOT depend on argument order: it
-/// reds at the definition site, naming the trait, whatever the handlers look
-/// like. For [`AppStrictQuery`] it has been measured to be the ONLY one.
-const _: fn() = || {
-    fn assert_from_request_parts<T: FromRequestParts<AppState>>() {}
-    assert_from_request_parts::<AppQuery<LenientProbeQuery>>();
-    assert_from_request_parts::<AppStrictQuery<StrictProbeQuery>>();
-};
-
-/// Stand-in query types for the assertion above, one per side.
-///
-/// A `HashMap<String, String>` cannot stand here: each extractor demands the
-/// matching classification, and a classification for `HashMap` would be a lie.
-/// Every real query type is private to its own module, so the assertion needs
-/// its own pair. Neither probe reaches a route.
-#[derive(Deserialize)]
-struct LenientProbeQuery {}
-
-impl QueryKeyPolicy for LenientProbeQuery {
-    const REASON: &'static str =
-        "not a route: the lenient half of the FromRequestParts assertion above";
-}
-
-impl LenientQuery for LenientProbeQuery {}
-
-/// The strict half of the pair. It carries the attribute for the same reason
-/// every real [`StrictQuery`] does: the marker declares the intent, the
-/// attribute performs it.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictProbeQuery {}
-
-impl QueryKeyPolicy for StrictProbeQuery {
-    const REASON: &'static str =
-        "not a route: the strict half of the FromRequestParts assertion above";
-}
-
-impl StrictQuery for StrictProbeQuery {}
-
-/// The two PROBE types' reasons, specifically: neither probe reaches a route,
-/// so [`QueryKeyPolicy::NON_EMPTY_REASON`] is never monomorphised for them and
-/// this is the only thing that checks them. The general statement lives on
-/// `NON_EMPTY_REASON`, which the extractors name.
-const _: () = {
-    assert!(!LenientProbeQuery::REASON.is_empty());
-    assert!(!StrictProbeQuery::REASON.is_empty());
-};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -987,12 +314,16 @@ struct AccountBody {
 }
 
 /// Builds the wire account view, including consent status.
-async fn account_body(state: &AppState, account: &Account) -> Result<AccountBody, ApiError> {
-    let versions = state.consents.consented_versions(account.id).await?;
+async fn account_body(
+    identity: &IdentityState,
+    lookup: &LookupState,
+    account: &Account,
+) -> Result<AccountBody, ApiError> {
+    let versions = identity.consents.consented_versions(account.id).await?;
     let consent_required =
         consent_verdict(&versions, CURRENT_TERMS_VERSION) == ConsentVerdict::ConsentRequired;
     // Reading existence is not decryption — no KEK needed for this boolean.
-    let qrz_credentials_set = state.qrz_credentials.is_set(account.id).await?;
+    let qrz_credentials_set = lookup.qrz_credentials.is_set(account.id).await?;
     Ok(AccountBody {
         id: account.id,
         email: account.email.clone(),
@@ -1006,7 +337,7 @@ async fn account_body(state: &AppState, account: &Account) -> Result<AccountBody
         avatar_url: account.avatar_url.clone(),
         gravatar_url: gravatar_url(&account.email),
         qrz_credentials_set,
-        is_admin: netroll_domain::admin::is_admin(&account.email, &state.admin_allowlist),
+        is_admin: netroll_domain::admin::is_admin(&account.email, &identity.admin_allowlist),
     })
 }
 
@@ -1027,7 +358,10 @@ fn plausible_email(email: &str) -> bool {
 }
 
 async fn create_magic_link(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(delivery): State<DeliveryState>,
+    State(runtime): State<RuntimeState>,
+    client: client_ip::ClientIp,
     AppJson(body): AppJson<MagicLinkRequest>,
 ) -> Result<StatusCode, ApiError> {
     let email = normalize_email(&body.email);
@@ -1035,12 +369,12 @@ async fn create_magic_link(
         return Err(ApiError::validation("email is not a deliverable address"));
     }
 
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
     // Bot mitigation: a honeypot/timing failure yields the SAME
     // uniform 202 a legitimate request gets — issuing no token, sending no mail —
     // so a bot cannot distinguish rejection from success (and no new enumeration
     // oracle is introduced). A no-op when mitigation is disabled.
-    if state
+    if runtime
         .bot_mitigation
         .verify(body.form_token.as_deref(), body.hp_field.as_deref(), now)
         == BotVerdict::Bot
@@ -1051,7 +385,7 @@ async fn create_magic_link(
     }
 
     // Checked BEFORE any token is issued or mail is sent.
-    if let Err(retry_after_secs) = state.email_limiter.check(&email) {
+    if let Err(retry_after_secs) = identity.email_limiter.check(&email) {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
@@ -1073,25 +407,52 @@ async fn create_magic_link(
     // indistinguishable in the unsaturated case, where `contains` is not
     // consulted at all. A denied `check()` spends nothing, so the fallback
     // cannot be starved by the general pool's refusal.
-    let admitted = state.magic_link_aggregate_limiter.check().is_ok()
-        || (state.known_addresses.contains(&email, now)
-            && state.magic_link_reserve_limiter.check().is_ok());
+    //
+    // One client may spend only its share of the general pool, so one source
+    // cannot use up first-time sign-in for everyone. The share is checked
+    // first: governor cannot peek, so whichever of the two goes first spends a
+    // cell even when the second refuses, and a refused share must not have
+    // spent an instance-wide one. A request the share refuses still reaches the
+    // reserve on the reserve's own terms, and its answer is the same 202.
+    let within_share = identity
+        .magic_link_client_share_limiter
+        .check(&client.share_key())
+        .is_ok();
+    if !within_share {
+        // Static reason only: no address, no client key.
+        tracing::warn!("magic link per-client share spent");
+    }
+    let admitted = (within_share && identity.magic_link_aggregate_limiter.check().is_ok())
+        || (identity.known_addresses.contains(&email, now)
+            && identity.magic_link_reserve_limiter.check().is_ok());
     if !admitted {
         // Drops onto the same silent 202 the bot verdict uses: no token, no
         // mail, and nothing in the response to tell an attacker the cap fired
         // (a `Retry-After` here would itself be the announcement). Static
-        // reason only — no address, no count.
-        tracing::warn!("magic link aggregate send cap reached");
+        // reason only — no address, no count. A share refusal has its own
+        // line above and never drew on the cap, so it does not also claim the
+        // cap was reached.
+        if within_share {
+            tracing::warn!("magic link aggregate send cap reached");
+        }
         return Ok(StatusCode::ACCEPTED);
     }
 
     let token = tokens::generate();
-    state
+    identity
         .magic_links
         .issue(&email, token.hash, now + MAGIC_LINK_TTL_MILLIS)
         .await?;
-    let link = format!("{}/auth/verify?token={}", state.public_base_url, token.wire);
-    if state.mailer.send_magic_link(&email, &link).await.is_err() {
+    let link = format!(
+        "{}/auth/verify?token={}",
+        runtime.public_base_url, token.wire
+    );
+    if delivery
+        .mailer
+        .send_magic_link(&email, &link)
+        .await
+        .is_err()
+    {
         // Delivery failure keeps the uniform 202: a 5xx here would let a
         // relay's RCPT-time rejections probe which addresses exist. Static
         // message only — SMTP error text can echo the recipient.
@@ -1106,15 +467,18 @@ async fn create_magic_link(
 }
 
 async fn create_session(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(nets): State<NetsState>,
+    State(lookup): State<LookupState>,
+    State(runtime): State<RuntimeState>,
     AppJson(body): AppJson<SessionRequest>,
 ) -> Result<Response, ApiError> {
     let Some(hash) = tokens::decode_to_hash(&body.token) else {
         return Err(ApiError::MagicLinkInvalid);
     };
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
 
-    let found = state.magic_links.find(hash).await?;
+    let found = identity.magic_links.find(hash).await?;
     match magic_link_verdict(found.as_ref(), now) {
         MagicLinkVerdict::Valid => {}
         MagicLinkVerdict::Expired => return Err(ApiError::MagicLinkExpired),
@@ -1124,10 +488,10 @@ async fn create_session(
 
     // One atomic UPDATE enforces single-use, judged against the same `now`
     // as the verdict above — the database clock never decides expiry.
-    let Some(email) = state.magic_links.consume(hash, now).await? else {
+    let Some(email) = identity.magic_links.consume(hash, now).await? else {
         // A miss after a Valid verdict means another request won the race;
         // re-judge from storage so the refusal states the truthful reason.
-        let lost = state.magic_links.find(hash).await?;
+        let lost = identity.magic_links.find(hash).await?;
         return Err(match magic_link_verdict(lost.as_ref(), now) {
             MagicLinkVerdict::Expired => ApiError::MagicLinkExpired,
             MagicLinkVerdict::Invalid => ApiError::MagicLinkInvalid,
@@ -1138,7 +502,7 @@ async fn create_session(
     // The consumed link is the proof of email control: the domain
     // decision is gated on that proof, never an email-string match.
     let proof = EmailControlProof { email };
-    let existing = state.accounts.find_by_email(&proof.email).await?;
+    let existing = identity.accounts.find_by_email(&proof.email).await?;
     // Finalize-on-access: a soft-deleted account whose
     // grace window has elapsed but that the background sweep hasn't reached
     // is hard-deleted here and treated as absent, so `on_magic_link_consumed`
@@ -1158,18 +522,17 @@ async fn create_session(
             // EXISTING account below, never as freshly absent, so the
             // `disabled_at` check further down refuses it distinctly instead of
             // this login resurrecting it under the "create a fresh account" branch.
-            // `_erasing` reports the row's avatar_url so the uploaded file is
-            // deleted with it — blob storage has no cascade (see
+            // Once the row is gone, every file named for its id goes with it,
+            // whatever the row last named — blob storage has no cascade (see
             // `avatar_cleanup`).
-            let erased = state.accounts.finalize_account_erasing(account.id).await?;
-            if let Some(avatar_url) = erased.as_ref() {
-                crate::avatar_cleanup::delete_stored_avatar(
-                    state.avatar_store.as_ref(),
-                    avatar_url.as_deref(),
+            let finalized = identity.accounts.finalize_account(account.id).await?;
+            if finalized {
+                crate::avatar_cleanup::delete_owned_avatars(
+                    runtime.avatar_store.as_ref(),
+                    account.id,
                 )
                 .await;
             }
-            let finalized = erased.is_some();
             if !finalized {
                 Some(account)
             } else {
@@ -1184,7 +547,7 @@ async fn create_session(
                 // so failing the whole login over best-effort archival housekeeping
                 // would strand the user with a burned token and no session for no
                 // corrective benefit — the next tick reconciles regardless.
-                if let Err(_err) = state.net_definitions.archive_ownerless(now).await {
+                if let Err(_err) = nets.net_definitions.archive_ownerless(now).await {
                     tracing::error!(
                         "ownerless-net archive-on-access sweep failed; the periodic finalizer tick will reconcile"
                     );
@@ -1211,18 +574,18 @@ async fn create_session(
     }
     let account = match on_magic_link_consumed(&proof, existing.as_ref()) {
         ConsumptionOutcome::CreateAccountVerifyAndAttach { email } => {
-            state
+            identity
                 .accounts
                 .create_verified_and_attach(&email, now)
                 .await?
         }
         ConsumptionOutcome::VerifyAndAttach { account_id } => {
-            state.accounts.verify_and_attach(account_id, now).await?;
-            state
+            identity.accounts.verify_and_attach(account_id, now).await?;
+            identity
                 .accounts
                 .find_by_id(account_id)
                 .await?
-                .ok_or(sqlx::Error::RowNotFound)?
+                .ok_or(StorageError::from(StorageFault::NotFound))?
         }
     };
 
@@ -1248,31 +611,34 @@ async fn create_session(
     // consequence — control was proven and neither disabled check tripped. A pure
     // in-memory side effect: it cannot fail, and it changes no status, no error
     // path, and no verdict handling above or below.
-    state.known_addresses.remember(&proof.email, now);
+    identity.known_addresses.remember(&proof.email, now);
 
     // Built before the session is inserted: if this lookup fails, the
     // request must fail with no session row ever created — never an
     // orphaned session the client has no cookie to prove.
-    let body = account_body(&state, &account).await?;
+    let body = account_body(&identity, &lookup, &account).await?;
 
     let session = tokens::generate();
-    state
-        .sessions
-        .insert(account.id, session.hash, now, now + SESSION_ABSOLUTE_MILLIS)
-        .await?;
-    tracing::info!(account_id = %account.id, "session established");
     // No target id (the session is the actor's own) and no email or token in
-    // the row. Post-commit swallow-and-log: a failed append must never fail an
-    // already-minted session.
-    audit::append_audit(
-        &state,
+    // the row. Written in the session insert's transaction: a failed append
+    // mints no session, and the consumed link cannot be redeemed again.
+    let audit = audit_entry(
         account.id,
         AuditAction::SignedIn.as_str(),
-        audit::AuditSubject::target("session", None),
+        AuditSubject::target("session", None),
         None,
-        now,
-    )
-    .await;
+    );
+    identity
+        .sessions
+        .insert_audited(
+            account.id,
+            session.hash,
+            now,
+            now + SESSION_ABSOLUTE_MILLIS,
+            Some(audit),
+        )
+        .await?;
+    tracing::info!(account_id = %account.id, "session established");
 
     let mut response = (StatusCode::CREATED, Json(body)).into_response();
     response.headers_mut().insert(
@@ -1285,15 +651,16 @@ async fn create_session(
 }
 
 async fn get_me(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(lookup): State<LookupState>,
     Extension(current): Extension<CurrentAccount>,
 ) -> Result<Json<AccountBody>, ApiError> {
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
-    Ok(Json(account_body(&state, &account).await?))
+    Ok(Json(account_body(&identity, &lookup, &account).await?))
 }
 
 /// `DELETE /api/accounts/me` — soft-deletes the signed-in account into the
@@ -1309,35 +676,35 @@ async fn get_me(
 /// both auth checks pass before either revoke commits. Only `Deleted` appends
 /// the audit row, so a racing repeat never mints a second one.
 async fn delete_account(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(runtime): State<RuntimeState>,
     Extension(current): Extension<CurrentAccount>,
 ) -> Result<Response, ApiError> {
-    let now = state.clock.now_epoch_millis();
-    let outcome = match state.accounts.soft_delete(current.account_id, now).await {
-        Ok(outcome) => outcome,
+    let now = runtime.clock.now_epoch_millis();
+    // The repo writes the row ONLY on `Deleted`: a concurrent racing repeat
+    // landing `AlreadyPending` recorded the SAME decision a moment earlier and
+    // must not mint a second row for it. The later timer-driven hard delete is
+    // a mechanical consequence of this decision and has no acting account, so
+    // it is not separately audited.
+    let audit = audit_entry(
+        current.account_id,
+        AuditAction::AccountSelfDeleted.as_str(),
+        AuditSubject::target("account", Some(current.account_id)),
+        None,
+    );
+    match identity
+        .accounts
+        .soft_delete_audited(current.account_id, now, Some(audit))
+        .await
+    {
+        Ok(_outcome) => {}
         // The account vanished mid-request — the `get_me`/`set_callsign`
         // "account no longer exists ⇒ 401" convention.
-        Err(sqlx::Error::RowNotFound) => return Err(ApiError::Unauthenticated),
+        Err(err) if err.is_not_found() => return Err(ApiError::Unauthenticated),
         Err(err) => return Err(err.into()),
     };
     // Account id ONLY — never the email.
     tracing::info!(account_id = %current.account_id, "account deletion requested");
-    // Audited ONLY on `Deleted`: a concurrent racing repeat landing
-    // `AlreadyPending` recorded the SAME decision a moment earlier and must not
-    // mint a second row for it. The later timer-driven hard delete is a
-    // mechanical consequence of this decision and has no acting account, so it
-    // is not separately audited.
-    if outcome == SoftDeleteOutcome::Deleted {
-        audit::append_audit(
-            &state,
-            current.account_id,
-            AuditAction::AccountSelfDeleted.as_str(),
-            audit::AuditSubject::target("account", Some(current.account_id)),
-            None,
-            now,
-        )
-        .await;
-    }
 
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(
@@ -1350,11 +717,13 @@ async fn delete_account(
 }
 
 async fn set_callsign(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(lookup): State<LookupState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     AppJson(body): AppJson<CallsignRequest>,
 ) -> Result<Json<AccountBody>, ApiError> {
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
@@ -1369,8 +738,8 @@ async fn set_callsign(
     let parsed =
         parse_callsign(&body.callsign).map_err(|e| ApiError::CallsignInvalid(e.to_string()))?;
 
-    let now = state.clock.now_epoch_millis();
-    match state
+    let now = runtime.clock.now_epoch_millis();
+    match identity
         .accounts
         .set_callsign(account.id, parsed.as_str(), now)
         .await?
@@ -1382,12 +751,12 @@ async fn set_callsign(
 
     // A callsign is public radio data, so it is safe in a log line; the email
     // is the sensitive field, never this one.
-    let updated = state
+    let updated = identity
         .accounts
         .find_by_id(account.id)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
-    Ok(Json(account_body(&state, &updated).await?))
+    Ok(Json(account_body(&identity, &lookup, &updated).await?))
 }
 
 /// Whole-request validation copy for a free-text field guarded by
@@ -1396,7 +765,7 @@ async fn set_callsign(
 /// Shared by the profile PUT and by every roster-entry field guarded by those
 /// parsers — name, location, note and signal report — because both surfaces
 /// render the `detail` in a SECTION-level alert covering several fields at once
-/// (`ProfilePage.tsx:932-937`, `LiveSessionPage.tsx:491`) — so the sentence has
+/// (`DisplayLocationSection.tsx`, `LiveSessionPage.tsx:491`) — so the sentence has
 /// to name the field itself; the reader has no highlighted input to look at.
 ///
 /// Every caller MUST go through this (or another composer). `ProfileError`'s own
@@ -1421,6 +790,9 @@ pub(crate) fn profile_field_message(field: &str, error: ProfileError) -> String 
         ProfileError::WhitespaceInUrl => {
             format!("The {field} contains a space — remove it and try again.")
         }
+        ProfileError::AvatarNotOwned => format!(
+            "The {field} points at an uploaded image that is not yours — upload your own or clear it."
+        ),
     }
 }
 
@@ -1450,11 +822,13 @@ fn parse_profile_field<E>(
 /// gravatar.com. Only the user's own profile page renders it today; putting
 /// other people's avatars on a public page must re-confront the leak.
 async fn update_profile(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(lookup): State<LookupState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     AppJson(body): AppJson<ProfileRequest>,
 ) -> Result<Json<AccountBody>, ApiError> {
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
@@ -1470,6 +844,19 @@ async fn update_profile(
     .map_err(|e| ApiError::GridInvalid(e.to_string()))?;
     let avatar_url = parse_profile_field(body.avatar_url.as_deref(), parse_avatar_url)
         .map_err(|e| ApiError::validation(profile_field_message("avatar URL", e)))?;
+    // Judged on the parsed (trimmed) value, the one that would be stored. A
+    // stored path names a file, and removal and a replacing upload delete
+    // what the row names, so accepting another account's path would hand this
+    // account a way to delete that account's photo.
+    if let Some(path) = avatar_url.as_deref()
+        && is_stored_avatar_path(path)
+        && !is_owned_avatar_path(path, account.id)
+    {
+        return Err(ApiError::validation(profile_field_message(
+            "avatar URL",
+            ProfileError::AvatarNotOwned,
+        )));
+    }
 
     let fields = ProfileFields {
         display_name,
@@ -1477,8 +864,8 @@ async fn update_profile(
         grid,
         avatar_url,
     };
-    let now = state.clock.now_epoch_millis();
-    state
+    let now = runtime.clock.now_epoch_millis();
+    identity
         .accounts
         .update_profile(account.id, &fields, now)
         .await?;
@@ -1486,12 +873,12 @@ async fn update_profile(
     // callsign's public radio data, and a display name adds nothing here.
     tracing::info!(account_id = %account.id, "profile updated");
 
-    let updated = state
+    let updated = identity
         .accounts
         .find_by_id(account.id)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
-    Ok(Json(account_body(&state, &updated).await?))
+    Ok(Json(account_body(&identity, &lookup, &updated).await?))
 }
 
 #[derive(Deserialize)]
@@ -1514,7 +901,7 @@ struct QrzCredentialsRequest {
 /// Consent-gated via `ConsentedAccount` — a credential write is a gated action,
 /// the `set_callsign`/`update_profile` posture.
 async fn set_qrz_credentials(
-    State(state): State<AppState>,
+    State(lookup): State<LookupState>,
     ConsentedAccount(current): ConsentedAccount,
     AppJson(body): AppJson<QrzCredentialsRequest>,
 ) -> Result<StatusCode, ApiError> {
@@ -1527,7 +914,7 @@ async fn set_qrz_credentials(
         .map_err(|e| ApiError::QrzCredentialsInvalid(format!("QRZ password: {e}")))?;
     let creds = QrzCredentials { username, password };
 
-    let sealed = state
+    let sealed = lookup
         .credential_cipher
         .seal(current.account_id, &creds)
         .map_err(|e| match e {
@@ -1539,7 +926,7 @@ async fn set_qrz_credentials(
                 ApiError::Internal("sealing QRZ credentials failed")
             }
         })?;
-    state
+    lookup
         .qrz_credentials
         .set(current.account_id, &sealed)
         .await?;
@@ -1552,10 +939,10 @@ async fn set_qrz_credentials(
 /// credentials. Idempotent: clearing a credential-less
 /// account is a 204 no-op. Needs no KEK (deleting ciphertext is not decryption).
 async fn clear_qrz_credentials(
-    State(state): State<AppState>,
+    State(lookup): State<LookupState>,
     ConsentedAccount(current): ConsentedAccount,
 ) -> Result<StatusCode, ApiError> {
-    state.qrz_credentials.delete(current.account_id).await?;
+    lookup.qrz_credentials.delete(current.account_id).await?;
     tracing::info!(account_id = %current.account_id, "qrz credentials cleared");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1568,11 +955,13 @@ async fn clear_qrz_credentials(
 /// Consent-gated via `ConsentedAccount` — an identity change is a gated
 /// action (the profile-write posture).
 async fn request_email_change(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(delivery): State<DeliveryState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     AppJson(body): AppJson<EmailChangeRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
@@ -1595,13 +984,13 @@ async fn request_email_change(
     // 429, and placed before the two SHARED checks below so a throttled account
     // spends no per-address or instance-wide cell. Without it one consented
     // account could drain the instance budget by rotating targets.
-    if let Err(retry_after_secs) = state.email_change_limiter.check(&account.id.to_string()) {
+    if let Err(retry_after_secs) = identity.email_change_limiter.check(&account.id.to_string()) {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
     // Checked BEFORE the taken-probe or any mail: the shared per-address
     // limiter caps the authenticated enumeration oracle too (rationale).
-    if let Err(retry_after_secs) = state.email_limiter.check(&new_email) {
+    if let Err(retry_after_secs) = identity.email_limiter.check(&new_email) {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
@@ -1617,26 +1006,42 @@ async fn request_email_change(
     // proven control of, so membership would prove nothing about them. The
     // caller's live, unrevoked session is that proof, checked live rather than
     // through a 30-day set.
-    let admitted = state.magic_link_aggregate_limiter.check().is_ok()
-        || state.magic_link_reserve_limiter.check().is_ok();
+    //
+    // The account's share of the general pool sits in the same position as the
+    // client share on `create_magic_link`, and for the same reason goes before
+    // the general draw. It is its own instance, keyed on the account, so it
+    // never meets a client-address key.
+    let within_share = identity
+        .magic_link_account_share_limiter
+        .check(&account.id.to_string())
+        .is_ok();
+    if !within_share {
+        // Static reason only: no address, no account key.
+        tracing::warn!("email change per-account share spent");
+    }
+    let admitted = (within_share && identity.magic_link_aggregate_limiter.check().is_ok())
+        || identity.magic_link_reserve_limiter.check().is_ok();
     if !admitted {
         // Same silent-success shape `create_magic_link` uses: no token, no mail,
         // and the taken-probe below never runs, so a capped response cannot
         // leak `new_email`'s account status. Static reason only — no
-        // address, no count.
-        tracing::warn!("email change aggregate send cap reached");
+        // address, no count. As there, a share refusal has its own line and
+        // never drew on the cap.
+        if within_share {
+            tracing::warn!("email change aggregate send cap reached");
+        }
         return Ok(StatusCode::ACCEPTED);
     }
 
     // Courteous request-time fast-fail; the `accounts.email` unique
     // constraint is the invariant, re-checked atomically at confirm.
-    if state.accounts.find_by_email(&new_email).await?.is_some() {
+    if identity.accounts.find_by_email(&new_email).await?.is_some() {
         return Err(ApiError::EmailTaken);
     }
 
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
     let token = tokens::generate();
-    state
+    identity
         .email_changes
         .issue(
             account.id,
@@ -1647,9 +1052,9 @@ async fn request_email_change(
         .await?;
     let link = format!(
         "{}/auth/confirm-email-change?token={}",
-        state.public_base_url, token.wire
+        runtime.public_base_url, token.wire
     );
-    if state
+    if delivery
         .mailer
         .send_email_change(&new_email, &link)
         .await
@@ -1674,15 +1079,17 @@ async fn request_email_change(
 /// its link). No cookie is set or cleared: the presented cookie (if any)
 /// points at a now-revoked session, and the middleware's verdict handles it.
 async fn confirm_email_change(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(delivery): State<DeliveryState>,
+    State(runtime): State<RuntimeState>,
     AppJson(body): AppJson<ConfirmEmailChangeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(hash) = tokens::decode_to_hash(&body.token) else {
         return Err(ApiError::EmailChangeInvalid);
     };
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
 
-    let found = state.email_changes.find(hash).await?;
+    let found = identity.email_changes.find(hash).await?;
     match email_change_verdict(found.as_ref(), now) {
         MagicLinkVerdict::Valid => {}
         MagicLinkVerdict::Expired => return Err(ApiError::EmailChangeExpired),
@@ -1690,7 +1097,7 @@ async fn confirm_email_change(
         MagicLinkVerdict::Invalid => return Err(ApiError::EmailChangeInvalid),
     }
 
-    match state.email_changes.confirm(hash, now).await? {
+    match identity.email_changes.confirm(hash, now).await? {
         ConfirmEmailChangeOutcome::Changed {
             account_id,
             old_email,
@@ -1702,7 +1109,7 @@ async fn confirm_email_change(
             // alongside the swap), never a separate pre-confirm query — a
             // sibling pending token for this account could otherwise be
             // confirmed in the gap and make a pre-fetched address stale.
-            if state
+            if delivery
                 .mailer
                 .send_email_change_notice(&old_email, &new_email)
                 .await
@@ -1718,7 +1125,7 @@ async fn confirm_email_change(
         ConfirmEmailChangeOutcome::NotConsumable => {
             // A miss after a Valid verdict means another request won the
             // race; re-judge from storage for the truthful refusal.
-            let lost = state.email_changes.find(hash).await?;
+            let lost = identity.email_changes.find(hash).await?;
             Err(match email_change_verdict(lost.as_ref(), now) {
                 MagicLinkVerdict::Expired => ApiError::EmailChangeExpired,
                 MagicLinkVerdict::Invalid => ApiError::EmailChangeInvalid,
@@ -1731,16 +1138,20 @@ async fn confirm_email_change(
 }
 
 async fn create_consent(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(runtime): State<RuntimeState>,
     Extension(current): Extension<CurrentAccount>,
     AppJson(body): AppJson<ConsentRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
     // Only the version the server currently asks for may be recorded; a
     // stale gate page must not consent the user to superseded terms.
     let record = record_consent(&body.terms_version, CURRENT_TERMS_VERSION, now)
         .map_err(|_| ApiError::ConsentVersionMismatch)?;
-    let inserted = state.consents.record(current.account_id, &record).await?;
+    let inserted = identity
+        .consents
+        .record(current.account_id, &record)
+        .await?;
     if inserted {
         // Account id + version only — no email/PII in fields. Only
         // the real acceptance is logged; a duplicate POST that hit the
@@ -1755,30 +1166,27 @@ async fn create_consent(
 }
 
 async fn delete_current_session(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(runtime): State<RuntimeState>,
     Extension(current): Extension<CurrentAccount>,
 ) -> Result<Response, ApiError> {
     // The audit row needs the injected clock: `sessions.revoke` uses the DB
-    // clock, which must never decide an audit `occurred_at` (NFR — injected
-    // clocks only). This handler did not previously fetch `now`.
-    let now = state.clock.now_epoch_millis();
-    let newly_revoked = state.sessions.revoke(current.token_hash).await?;
+    // clock, which must never decide an audit `occurred_at`.
+    let now = runtime.clock.now_epoch_millis();
+    // No target id, no PII. The repo writes the row ONLY when this request
+    // revoked the session, in the revoke's transaction: a concurrent repeat
+    // must not mint a second row, and a failed append leaves the session live.
+    let audit = audit_entry(
+        current.account_id,
+        AuditAction::SignedOut.as_str(),
+        AuditSubject::target("session", None),
+        None,
+    );
+    identity
+        .sessions
+        .revoke_audited(current.token_hash, now, Some(audit))
+        .await?;
     tracing::info!(account_id = %current.account_id, "session revoked");
-    // Post-commit swallow-and-log; the session is already revoked. No target
-    // id, no PII. Audited ONLY when THIS request revoked the session: a
-    // concurrent repeat, where both pass the not-yet-revoked check before
-    // either commits, must not mint a second row for the same sign-out.
-    if newly_revoked {
-        audit::append_audit(
-            &state,
-            current.account_id,
-            AuditAction::SignedOut.as_str(),
-            audit::AuditSubject::target("session", None),
-            None,
-            now,
-        )
-        .await;
-    }
 
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(

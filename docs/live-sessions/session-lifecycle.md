@@ -3,7 +3,7 @@ title: "Session lifecycle"
 description: "The states a NetRoll session moves through — scheduled, live, paused, closed — what triggers each transition, and why a session is isolated from later edits to its net."
 docType: "concept"
 audience: ["operator", "participant", "contributor"]
-lastVerified: "2026-07-31"
+lastVerified: "2026-12-03"
 ---
 
 # Session lifecycle
@@ -21,7 +21,7 @@ stateDiagram-v2
     scheduled --> live: owner starts session
     live --> paused: NCS heartbeat missed
     paused --> live: control claimed or NCS resumes
-    live --> closed: owner closes
+    live --> closed: owner or NCS closes
     paused --> closed: 15 min with no active NCS
     closed --> [*]
 ```
@@ -38,7 +38,7 @@ never went live, or starting one that is already live, fails.
 | Session | One live run of a net. Snapshots the definition when it starts. |
 | Scheduled | An occurrence exists but nobody has started it. |
 | Live | The session is running. Check-ins and edits are accepted. |
-| Paused | Net control's heartbeat stopped. Roster frozen, writes suspended, surfaced as net-paused. |
+| Paused | Net control's heartbeat stopped. Roster frozen, writes suspended, and every status reads **Paused**. |
 | Closed | The session is over. No further mutations. Summary and exports available. |
 | Event log | The ordered, append-only record of everything that happened in the session. |
 
@@ -70,11 +70,13 @@ idempotent background job that produces the summary the same way a manual close 
 both hold it, and a handoff moves it atomically.
 
 **Pausing is not closing.** A paused session is recoverable — the original NCS can come back, or
-a co-owner or logger can claim control. Only the 15-minute timeout turns an abandoned session
+an owner, NCS or Logger can take control. Only the 15-minute timeout turns an abandoned session
 into a closed one.
 
 **Reading is public at every state.** Live, paused, or closed, a session is readable without an
-account. What changes with state is what may be *written*.
+account. What changes with state is what may be *written*. A page left open on a live session
+changes to the closed view when the session closes, without a reload: the console to its
+summary, the public page to a closed roster with no way to check in.
 
 ## Related tasks
 

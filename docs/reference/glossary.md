@@ -3,7 +3,7 @@ title: "Glossary"
 description: "Definitions of every term NetRoll uses — amateur-radio net vocabulary and the NetRoll-specific meanings of definition, session, occurrence, seq, and source badge."
 docType: "reference"
 audience: ["operator", "participant", "self-hoster", "contributor"]
-lastVerified: "2026-09-14"
+lastVerified: "2026-12-03"
 ---
 
 # Glossary
@@ -20,7 +20,7 @@ Which of several candidate words the code and the docs actually use is fixed on 
 | Term | Definition |
 |------|-----------|
 | ADIF | Amateur Data Interchange Format. The file format logging programs exchange contacts in. NetRoll exports the net from the net-control perspective. |
-| Band | The frequency band a net runs on. Stored as a structured value, used by discovery filters. |
+| Band | The frequency band of one of a net's ways in. Stored as a structured value, used by discovery filters. |
 | Callsign | An operator's assigned identifier. On NetRoll it's self-asserted and unverified against license records. |
 | Check-in | One station's participation in a session. In NetRoll, one roster entry with a full record attached. |
 | CTCSS / DCS | Repeater sub-audible tone systems. Recorded in a net's repeater details. |
@@ -41,19 +41,23 @@ Which of several candidate words the code and the docs actually use is fixed on 
 
 | Term | Definition |
 |------|-----------|
-| Net definition | The reusable description of a net: title, description, band, mode, geography, repeater details, category, type. Versioned — editing increments the version. |
-| Occurrence | One scheduled dated instance of a net, generated from its schedule. Appears in the upcoming list. |
+| Net definition | The reusable description of a net: title, description, geography, category, type, duration, visibility, and its ways in, each with its own band, mode, frequency and repeater details. Versioned — editing increments the version. |
+| Occurrence | One scheduled dated instance of a net, generated from its schedule. Appears in the directory, in the section for when it starts. |
 | Session | One live run of a net. Snapshots the definition when it starts and renders from that snapshot for its whole life. |
 | Snapshot (session) | The definition fields copied into a session at start. Why editing a net never disturbs a net already running. |
 | Snapshot (transport) | The folded state plus latest `seq` sent once on a fresh WebSocket connect. |
-| Discovery | The public landing surface: the active-now hero plus the filterable upcoming list. |
+| Discovery | The public directory of nets: live nets under **On the air**, then upcoming nets by when they start, with filters. |
 | Listed | The default visibility. The net appears in discovery. |
-| Unlisted | The net never appears in discovery. Reachable only through its link token. |
+| Unlisted | The net never appears in discovery. Its page is reachable only through its link token; a live session of it also opens from its live address. |
 | Link token | A non-guessable token in a net's permalink URL. Every net has one, whatever its visibility. Not derived from the net's id. |
 | Favorite | A per-account marker putting a net in "My nets". |
 | Roster | The ordered list of check-ins on a session. |
 | Roster memory | Per-net memory of stations that have checked in before, used to prefill returning stations. |
-| Working station | The station net control is working right now. At most one at a time, shown to everyone as the working cursor. |
+| Working station | The station net control is working right now. At most one at a time: on the console it sits in the now-working strip; on the public page its row carries a coral bar and a wash. |
+| Now-working strip | The band at the top of the net control console holding the working station and the decisions about it: **Heard, next**, **No answer**, **Back**, and its report, staying status, traffic and precedence. |
+| Magic bar | The console's one field under the strip: type a callsign to check a station in, or the name of any action your role allows. See [keyboard](keyboard.md). |
+| Session menu | The **Session** menu in the console header: the same session actions as the magic bar, and the Keyboard shortcuts and Roster announcements settings. |
+| Arranged | The roster is arranged once net control moves a station by hand. The next station then follows that order, with Emergency check-ins still called first. **Reorder by precedence** clears it. |
 | Round | One pass through the roster taking comments and traffic. Repeatable without losing prior notes. |
 | Source badge | Shows how an entry got there: **Staff-entered** or **Self**. |
 | Staying status | Whether a station is staying for comments or is in and out. |
@@ -71,7 +75,7 @@ Which of several candidate words the code and the docs actually use is fixed on 
 | Delta | A single event pushed to connected clients as it's appended. |
 | Optimistic write | The originating client's own pending entry, shown before the server confirms it. Other viewers never see it. |
 | Connection status | `live`, `catching up`, or `out of sync` — always shown as colour, icon, and label together. |
-| Net paused | Not a connection problem. Net control's heartbeat stopped, so the roster is frozen and writes suspended. |
+| Paused | Not a connection problem. Net control's heartbeat stopped, so the roster is frozen and writes suspended. |
 | Port | A trait declared in the pure domain crate. |
 | Adapter | An implementation of a port — Postgres, SMTP, HTTP egress. |
 | Egress client | The single SSRF-guarded outbound HTTP client all external calls go through. |

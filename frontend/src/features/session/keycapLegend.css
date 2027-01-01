@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: RPL-1.5 */
+/* Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE. */
+
+/* The console keys legend is a keyboard aid: a phone has no keyboard to aid,
+   so it hides there (DESIGN components.keycap-hint.console-legend). */
+.console-keys-legend {
+  display: flex;
+}
+
+@media (max-width: 639px) {
+  .console-keys-legend {
+    display: none;
+  }
+}

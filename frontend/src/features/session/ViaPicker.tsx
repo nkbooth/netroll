@@ -13,14 +13,14 @@ import { tokens } from "../../ui/tokens/tokens";
 
 /**
  * The way-in picker — one control, two callers: the
- * quick-add's one-tap per-station override and the detail modal's editor.
+ * magic bar's one-tap per-station override and the detail modal's editor.
  *
  * Extracted with only two call sites, deliberately against the three-strike
  * rule, because both are written in the same story and the two things that must
  * not drift between them are the two this project has already been burned by:
  * WHICH label function names an option (`connectionLabel`, never
  * `describeConnection(...).kindLabel` — that one renders two same-band repeaters
- * identically, which `FrequencyControl` still does), and HOW free text is
+ * identically), and HOW free text is
  * bounded (64 characters, single line, and blank-after-trim is NOT a value).
  * Writing those twice and merging later means shipping the drift first.
  *
@@ -30,13 +30,13 @@ import { tokens } from "../../ui/tokens/tokens";
  * **Its free-text box is a DRAFT OVER the `value` prop, not a copy of it**: the
  * local state starts as `null` meaning "follow the prop", and holds a string
  * only once the operator has typed. So a `value` that changes UNDER the control
- * — the session stamp being set in the toolbar after the quick-add mounted — is
+ * — the session stamp being set in the toolbar after the magic bar mounted — is
  * shown immediately, while text the operator is part-way through typing is never
  * yanked out from under them. Derived, not synced: there is still no effect here
  * writing the prop back into state, which is the bug this shape avoids rather
  * than manages.
  *
- * A caller that needs the draft DISCARDED (the quick-add, after every commit)
+ * A caller that needs the draft DISCARDED (the magic bar, after every commit)
  * remounts the control with a changed `key` rather than reaching in — the React
  * reset-by-key idiom. Before the review of 2026-08-31 that key was the ONLY
  * thing keeping the box in step with the prop, and it only moved on a successful
@@ -157,7 +157,7 @@ const groupStyle: CSSProperties = {
   flexDirection: "column",
   gap: "var(--space-1)",
   // The group wraps within its own container rather than widening the row it
-  // sits in — a net with several connections must not push the quick-add wider
+  // sits in — a net with several connections must not push the magic bar wider
   // than a ~340px phone.
   minWidth: 0,
   maxWidth: "100%",
@@ -172,10 +172,8 @@ const chipRowStyle: CSSProperties = {
 };
 
 const labelStyle: CSSProperties = {
-  fontSize: tokens.typography.labelCaps.fontSize,
+  fontSize: tokens.typography.label.fontSize,
   color: "var(--text-muted)",
-  textTransform: "uppercase",
-  letterSpacing: "0.04em",
 };
 
 const noteStyle: CSSProperties = {
@@ -187,7 +185,7 @@ const freeTextStyle: CSSProperties = {
   padding: "var(--space-1) var(--space-2)",
   background: "var(--surface)",
   color: "var(--text)",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--control-border)",
   borderRadius: "var(--rounded-md)",
   font: "inherit",
   minWidth: 0,
@@ -219,10 +217,10 @@ function chipStyle(selected: boolean): CSSProperties {
     padding: "var(--space-1) var(--space-2)",
     background: selected ? "var(--surface-2)" : "transparent",
     color: selected ? "var(--text)" : "var(--text-muted)",
-    border: `1px solid ${selected ? "var(--accent)" : "var(--border)"}`,
+    border: `1px solid ${selected ? "var(--accent)" : "var(--control-border)"}`,
     borderRadius: "var(--rounded-full)",
     font: "inherit",
-    fontSize: tokens.typography.labelCaps.fontSize,
+    fontSize: tokens.typography.label.fontSize,
     fontWeight: selected ? 700 : 600,
     cursor: "pointer",
   };
@@ -270,11 +268,11 @@ export function sendableVia(
 export interface ViaPickerProps {
   /** Names the group to assistive tech, and heads it on screen. */
   readonly label: string;
-  /** What the "nobody recorded one" option is called — the quick-add and the
+  /** What the "nobody recorded one" option is called — the magic bar and the
    * modal mean subtly different things by it, so neither wording is baked in. */
   readonly unsetLabel: string;
   /** The session's frozen connection set. EVERY entry is offered — not
-   * `FrequencyControl`'s tunable filter, which would leave an EchoLink-only
+   * Change frequency…'s tunable filter, which would leave an EchoLink-only
    * net's operator with no option at all. */
   readonly connections: readonly NetConnection[];
   /** The way in currently in force, or `null` for none. */

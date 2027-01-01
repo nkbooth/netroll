@@ -14,9 +14,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use netroll_adapters::pg::net_definitions::{AddOwnerOutcome, RemoveOwnerOutcome};
 use netroll_domain::admin::{clamp_limit, encode_cursor};
-use netroll_domain::audit::AuditAction;
+use netroll_domain::audit::{AuditAction, AuditSubject, audit_entry};
 use netroll_domain::authz::can_manage_definition;
 use netroll_domain::bot_mitigation::BotVerdict;
 use netroll_domain::callsign::parse_callsign;
@@ -25,7 +24,7 @@ use netroll_domain::net::NetDefinition;
 use netroll_domain::net::connection::{
     MAX_CONNECTIONS, NetConnectionError, NetConnectionSet, RawNetConnection, parse_connection_set,
 };
-use netroll_domain::net::delivery::{RawDeliveryConfig, parse_delivery_config};
+use netroll_domain::net::delivery::{RawDeliveryConfig, parse_delivery_config, refused_recipients};
 use netroll_domain::net::schedule::{
     Frequency, RawSchedule, Schedule, parse_schedule, weekday_token,
 };
@@ -33,15 +32,16 @@ use netroll_domain::net::validation::{
     NetDefinitionFields, RawNetDefinition, changed_fields, parse_net_definition_fields,
 };
 use netroll_domain::net::wire::{NetConnectionWire, wire_connections};
+use netroll_domain::ports::nets::{AddOwnerOutcome, RemoveOwnerOutcome};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::middleware::consent::ConsentedAccount;
-use crate::middleware::session::CurrentAccount;
-
 use super::admin::PageQuery;
 use super::problem::ApiError;
-use super::{AppJson, AppState, AppStrictQuery, rfc3339, tokens};
+use super::{AppJson, AppStrictQuery, rfc3339, tokens};
+use crate::middleware::consent::ConsentedAccount;
+use crate::middleware::session::CurrentAccount;
+use crate::state::{AppState, IdentityState, LiveState, NetsState, RuntimeState};
 
 /// The session-gated net-definition routes, merged into the protected tree
 /// (kebab plural; verbs by HTTP method).
@@ -290,10 +290,10 @@ struct OwnerBody {
 /// Builds the owner-facing body, fetching the owner set with callsigns for
 /// display. One extra query — the owner panel needs the callsigns.
 async fn net_definition_body(
-    state: &AppState,
+    nets: &NetsState,
     def: &NetDefinition,
 ) -> Result<NetDefinitionBody, ApiError> {
-    let owners = state
+    let owners = nets
         .net_definitions
         .owners_with_callsign(def.id)
         .await?
@@ -372,11 +372,13 @@ struct OwnedNetsPageBody {
 /// as a keyset position whatever read issued it — `PageQuery::cursor()` parses,
 /// it does not verify.
 async fn list_owned_definitions(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(live): State<LiveState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     AppStrictQuery(params): AppStrictQuery<PageQuery>,
 ) -> Result<Json<OwnedNetsPageBody>, ApiError> {
-    let page = state
+    let page = nets
         .net_definitions
         .list_owned_page(
             current.account_id,
@@ -384,11 +386,11 @@ async fn list_owned_definitions(
             params.cursor()?,
         )
         .await?;
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
 
-    let mut nets = Vec::with_capacity(page.rows.len());
+    let mut items = Vec::with_capacity(page.rows.len());
     for def in &page.rows {
-        let owners = state
+        let owners = nets
             .net_definitions
             .owners_with_callsign(def.id)
             .await?
@@ -398,25 +400,25 @@ async fn list_owned_definitions(
                 callsign,
             })
             .collect();
-        let live_session_id = state
+        let live_session_id = live
             .net_sessions
             .find_live_session_id_by_definition(def.id)
             .await?;
-        let next_occurrence_at = state
+        let next_occurrence_at = nets
             .schedules
             .upcoming_for_definition(def.id, now)
             .await?
             .into_iter()
             .next()
             .map(|o| rfc3339(o.scheduled_start_at_millis));
-        nets.push(OwnedNetBody {
+        items.push(OwnedNetBody {
             definition: build_net_definition_body(def, owners),
             live_session_id,
             next_occurrence_at,
         });
     }
     Ok(Json(OwnedNetsPageBody {
-        items: nets,
+        items,
         next_cursor: page.next.map(encode_cursor),
     }))
 }
@@ -474,20 +476,22 @@ fn public_net_body(def: &NetDefinition) -> PublicNetBody {
 /// callsign → validate (scalar fields, then connections) → insert. Validation
 /// fails before any row is written — no partial definition.
 async fn create_net_definition(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     AppJson(body): AppJson<CreateNetDefinitionRequest>,
 ) -> Result<Response, ApiError> {
     // Rate-limit at the TOP, before any DB work: a scripted
     // create flood is capped at 429 + `Retry-After`, keyed on the account.
-    if let Err(retry_after_secs) = state
+    if let Err(retry_after_secs) = nets
         .net_creation_limiter
         .check(&current.account_id.to_string())
     {
         return Err(ApiError::RateLimited { retry_after_secs });
     }
 
-    let account = state
+    let account = identity
         .accounts
         .find_by_id(current.account_id)
         .await?
@@ -520,12 +524,12 @@ async fn create_net_definition(
     let raw = identify_connections(connections, None)?;
     let connections = parse_connection_set(raw, None).map_err(connections_refusal)?;
 
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
 
     // A honeypot/timing failure returns the SAME success-shaped 201 a real
     // create yields, but writes NO row. Run AFTER validation, so a malformed
     // submission 400s identically for bot and human, and BEFORE any write.
-    if state
+    if runtime
         .bot_mitigation
         .verify(form_token.as_deref(), honeypot.as_deref(), now)
         == BotVerdict::Bot
@@ -549,11 +553,11 @@ async fn create_net_definition(
     // cap+1 nets is not catastrophic, and no single row exists to lock the
     // account's net count on. The OWNER cap, by contrast, is atomic inside
     // `add_owner`.
-    let owned = state
+    let owned = nets
         .net_definitions
         .count_active_owned_nets(account.id)
         .await?;
-    if !within_cap(owned as usize, state.max_nets_per_user) {
+    if !within_cap(owned as usize, nets.max_nets_per_user) {
         return Err(ApiError::MaxNetsPerUserReached);
     }
 
@@ -561,9 +565,12 @@ async fn create_net_definition(
     // app-layer effect); the adapter stays a pure writer. Never logged
     // (secret-adjacent — the "never log tokens" rule).
     let link_token = tokens::generate_link_token();
-    let def = state
+    // A lifecycle event, audited in the create's own transaction: gives a net
+    // a history an admin can filter to. Ids only — the title is user-authored
+    // text and never enters `audit_log`.
+    let def = nets
         .net_definitions
-        .create(&fields, &connections, account.id, &link_token, now)
+        .create_audited(&fields, &connections, account.id, &link_token, now)
         .await?;
     // Ids only — the definition's geography (grid/state) is PII-ish and its
     // field values are never logged.
@@ -572,18 +579,7 @@ async fn create_net_definition(
         net_definition_id = %def.id,
         "net definition created"
     );
-    // A lifecycle event: gives a net a history an admin can filter to. Ids
-    // only — the title is user-authored text and never enters `audit_log`.
-    super::audit::append_audit(
-        &state,
-        account.id,
-        AuditAction::NetCreated.as_str(),
-        super::audit::AuditSubject::definition(def.id),
-        None,
-        now,
-    )
-    .await;
-    let body = net_definition_body(&state, &def).await?;
+    let body = net_definition_body(&nets, &def).await?;
     Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 
@@ -628,10 +624,10 @@ fn fabricated_definition(
 /// unobservable without its token. It NEVER returns 401/403 (a wrong token is
 /// "not found", not "forbidden") and its body omits owner identities.
 async fn get_net_by_token(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     Path(token): Path<String>,
 ) -> Result<Json<PublicNetBody>, ApiError> {
-    let def = state
+    let def = nets
         .net_definitions
         .find_by_link_token(&token)
         .await?
@@ -642,11 +638,11 @@ async fn get_net_by_token(
 /// Loads a definition and enforces ownership, returning either the definition
 /// or the correct refusal (404 missing, 403 not-owner).
 async fn load_owned(
-    state: &AppState,
+    nets: &NetsState,
     id: Uuid,
     current: CurrentAccount,
 ) -> Result<NetDefinition, ApiError> {
-    let def = state
+    let def = nets
         .net_definitions
         .find_by_id(id)
         .await?
@@ -661,12 +657,12 @@ async fn load_owned(
 /// `GET /api/net-definitions/{id}` — owner-scoped read (the edit form's
 /// loader).
 async fn get_net_definition(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
 ) -> Result<Json<NetDefinitionBody>, ApiError> {
-    let def = load_owned(&state, id, current).await?;
-    Ok(Json(net_definition_body(&state, &def).await?))
+    let def = load_owned(&nets, id, current).await?;
+    Ok(Json(net_definition_body(&nets, &def).await?))
 }
 
 /// `PUT /api/net-definitions/{id}` — owner edit of the SCALAR fields.
@@ -676,24 +672,41 @@ async fn get_net_definition(
 /// and `PUT …/{id}/connections` is where the list is replaced, under its own
 /// compare-and-swap.
 async fn update_net_definition(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
     AppJson(body): AppJson<NetDefinitionRequest>,
 ) -> Result<Json<NetDefinitionBody>, ApiError> {
     // Bound (not discarded) because the audit append below needs the PRE-edit
     // state to tell a real change from a no-op re-save.
-    let existing = load_owned(&state, id, current).await?;
+    let existing = load_owned(&nets, id, current).await?;
 
     body.refuse_connection_keys()?;
     let fields = parse_net_definition_fields(body.into_raw())
         .map_err(|e| ApiError::NetDefinitionInvalid(e.to_string()))?;
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
     let changed = changed_fields(&existing, &fields);
-    let updated = match state.net_definitions.update(id, &fields, now).await {
+    // Only a real edit is an event: this is a full-replace PUT, so an unchanged
+    // re-save would otherwise bury genuine edits in noise (the same
+    // discrimination `DisableOutcome`/`newly_revoked` make). Metadata carries
+    // field NAMES only — a value would put user-authored text in `audit_log`.
+    let audit = (!changed.is_empty()).then(|| {
+        audit_entry(
+            current.account_id,
+            AuditAction::NetUpdated.as_str(),
+            AuditSubject::definition(id),
+            Some(serde_json::json!({ "changedFields": changed })),
+        )
+    });
+    let updated = match nets
+        .net_definitions
+        .update_audited(id, &fields, now, audit)
+        .await
+    {
         Ok(def) => def,
         // Raced to deleted between the ownership load and the write.
-        Err(sqlx::Error::RowNotFound) => return Err(ApiError::NetDefinitionNotFound),
+        Err(err) if err.is_not_found() => return Err(ApiError::NetDefinitionNotFound),
         Err(err) => return Err(err.into()),
     };
     tracing::info!(
@@ -701,22 +714,7 @@ async fn update_net_definition(
         net_definition_id = %id,
         "net definition updated"
     );
-    // Only a real edit is an event: this is a full-replace PUT, so an unchanged
-    // re-save would otherwise bury genuine edits in noise (the same
-    // discrimination `DisableOutcome`/`newly_revoked` make). Metadata carries
-    // field NAMES only — a value would put user-authored text in `audit_log`.
-    if !changed.is_empty() {
-        super::audit::append_audit(
-            &state,
-            current.account_id,
-            AuditAction::NetUpdated.as_str(),
-            super::audit::AuditSubject::definition(id),
-            Some(serde_json::json!({ "changedFields": changed })),
-            now,
-        )
-        .await;
-    }
-    Ok(Json(net_definition_body(&state, &updated).await?))
+    Ok(Json(net_definition_body(&nets, &updated).await?))
 }
 
 /// Inbound connection-list write: the full ordered list plus
@@ -924,12 +922,13 @@ fn connections_refusal(error: NetConnectionError) -> ApiError {
 /// The scalar `PUT /api/net-definitions/{id}` keeps its documented
 /// last-write-wins, so no conflict is ever raised on a field nobody contended.
 async fn set_connections_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
     AppJson(body): AppJson<ConnectionsRequest>,
 ) -> Result<Json<NetDefinitionBody>, ApiError> {
-    let owned = load_owned(&state, id, current).await?;
+    let owned = load_owned(&nets, id, current).await?;
 
     let expected_version = body.expected_definition_version.ok_or_else(|| {
         ApiError::NetDefinitionInvalid("expected definition version: is required".to_owned())
@@ -938,10 +937,18 @@ async fn set_connections_handler(
     let raw = identify_connections(body.connections, existing)?;
     let connections = parse_connection_set(raw, existing).map_err(connections_refusal)?;
 
-    let now = state.clock.now_epoch_millis();
-    let updated = state
+    let now = runtime.clock.now_epoch_millis();
+    // Field NAMES only — a connection's label or detail is owner-authored free
+    // text and must not land in `audit_log`. A lost race writes no row.
+    let audit = audit_entry(
+        current.account_id,
+        AuditAction::NetUpdated.as_str(),
+        AuditSubject::definition(id),
+        Some(serde_json::json!({ "changedFields": ["connections"] })),
+    );
+    let updated = nets
         .net_definitions
-        .update_connections(id, expected_version, &connections, now)
+        .update_connections_audited(id, expected_version, &connections, now, Some(audit))
         .await?
         .ok_or(ApiError::StaleVersion)?;
 
@@ -950,19 +957,7 @@ async fn set_connections_handler(
         net_definition_id = %id,
         "net connections replaced"
     );
-    // Field NAMES only — a connection's label or detail is owner-authored free
-    // text and must not land in `audit_log`.
-    super::audit::append_audit(
-        &state,
-        current.account_id,
-        AuditAction::NetUpdated.as_str(),
-        super::audit::AuditSubject::definition(id),
-        Some(serde_json::json!({ "changedFields": ["connections"] })),
-        now,
-    )
-    .await;
-
-    Ok(Json(net_definition_body(&state, &updated).await?))
+    Ok(Json(net_definition_body(&nets, &updated).await?))
 }
 
 /// Add-a-co-owner body: the target's callsign (the unique, ham-facing
@@ -981,16 +976,18 @@ struct AddOwnerRequest {
 /// construction — no extra check on the target. Idempotent; returns 200 with
 /// the refreshed owner-facing body.
 async fn add_owner_handler(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
     AppJson(body): AppJson<AddOwnerRequest>,
 ) -> Result<Json<NetDefinitionBody>, ApiError> {
-    load_owned(&state, id, current).await?;
+    load_owned(&nets, id, current).await?;
 
     let callsign =
         parse_callsign(&body.callsign).map_err(|e| ApiError::CallsignInvalid(e.to_string()))?;
-    let target = state
+    let target = identity
         .accounts
         .find_by_callsign(callsign.as_str())
         .await?
@@ -1006,14 +1003,14 @@ async fn add_owner_handler(
         return Err(ApiError::OwnerNotFound);
     }
 
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
     // Owner cap enforced atomically inside `add_owner` (FOR
     // UPDATE-locked count): a new owner past the cap is refused with a specific
     // 409 and no row written, while a re-add of an existing owner is never
     // cap-refused (idempotent no-op).
-    match state
+    match nets
         .net_definitions
-        .add_owner(id, target.id, now, state.max_owners_per_net)
+        .add_owner(id, target.id, now, nets.max_owners_per_net)
         .await?
     {
         AddOwnerOutcome::AtCap => return Err(ApiError::MaxOwnersPerNetReached),
@@ -1027,12 +1024,12 @@ async fn add_owner_handler(
         "net owner added"
     );
 
-    let def = state
+    let def = nets
         .net_definitions
         .find_by_id(id)
         .await?
         .ok_or(ApiError::NetDefinitionNotFound)?;
-    Ok(Json(net_definition_body(&state, &def).await?))
+    Ok(Json(net_definition_body(&nets, &def).await?))
 }
 
 /// `DELETE /api/net-definitions/{id}/owners/{account_id}` — removes a
@@ -1047,12 +1044,12 @@ async fn add_owner_handler(
 /// stale guard and jointly orphan the net. Removing an account not in the
 /// owner set is 404 `/errors/owner-not-found`. Returns 204 on success.
 async fn remove_owner_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     Path((id, account_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    load_owned(&state, id, current).await?;
-    match state.net_definitions.remove_owner(id, account_id).await? {
+    load_owned(&nets, id, current).await?;
+    match nets.net_definitions.remove_owner(id, account_id).await? {
         RemoveOwnerOutcome::NotAMember => return Err(ApiError::OwnerNotFound),
         RemoveOwnerOutcome::WouldOrphan => return Err(ApiError::LastOwner),
         RemoveOwnerOutcome::Removed => {}
@@ -1073,31 +1070,29 @@ async fn remove_owner_handler(
 /// discovery, and its future occurrences leave discovery. Idempotent (a second
 /// delete on an already-archived net is still 204). Returns 204.
 async fn delete_net_definition(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    load_owned(&state, id, current).await?;
-    let now = state.clock.now_epoch_millis();
-    let newly_archived = state.net_definitions.archive(id, now).await?;
+    load_owned(&nets, id, current).await?;
+    let now = runtime.clock.now_epoch_millis();
+    // Idempotent endpoint: only the transition is an event, so the repo writes
+    // the row only when this call archived the net.
+    let audit = audit_entry(
+        current.account_id,
+        AuditAction::NetArchived.as_str(),
+        AuditSubject::definition(id),
+        None,
+    );
+    nets.net_definitions
+        .archive_audited(id, now, Some(audit))
+        .await?;
     tracing::info!(
         account_id = %current.account_id,
         net_definition_id = %id,
         "net definition archived"
     );
-    // Idempotent endpoint: only the transition is an event. Re-archiving an
-    // already-archived net did nothing and must not read as a second action.
-    if newly_archived {
-        super::audit::append_audit(
-            &state,
-            current.account_id,
-            AuditAction::NetArchived.as_str(),
-            super::audit::AuditSubject::definition(id),
-            None,
-            now,
-        )
-        .await;
-    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1219,35 +1214,37 @@ struct OccurrencesBody {
 /// occurrence row is written. Returns 200 with the
 /// materialized upcoming occurrences.
 async fn set_schedule_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
     AppJson(body): AppJson<ScheduleRequest>,
 ) -> Result<Json<OccurrencesBody>, ApiError> {
-    load_owned(&state, id, current).await?;
+    load_owned(&nets, id, current).await?;
     let schedule =
         parse_schedule(body.into_raw()).map_err(|e| ApiError::ScheduleInvalid(e.to_string()))?;
-    let now = state.clock.now_epoch_millis();
-    state.schedules.set_schedule(id, &schedule, now).await?;
+    let now = runtime.clock.now_epoch_millis();
+    nets.schedules.set_schedule(id, &schedule, now).await?;
     tracing::info!(
         account_id = %current.account_id,
         net_definition_id = %id,
         "net schedule set"
     );
-    occurrences_response(&state, id, now).await
+    occurrences_response(&nets, id, now).await
 }
 
 /// `DELETE /api/net-definitions/{id}/schedule` — clears the schedule and its
 /// future occurrences; past occurrences are left as
 /// provenance. Idempotent; returns 204.
 async fn clear_schedule_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    load_owned(&state, id, current).await?;
-    let now = state.clock.now_epoch_millis();
-    state.schedules.clear_schedule(id, now).await?;
+    load_owned(&nets, id, current).await?;
+    let now = runtime.clock.now_epoch_millis();
+    nets.schedules.clear_schedule(id, now).await?;
     tracing::info!(
         account_id = %current.account_id,
         net_definition_id = %id,
@@ -1264,12 +1261,12 @@ async fn clear_schedule_handler(
 /// tell "unscheduled" from "still loading", and a schedule has no meaningful
 /// empty shape (`kind` is required).
 async fn get_schedule_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    load_owned(&state, id, current).await?;
-    match state.schedules.get_schedule(id).await? {
+    load_owned(&nets, id, current).await?;
+    match nets.schedules.get_schedule(id).await? {
         None => Ok(StatusCode::NO_CONTENT.into_response()),
         Some(schedule) => Ok(Json(ScheduleBody::from_schedule(&schedule)).into_response()),
     }
@@ -1278,22 +1275,23 @@ async fn get_schedule_handler(
 /// `GET /api/net-definitions/{id}/occurrences` — the owner's upcoming
 /// occurrences, ascending, RFC 3339 UTC.
 async fn list_occurrences_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
 ) -> Result<Json<OccurrencesBody>, ApiError> {
-    load_owned(&state, id, current).await?;
-    let now = state.clock.now_epoch_millis();
-    occurrences_response(&state, id, now).await
+    load_owned(&nets, id, current).await?;
+    let now = runtime.clock.now_epoch_millis();
+    occurrences_response(&nets, id, now).await
 }
 
 /// Builds the occurrence-list body for a definition (shared by set + list).
 async fn occurrences_response(
-    state: &AppState,
+    nets: &NetsState,
     id: Uuid,
     now: u64,
 ) -> Result<Json<OccurrencesBody>, ApiError> {
-    let occurrences = state
+    let occurrences = nets
         .schedules
         .upcoming_for_definition(id, now)
         .await?
@@ -1363,7 +1361,7 @@ struct DeliveryConfigBody {
 
 /// Builds the read-shape delivery body (no secret plaintext) from stored state.
 fn delivery_config_body(
-    config: Option<netroll_adapters::pg::delivery_configs::DeliveryConfig>,
+    config: Option<netroll_domain::ports::nets::DeliveryConfig>,
     minted_secret: Option<String>,
 ) -> DeliveryConfigBody {
     match config {
@@ -1392,12 +1390,12 @@ fn delivery_config_body(
 /// net with no config yet returns the empty/off shape (200), not 404. NEVER
 /// returns the webhook secret plaintext — only `webhookSecretSet`.
 async fn get_delivery_config_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
 ) -> Result<Json<DeliveryConfigBody>, ApiError> {
-    load_owned(&state, id, current).await?;
-    let config = state.delivery_configs.get(id).await?;
+    load_owned(&nets, id, current).await?;
+    let config = nets.delivery_configs.get(id).await?;
     Ok(Json(delivery_config_body(config, None)))
 }
 
@@ -1416,6 +1414,12 @@ async fn get_delivery_config_handler(
 /// `SsrfSafeEgress` resolver-pin at delivery time. Passing here is never
 /// a durable guarantee.
 ///
+/// Every address must belong to a verified, active owner or net-control,
+/// logger or relay grantee of the net, checked after the syntax so an unparsed
+/// string is never echoed back. A refusal names each outside address in
+/// `refusedEmails` and writes nothing.
+/// Delivery re-checks at send time, so this is not the last word either.
+///
 /// The HMAC secret is minted (OS CSPRNG) ONLY when the config carries a webhook
 /// URL AND no secret exists yet; the repo COALESCEs so a URL edit preserves the
 /// existing secret. The minted plaintext is returned in this response EXACTLY
@@ -1433,14 +1437,28 @@ async fn get_delivery_config_handler(
 /// at commit time, and the reveal-once check (`candidate == stored`) stays
 /// correct in every ordering.
 async fn set_delivery_config_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
+    State(runtime): State<RuntimeState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
     AppJson(body): AppJson<DeliveryConfigRequest>,
 ) -> Result<Json<DeliveryConfigBody>, ApiError> {
-    load_owned(&state, id, current).await?;
+    load_owned(&nets, id, current).await?;
     let fields = parse_delivery_config(body.into_raw())
         .map_err(|e| ApiError::DeliveryConfigInvalid(e.to_string()))?;
+    let eligible = nets.delivery_configs.eligible_recipients(id).await?;
+    let refused = refused_recipients(&fields.emails, &eligible);
+    if !refused.is_empty() {
+        // Ids and a count only: the addresses go back to the owner who typed
+        // them, never into a log line.
+        tracing::info!(
+            account_id = %current.account_id,
+            net_definition_id = %id,
+            refused = refused.len(),
+            "net delivery config refused: recipients are not staff of the net"
+        );
+        return Err(ApiError::DeliveryRecipientNotStaff(refused));
+    }
 
     // A fresh candidate is minted whenever a GENERIC webhook is configured,
     // regardless of whether one is believed to already exist — the repo's atomic
@@ -1456,8 +1474,8 @@ async fn set_delivery_config_handler(
         .is_some()
         .then(tokens::generate_webhook_secret);
 
-    let now = state.clock.now_epoch_millis();
-    let outcome = state
+    let now = runtime.clock.now_epoch_millis();
+    let outcome = nets
         .delivery_configs
         .set(id, &fields, minted.as_deref(), now)
         .await?;
@@ -1468,7 +1486,7 @@ async fn set_delivery_config_handler(
         "net delivery config set"
     );
 
-    let config = state.delivery_configs.get(id).await?;
+    let config = nets.delivery_configs.get(id).await?;
     Ok(Json(delivery_config_body(config, outcome.minted_secret)))
 }
 
@@ -1476,12 +1494,12 @@ async fn set_delivery_config_handler(
 /// delivery config, the "delivery off" state. Gate is consent
 /// + ownership. Idempotent; returns 204 (the `clear_schedule_handler` shape).
 async fn clear_delivery_config_handler(
-    State(state): State<AppState>,
+    State(nets): State<NetsState>,
     ConsentedAccount(current): ConsentedAccount,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    load_owned(&state, id, current).await?;
-    state.delivery_configs.clear(id).await?;
+    load_owned(&nets, id, current).await?;
+    nets.delivery_configs.clear(id).await?;
     tracing::info!(
         account_id = %current.account_id,
         net_definition_id = %id,

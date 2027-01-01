@@ -11,7 +11,8 @@ use netroll_domain::auth::{SESSION_IDLE_MILLIS, SessionVerdict, session_verdict}
 use uuid::Uuid;
 
 use crate::http::problem::ApiError;
-use crate::http::{AppState, SESSION_COOKIE, tokens};
+use crate::http::{SESSION_COOKIE, tokens};
+use crate::state::{IdentityState, RuntimeState};
 
 /// The authenticated account for this request, injected by
 /// [`require_session`].
@@ -31,7 +32,8 @@ const TOUCH_THROTTLE_MILLIS: u64 = 60_000;
 /// Rejects the request with `/errors/unauthenticated` unless a live session
 /// cookie is presented; refreshes the sliding idle cursor.
 pub async fn require_session(
-    State(state): State<AppState>,
+    State(identity): State<IdentityState>,
+    State(runtime): State<RuntimeState>,
     jar: CookieJar,
     mut request: Request,
     next: Next,
@@ -39,12 +41,12 @@ pub async fn require_session(
     let cookie = jar.get(SESSION_COOKIE).ok_or(ApiError::Unauthenticated)?;
     let hash = tokens::decode_to_hash(cookie.value()).ok_or(ApiError::Unauthenticated)?;
 
-    let row = state
+    let row = identity
         .sessions
         .find(hash)
         .await?
         .ok_or(ApiError::Unauthenticated)?;
-    let now = state.clock.now_epoch_millis();
+    let now = runtime.clock.now_epoch_millis();
     if session_verdict(&row.state, SESSION_IDLE_MILLIS, now) == SessionVerdict::Rejected {
         return Err(ApiError::Unauthenticated);
     }
@@ -54,12 +56,12 @@ pub async fn require_session(
     // authenticated path. One cheap PK-indexed read (documented added query);
     // distinctly 403 `/errors/account-disabled`, never a silent pass into a
     // broken state.
-    if state.accounts.is_disabled(row.account_id).await? {
+    if identity.accounts.is_disabled(row.account_id).await? {
         return Err(ApiError::AccountDisabled);
     }
 
     if now.saturating_sub(row.state.last_seen_at_millis) > TOUCH_THROTTLE_MILLIS {
-        state.sessions.touch(hash, now).await?;
+        identity.sessions.touch(hash, now).await?;
     }
 
     request.extensions_mut().insert(CurrentAccount {

@@ -11,7 +11,7 @@ import { expectNoAxeViolations } from "../../test/axe";
 
 /**
  * The shared way-in picker — one component, two callers (the
- * quick-add's per-station override and the detail modal's editor). These assert
+ * magic bar's per-station override and the detail modal's editor). These assert
  * the SELECTION and the value it emits, never the copy around it.
  */
 
@@ -88,10 +88,17 @@ function renderPicker(props: Partial<Parameters<typeof ViaPicker>[0]> = {}) {
 }
 
 describe("ViaPicker — the options it offers", () => {
+  it("bounds an unselected option in the control border that clears 3:1, not the hairline", () => {
+    renderPicker();
+    const unselected = screen
+      .getAllByRole("radio")
+      .find((option) => option.getAttribute("aria-checked") === "false");
+    expect(unselected?.getAttribute("style")).toMatch(/border[^;]*var\(--control-border\)/);
+  });
+
   it("labels each option with connectionLabel, so two same-band repeaters differ", () => {
-    // `describeConnection(...).kindLabel` renders BOTH of these as "Repeater",
-    // which is what `FrequencyControl`'s option line does today. The
-    // identifying fact is what makes the choice a real one.
+    // `describeConnection(...).kindLabel` renders BOTH of these as "Repeater".
+    // The identifying fact is what makes the choice a real one.
     renderPicker({ connections: sameBandRepeaters });
 
     const group = screen.getByRole("radiogroup", { name: "Came in on" });
@@ -528,7 +535,7 @@ describe("sendableVia — what is actually safe to POST", () => {
 describe("ViaPicker — a value that changes UNDER the control (review 2026-08-31)", () => {
   it("shows the free text a stamp brought in after mount, without a remount", () => {
     // `otherMode`/`freeText` were mount-once `useState`, while `value` is a
-    // live prop: the quick-add's picker only remounts after a SUCCESSFUL
+    // live prop: the magic bar's picker only remounts after a SUCCESSFUL
     // commit, so a stamp set in the toolbar before the first check-in ticked
     // "Other…" while the box that holds the text never rendered at all.
     const { rerender, onChange } = renderPicker({ value: null });

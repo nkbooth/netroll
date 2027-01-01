@@ -5,7 +5,9 @@
  * of the DOMAIN authorization thresholds in `netroll-domain/src/authz.rs`. It
  * encodes the SAME `Owner ⊃ NetControl ⊃ Logger ⊃ Relay ⊃ Participant`
  * containment chain as one rank comparison, so the console can hide affordances
- * a viewer's role could never exercise (a granted relay is add-only).
+ * a viewer's role could never exercise (a granted relay adds check-ins, and edits
+ * only the three Details-sheet fields of one it logged; that object gate is the
+ * server's).
  *
  * This is a UX affordance gate ONLY: every mutation
  * stays server-enforced, and a tampered client that renders a control it should
@@ -97,3 +99,12 @@ export function canViewerDo(
   }
   return ROLE_RANK[role] >= CAPABILITY_MIN_RANK[capability];
 }
+
+/** What each role is called where a person reads it. */
+export const ROLE_NAMES: Record<ViewerRole, string> = {
+  owner: "Owner",
+  "net-control": "NCS",
+  logger: "Logger",
+  relay: "Relay",
+  participant: "Participant",
+};

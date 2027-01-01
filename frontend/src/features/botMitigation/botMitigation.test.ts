@@ -3,13 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fetchFormToken, withBotMitigation } from "./botMitigation";
-
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
+import { jsonResponse } from "../../test/fetchStubs";
 
 afterEach(() => {
   vi.unstubAllGlobals();

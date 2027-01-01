@@ -25,7 +25,7 @@ const KNOWN_ADDRESS_TTL_MILLIS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// app targets. Not env-configurable — only the cap itself is.
 const KNOWN_ADDRESS_CAPACITY: usize = 10_000;
 
-/// In-memory set of recently-signed-in addresses, held on `AppState` as an
+/// In-memory set of recently-signed-in addresses, held on `IdentityState` as an
 /// `Arc<KnownAddresses>`. The `std::sync::Mutex` is held only for the momentary
 /// insert/lookup — never across an `.await` — so a synchronous std mutex is
 /// correct, exactly as in `ws::presence::SessionPresence`.

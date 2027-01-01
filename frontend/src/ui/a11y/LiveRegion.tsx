@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: RPL-1.5
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 import { useSyncExternalStore } from "react";
-import type { CSSProperties, ReactElement } from "react";
+import type { ReactElement } from "react";
+import { visuallyHiddenStyle } from "./visuallyHidden";
 
 /**
  * Polite live-region utility. A single module-level store backs one
@@ -42,19 +43,6 @@ export function useLiveAnnouncer(): (message: string) => void {
   return announce;
 }
 
-// Visually hidden but present for assistive tech — never `display:none`
-// (which would drop it from the accessibility tree).
-const visuallyHiddenStyle: CSSProperties = {
-  position: "absolute",
-  width: "1px",
-  height: "1px",
-  padding: 0,
-  margin: "-1px",
-  overflow: "hidden",
-  clip: "rect(0 0 0 0)",
-  whiteSpace: "nowrap",
-  border: 0,
-};
 
 /**
  * The single polite live region. Mount exactly once (in `App`). Speaks

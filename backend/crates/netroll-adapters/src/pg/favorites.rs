@@ -9,58 +9,20 @@
 use chrono::{DateTime, Utc};
 use netroll_domain::admin::PageCursor;
 use netroll_domain::net::connection::NetConnectionSet;
-use netroll_domain::net::enums::{NetCategory, NetType};
+use netroll_domain::ports::nets::{FavoriteRow, FavoriteStore};
+use netroll_domain::ports::storage::{Page, StorageFuture};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decode::category_and_type;
+use super::fault::storage_error;
 use super::net_connections::load_for_definitions;
-use super::{Page, into_page, millis_from_utc, utc_from_millis};
+use super::{into_page, millis_from_utc, utc_from_millis};
 
 /// Postgres repository for `net_favorites`.
 #[derive(Clone)]
 pub struct FavoritesRepo {
     pool: PgPool,
-}
-
-/// One favorited net in the "My Nets" read model: the definition's display
-/// fields, its connection set, and the `favorited_at` instant. By construction it carries NO owner
-/// id or `visibility` column (structural redaction), but it DOES carry
-/// `link_token` (the return-link the favoriter needs) and `archived_at_millis`
-/// (the archived indicator).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FavoriteRow {
-    /// The favorited definition's id.
-    pub id: Uuid,
-    /// Net title.
-    pub title: String,
-    /// Free-text description, or `None`.
-    pub description: Option<String>,
-    /// Every way to reach this net, in the owner's order. The
-    /// favorites card and the personal-data export used to carry the
-    /// definition's flat `band`/`mode`, which went stale the moment a net
-    /// dropped its last RF way; they now carry the same connection set every
-    /// other net projection does.
-    pub connections: NetConnectionSet,
-    /// Country, or `None`.
-    pub country: Option<String>,
-    /// State/province, or `None`.
-    pub state: Option<String>,
-    /// Canonical Maidenhead grid, or `None`.
-    pub grid: Option<String>,
-    /// Net category.
-    pub net_category: NetCategory,
-    /// Net type.
-    pub net_type: NetType,
-    /// Expected duration in minutes, or `None`.
-    pub expected_duration_minutes: Option<i32>,
-    /// The permalink token — returned to the favoriter to build the
-    /// `/nets/t/{token}` return link (safe: account-scoped).
-    pub link_token: String,
-    /// Archival instant in epoch millis, or `None` for an active net — the
-    /// archived indicator.
-    pub archived_at_millis: Option<u64>,
-    /// When the account favorited this net, epoch millis.
-    pub favorited_at_millis: u64,
 }
 
 /// The raw row shape decoded from the JOIN (enum columns as text, instants as
@@ -81,14 +43,9 @@ struct FavoriteDbRow {
     favorited_at: DateTime<Utc>,
 }
 
-/// Maps an out-of-vocabulary enum value read from storage to a decode error
-/// (only reachable if a non-Rust writer bypassed the domain).
-fn decode_error(column: &str) -> sqlx::Error {
-    sqlx::Error::Decode(format!("net_definitions.{column} holds an unknown enum value").into())
-}
-
 impl FavoriteDbRow {
     fn into_row(self, connections: NetConnectionSet) -> Result<FavoriteRow, sqlx::Error> {
+        let (net_category, net_type) = category_and_type(&self.net_category, &self.net_type)?;
         Ok(FavoriteRow {
             id: self.id,
             title: self.title,
@@ -97,10 +54,8 @@ impl FavoriteDbRow {
             country: self.country,
             state: self.state,
             grid: self.grid,
-            net_category: NetCategory::try_from(self.net_category.as_str())
-                .map_err(|()| decode_error("net_category"))?,
-            net_type: NetType::try_from(self.net_type.as_str())
-                .map_err(|()| decode_error("net_type"))?,
+            net_category,
+            net_type,
             expected_duration_minutes: self.expected_duration_minutes,
             link_token: self.link_token,
             archived_at_millis: self.archived_at.map(millis_from_utc),
@@ -329,5 +284,61 @@ impl FavoritesRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|r| r.net_definition_id).collect())
+    }
+}
+
+impl FavoriteStore for FavoritesRepo {
+    fn add(
+        &self,
+        account_id: Uuid,
+        net_definition_id: Uuid,
+        now_millis: u64,
+    ) -> StorageFuture<'_, ()> {
+        Box::pin(async move {
+            self.add(account_id, net_definition_id, now_millis)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn remove(&self, account_id: Uuid, net_definition_id: Uuid) -> StorageFuture<'_, ()> {
+        Box::pin(async move {
+            self.remove(account_id, net_definition_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn list_for_account(&self, account_id: Uuid) -> StorageFuture<'_, Vec<FavoriteRow>> {
+        Box::pin(async move {
+            self.list_for_account(account_id)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn list_for_account_page(
+        &self,
+        account_id: Uuid,
+        limit: usize,
+        cursor: Option<PageCursor>,
+    ) -> StorageFuture<'_, Page<FavoriteRow>> {
+        Box::pin(async move {
+            self.list_for_account_page(account_id, limit, cursor)
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn membership<'a>(
+        &'a self,
+        account_id: Uuid,
+        net_definition_ids: &'a [Uuid],
+    ) -> StorageFuture<'a, Vec<Uuid>> {
+        Box::pin(async move {
+            self.membership(account_id, net_definition_ids)
+                .await
+                .map_err(storage_error)
+        })
     }
 }

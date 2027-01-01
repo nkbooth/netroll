@@ -24,30 +24,36 @@ net, not once per occurrence.
 
 Go to **New net**.
 
+![The My Nets heading with the New net button](../assets/screenshots/create-a-net-step-1.png)
+
 ### Step 2: Describe the net
 
-Fill in the title and description. Both are shown in discovery, so make the title the name
-people already call the net on the air, and use the description to say what the net is for —
-listings show its first couple of lines, which is often what tells two similarly-named nets
-apart.
+Fill in the title and description. The title is shown in the directory, so make it the name
+people already call the net on the air. Use the description to say what the net is for: it is
+shown on the net's own page, and My Nets shows its first couple of lines, which is often what
+tells two similarly-named nets apart.
+
+![The Identity section of the New net form with the title Valley Wednesday Net and a description filled in](../assets/screenshots/create-a-net-step-2.png)
 
 ### Step 3: Set the operating details
 
 One of these changes how the app behaves during a session. The rest are descriptive — they
 affect how people find the net, not how it runs.
 
+![Category set to club, Type set to Roll-call, and Expected duration 60 minutes](../assets/screenshots/create-a-net-step-3.png)
+
 **Changes how the session works:**
 
 | Field | What it changes |
 |-------|-----------------|
-| **Net type** | *Open* — stations call in freely as they hear you. *Roll call* — you work the roster in order. This is the working style of the net; it shapes how you and your loggers use the console. |
+| **Type** | *Open* — stations call in freely as they hear you. *Roll call* — you work the roster in order. This is the working style of the net; it shapes how you and your loggers use the console. |
 
 **Descriptive only — affects discovery and display:**
 
 | Field | What it changes |
 |-------|-----------------|
-| Net category | How the net is classified in discovery listings. |
-| Description | Shown as a short clamped preview in discovery and My Nets listings, and in full on the net's own page. Paragraph breaks you write are kept on that page; the listing preview collapses them to fit two lines. If you leave several empty lines in a row, they are shortened to a single blank line so the page stays readable. |
+| **Category** | How the net is classified in discovery listings. |
+| Description | Shown as a short clamped preview in My Nets, and in full on the net's own page. The directory does not show it. Paragraph breaks you write are kept on that page; the listing preview collapses them to fit two lines. If you leave several empty lines in a row, they are shortened to a single blank line so the page stays readable. |
 | Expected duration | Displayed alongside the schedule so operators know what they're committing to. |
 
 Frequency, band and mode are not fields of the net itself. They belong to each way the net can
@@ -67,6 +73,8 @@ this net** panel is a list, and each entry shows only the fields its own kind ha
 | DMR | The network and the talkgroup. The network box suggests Brandmeister, TGIF and FreeDMR but accepts any name — type your own if yours is not listed. Leave it blank if you would rather not say; only the talkgroup is required |
 | D-Star, System Fusion, URF | The reflector |
 
+![The Ways to reach this net panel with an HF entry on 7.230 MHz, 40m, ssb and an EchoLink entry for node 99998, with Add connection below](../assets/screenshots/create-a-net-step-4.png)
+
 The **Mode** on an RF entry changes how the session works: it sets the signal-report input
 format your loggers get — RS for phone, RST for CW, dB-SNR for digital, qualitative or none for
 FM and repeater. Set it wrong and staff enter reports in the wrong format for the whole net.
@@ -81,16 +89,22 @@ reordering entries, and for what the order means.
 Enter country, state, and Maidenhead grid. NetRoll validates the grid string and rejects a
 malformed one with a field-level message. Discovery filters on these values.
 
+![The Geography section filled in with USA, CT and grid FN31](../assets/screenshots/create-a-net-step-5.png)
+
 ### Step 6: Choose visibility
 
 Leave visibility at **Listed** to have the net appear in discovery. Choose **Unlisted** to make
 it reachable only through a non-guessable link token — see
 [net visibility](net-visibility.md).
 
+![The Visibility choice with Listed selected and Unlisted described as reachable only by its link token](../assets/screenshots/create-a-net-step-6.png)
+
 ### Step 7: Save
 
-Save the definition. To share an unlisted net afterwards, open it and copy its link-token URL;
+Choose **Create net**. To share an unlisted net afterwards, open it and copy its link-token URL;
 anyone with that URL can reach the net, and a request without a valid token is refused.
+
+![The Summary panel (7.230 MHz, 40m ssb, Roll-call, cadence set after creating) and the Create net button](../assets/screenshots/create-a-net-step-7.png)
 
 ## Edit the ways to reach a net
 
@@ -122,9 +136,12 @@ Save again and it all lands.
 
 ## Verify
 
-Open the discovery landing page. A Listed net appears in the upcoming list once you've
-[scheduled it](schedule-a-net.md). An Unlisted net does not appear there at all — open its link
-token URL instead and confirm it loads.
+Open the directory. A Listed net appears there, in the section for when it next runs, once
+you've [scheduled it](schedule-a-net.md) and its next occurrence is within the week. An
+Unlisted net does not appear there at all — open its link token URL instead and confirm it
+loads.
+
+![The directory searched for Valley, showing Valley Wednesday Net in the This week section at Wed 7:30 PM](../assets/screenshots/create-a-net-verify.png)
 
 ## Editing a net later
 
