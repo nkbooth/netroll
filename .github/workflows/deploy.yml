@@ -121,7 +121,7 @@ jobs:
               with:
                   toolchain: "1.97"
 
-            - uses: taiki-e/install-action@3f74d7c16a4242f1c95561e98edc25d36adb4375 # v2.87.12
+            - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
               with:
                   tool: cargo-cyclonedx@0.5.9
 
