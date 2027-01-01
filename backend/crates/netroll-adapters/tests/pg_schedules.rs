@@ -328,10 +328,6 @@ async fn replace_schedule_across_a_genuine_recurrence_shape_change_has_no_dup_or
         .collect();
     assert!(!monthly_occurrences.is_empty());
     for millis in &monthly_occurrences {
-        assert!(
-            !wednesday_occurrences.contains(millis),
-            "no stale weekly occurrence survives the frequency change"
-        );
         let day = chrono::DateTime::from_timestamp_millis(*millis as i64)
             .unwrap()
             .day();
@@ -349,7 +345,7 @@ async fn replace_schedule_across_a_genuine_recurrence_shape_change_has_no_dup_or
             got
         },
         expected_monthly,
-        "no duplicates after the frequency change: exactly one row per new-rule instant"
+        "exactly one row per new-rule instant: no duplicate, and no Wednesday left over"
     );
 
     // The past occurrence survived every replacement, untouched.
