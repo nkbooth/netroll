@@ -69,7 +69,7 @@ aes-gcm = { version = "0.10", features = ["zeroize"] }
 # Not used directly. Present only for feature unification: enabling `zeroize`
 # here makes the SAME resolved `aes` crate that `aes-gcm` uses internally scrub
 # its round-key schedule on drop, which aes-gcm's own feature does not forward.
-aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 # Tolerant XML event-reader for the QRZ callbook adapter. The QRZ spec mandates
 # ignoring unknown, extra and namespaced nodes with no ordering assumptions, so
 # the hand-matched event API is used, not serde-derive. 0.41 is the first line
