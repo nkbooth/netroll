@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use support::accounts::sign_in_consent_callsign;
 use support::app::{TestApp, test_app};
+use support::clock::{as_served, days_from_now};
 use support::http::send_json;
 use support::nets::start_session;
 use tower::ServiceExt;
@@ -100,8 +101,8 @@ async fn create_net(app: &TestApp, cookie: &str, overrides: Value) -> Value {
     created
 }
 
-/// Gives the net a single FUTURE one-off occurrence (far enough ahead to stay
-/// upcoming relative to the app's system clock).
+/// Gives the net a single one-off occurrence at `start`, which must be ahead of
+/// the wall clock: see [`days_from_now`].
 async fn schedule_future(app: &TestApp, cookie: &str, id: &str, start: &str) {
     let (status, _) = send_json(
         app.router(),
@@ -137,7 +138,8 @@ async fn discovery_shape_has_empty_active_now_and_populated_upcoming() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "Sunday Traffic Net" })).await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    let start = days_from_now(30);
+    schedule_future(&app, &cookie, id, &start).await;
 
     let (status, body) = send_json(app.router(), "GET", "/api/discovery", None, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -165,7 +167,7 @@ async fn discovery_shape_has_empty_active_now_and_populated_upcoming() {
         "the occurrence id is carried"
     );
     // Times are RFC 3339 UTC on the wire; local render is the client's.
-    assert_eq!(row["scheduledStartAt"], "2027-01-01T20:00:00+00:00");
+    assert_eq!(row["scheduledStartAt"], as_served(&start));
 }
 
 #[tokio::test]
@@ -234,7 +236,7 @@ async fn an_upcoming_row_carries_the_listed_nets_link_token_from_the_same_read()
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "Sunday Traffic Net" })).await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
     let expected_token = created["linkToken"].as_str().expect("link token");
 
     let (status, body) = send_json(app.router(), "GET", "/api/discovery", None, None).await;
@@ -291,7 +293,7 @@ async fn an_unlisted_nets_token_never_crosses_the_discovery_wire_live_or_schedul
     let id = created["id"].as_str().expect("id");
     let token = created["linkToken"].as_str().expect("link token");
     start_session(&app, &cookie, id).await;
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     let (status, raw) = get_raw(app.router(), "/api/discovery").await;
     assert_eq!(status, StatusCode::OK);
@@ -320,7 +322,7 @@ async fn discovery_serves_a_listed_nets_token_but_never_its_owner_ids_or_visibil
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "Sunday Traffic Net" })).await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     let link_token = created["linkToken"]
         .as_str()
@@ -389,7 +391,7 @@ async fn discovery_excludes_unlisted_and_archived() {
 
     let listed = create_net(&app, &cookie, json!({ "title": "Listed Net" })).await;
     let listed_id = listed["id"].as_str().expect("id").to_owned();
-    schedule_future(&app, &cookie, &listed_id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, &listed_id, &days_from_now(30)).await;
 
     let unlisted = create_net(
         &app,
@@ -398,11 +400,11 @@ async fn discovery_excludes_unlisted_and_archived() {
     )
     .await;
     let unlisted_id = unlisted["id"].as_str().expect("id").to_owned();
-    schedule_future(&app, &cookie, &unlisted_id, "2027-01-02T20:00:00Z").await;
+    schedule_future(&app, &cookie, &unlisted_id, &days_from_now(31)).await;
 
     let archived = create_net(&app, &cookie, json!({ "title": "Archived Net" })).await;
     let archived_id = archived["id"].as_str().expect("id").to_owned();
-    schedule_future(&app, &cookie, &archived_id, "2027-01-03T20:00:00Z").await;
+    schedule_future(&app, &cookie, &archived_id, &days_from_now(32)).await;
     let (status, _) = send_json(
         app.router(),
         "DELETE",
@@ -441,7 +443,7 @@ async fn discovery_filters_narrow_and_sort_reorders() {
     // "Zulu" on 20m sooner; "Alpha" on 2m later.
     let zulu = create_net(&app, &cookie, json!({ "title": "Zulu Net", "band": "20m" })).await;
     let zulu_id = zulu["id"].as_str().expect("id").to_owned();
-    schedule_future(&app, &cookie, &zulu_id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, &zulu_id, &days_from_now(30)).await;
 
     let alpha = create_net(
         &app,
@@ -450,7 +452,7 @@ async fn discovery_filters_narrow_and_sort_reorders() {
     )
     .await;
     let alpha_id = alpha["id"].as_str().expect("id").to_owned();
-    schedule_future(&app, &cookie, &alpha_id, "2027-02-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, &alpha_id, &days_from_now(60)).await;
 
     // Band filter narrows to the 2m net only.
     let (status, body) = send_json(app.router(), "GET", "/api/discovery?band=2m", None, None).await;
@@ -504,7 +506,7 @@ async fn the_response_echoes_the_filters_and_sort_the_server_actually_applied() 
     )
     .await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     // (i) applied filters and sort echo exactly what was honoured.
     let (status, body) = send_json(
@@ -567,7 +569,7 @@ async fn the_applied_echo_is_keyed_by_the_query_param_names_not_the_internal_one
     )
     .await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     let (status, body) = send_json(
         app.router(),
@@ -590,7 +592,7 @@ async fn discovery_rejects_an_unknown_enum_filter_with_a_field_level_400() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "Sunday Traffic Net" })).await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     let (status, body) = send_json(
         app.router(),
@@ -994,7 +996,7 @@ async fn multi_connection_net(
         .iter()
         .map(|c| c["id"].as_str().expect("connection id").to_owned())
         .collect();
-    schedule_future(app, cookie, &id, "2027-01-01T20:00:00Z").await;
+    schedule_future(app, cookie, &id, &days_from_now(30)).await;
     (id, ids)
 }
 
@@ -1013,7 +1015,7 @@ async fn an_upcoming_net_whose_connection_rows_are_gone_is_skipped_not_served_as
     let healthy_id = healthy["id"].as_str().expect("id").to_owned();
     let damaged_id = damaged["id"].as_str().expect("id").to_owned();
     for id in [&healthy_id, &damaged_id] {
-        schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+        schedule_future(&app, &cookie, id, &days_from_now(30)).await;
     }
     sqlx::query("DELETE FROM net_connections WHERE definition_id = $1")
         .bind(uuid::Uuid::parse_str(&damaged_id).expect("uuid"))
@@ -1798,7 +1800,7 @@ async fn a_retired_sort_token_is_a_200_that_states_the_fallback_on_the_applied_e
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "Sunday Traffic Net" })).await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     for token in ["band", "mode"] {
         let (status, body) = send_json(
@@ -1846,7 +1848,7 @@ async fn an_honoured_or_absent_sort_states_no_fallback_at_all() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "Sunday Traffic Net" })).await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     for uri in [
         "/api/discovery",
@@ -1875,7 +1877,7 @@ async fn a_sort_token_that_was_never_a_sort_key_is_still_a_field_level_400() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "Sunday Traffic Net" })).await;
     let id = created["id"].as_str().expect("id");
-    schedule_future(&app, &cookie, id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, id, &days_from_now(30)).await;
 
     for uri in ["/api/discovery?sort=zzz", "/api/discovery?sort=Time"] {
         let (status, body) = send_json(app.router(), "GET", uri, None, None).await;
@@ -1936,7 +1938,7 @@ async fn one_unreplayable_live_session_drops_its_card_and_not_the_discovery_page
     // have nothing to do with the broken session and used to fall with it.
     let scheduled = create_net(&app, &cookie, json!({ "title": "Scheduled Net" })).await;
     let scheduled_id = scheduled["id"].as_str().expect("id").to_owned();
-    schedule_future(&app, &cookie, &scheduled_id, "2027-01-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, &scheduled_id, &days_from_now(30)).await;
 
     let (status, body) = send_json(app.router(), "GET", "/api/discovery", None, None).await;
     assert_eq!(
@@ -2047,7 +2049,7 @@ async fn wildcard_fixture(
     for title in titles {
         let created = create_net(app, cookie, json!({ "title": title })).await;
         let id = created["id"].as_str().expect("id").to_owned();
-        schedule_future(app, cookie, &id, "2027-03-01T20:00:00Z").await;
+        schedule_future(app, cookie, &id, &days_from_now(60)).await;
         ids.insert(title, id);
     }
     ids
@@ -2130,7 +2132,7 @@ async fn a_case_mismatched_q_still_matches_the_title() {
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie, json!({ "title": "RagChew Net" })).await;
     let id = created["id"].as_str().expect("id").to_owned();
-    schedule_future(&app, &cookie, &id, "2027-03-01T20:00:00Z").await;
+    schedule_future(&app, &cookie, &id, &days_from_now(60)).await;
 
     let (status, body) =
         send_json(app.router(), "GET", "/api/discovery?q=ragchew", None, None).await;
@@ -2188,7 +2190,7 @@ async fn seed_upcoming_occurrences(pool: &PgPool, definition_id: &str, count: i6
     let ids: Vec<uuid::Uuid> = (0..count).map(|_| uuid::Uuid::now_v7()).collect();
     sqlx::query(
         "INSERT INTO net_occurrences (id, definition_id, scheduled_start_at)
-         SELECT u.id, $2, TIMESTAMPTZ '2027-06-01T00:00:00Z' + (u.ord * INTERVAL '1 hour')
+         SELECT u.id, $2, now() + INTERVAL '150 days' + (u.ord * INTERVAL '1 hour')
            FROM UNNEST($1::uuid[]) WITH ORDINALITY AS u(id, ord)",
     )
     .bind(&ids)
@@ -2536,8 +2538,8 @@ async fn a_dropped_upcoming_row_inside_the_served_window_cannot_make_upcoming_re
     let damaged = create_net(&app, &cookie, json!({ "title": "Damaged Net" })).await;
     let healthy_id = healthy["id"].as_str().expect("id").to_owned();
     let damaged_id = damaged["id"].as_str().expect("id").to_owned();
-    // The damaged row orders FIRST: January against the seeder's June.
-    schedule_future(&app, &cookie, &damaged_id, "2027-01-01T20:00:00Z").await;
+    // The damaged row orders FIRST: 30 days ahead against the seeder's 150.
+    schedule_future(&app, &cookie, &damaged_id, &days_from_now(30)).await;
     seed_upcoming_occurrences(&app.pool, &healthy_id, DISCOVERY_LIMIT).await;
     sqlx::query("DELETE FROM net_connections WHERE definition_id = $1")
         .bind(uuid::Uuid::parse_str(&damaged_id).expect("uuid"))

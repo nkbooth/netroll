@@ -13,6 +13,7 @@ use netroll_domain::net::connection::MAX_CONNECTIONS;
 use serde_json::{Value, json};
 use support::accounts::{sign_in_consent, sign_in_consent_callsign};
 use support::app::{TestApp, test_app};
+use support::clock::days_from_now;
 use support::http::send_json;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -1629,7 +1630,7 @@ async fn an_internet_only_net_has_no_band_anywhere_and_discovery_does_not_match_
         Some(json!({
             "kind": "one-off",
             "timezone": "UTC",
-            "oneOffStartAt": "2027-01-01T20:00:00Z",
+            "oneOffStartAt": days_from_now(30),
         })),
         Some(&cookie),
     )
@@ -1712,7 +1713,7 @@ async fn an_internet_only_net_has_no_band_anywhere_and_discovery_does_not_match_
         Some(json!({
             "kind": "one-off",
             "timezone": "UTC",
-            "oneOffStartAt": "2027-01-01T21:00:00Z",
+            "oneOffStartAt": days_from_now(31),
         })),
         Some(&rf_cookie),
     )

@@ -13,6 +13,7 @@ use netroll_adapters::pg::schedules::ScheduleRepo;
 use serde_json::{Value, json};
 use support::accounts::{sign_in, sign_in_consent_callsign};
 use support::app::{TestApp, test_app};
+use support::clock::{as_served, days_from_now};
 use support::http::send_json;
 use support::nets::minimal_definition_json;
 
@@ -50,6 +51,7 @@ async fn set_one_off_schedule_materializes_one_occurrence() {
     let app = test_app().await;
     let cookie = sign_in_consent_callsign(&app, "owner@example.com", "w1aw").await;
     let created = create_net(&app, &cookie).await;
+    let start = days_from_now(30);
     let id = created["id"].as_str().expect("id").to_owned();
 
     let (status, body) = send_json(
@@ -59,7 +61,7 @@ async fn set_one_off_schedule_materializes_one_occurrence() {
         Some(json!({
             "kind": "one-off",
             "timezone": "America/New_York",
-            "oneOffStartAt": "2027-01-01T20:00:00Z"
+            "oneOffStartAt": start
         })),
         Some(&cookie),
     )
@@ -72,7 +74,7 @@ async fn set_one_off_schedule_materializes_one_occurrence() {
         "a one-off materializes exactly one occurrence"
     );
     // Served as an RFC 3339 UTC instant (canonical +00:00 form).
-    assert_eq!(occ[0]["scheduledStartAt"], "2027-01-01T20:00:00+00:00");
+    assert_eq!(occ[0]["scheduledStartAt"], as_served(&start));
 
     // The GET endpoint agrees.
     let (status, body) = send_json(
