@@ -25,7 +25,7 @@ uuid = { version = "1.18", features = ["v7", "serde"] }
 sha2 = "0.10"
 # Pure HMAC-SHA256 for the webhook signature; no I/O, so it is legal in the
 # domain crate.
-hmac = "0.12"
+hmac = "0.13"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Derives the iteration over closed enums (`EnumIter`), so a list of every
 # variant is generated from the enum rather than restated by hand. Pure proc
