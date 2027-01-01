@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/nkbooth/netroll/compare/v1.0.3...v2.0.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* the UX redesign. Operators meet a new console: the quick-add row, the set-working control and the role panel are gone, and their work is done from the strip, the magic bar and the Session menu. The directory replaces the live and upcoming panels with timeline sections. The CSV export gains an outcomes column after worked, so a reader that maps columns by position must re-map, and the on-close webhook adds an outcomes field to each roster entry called in a round. Stream and event-log readers meet more: a precedence reorder now appends roster.arranged and nothing writes roster.reordered; the station a station.worked-set leaves now gets the outcome worked, replacing a no-answer; the discovery filters narrow activeNow as well as upcoming; and sinking worked stations no longer changes the stored roster order, so the webhook, the exports and the owner snapshot keep the base order and no event records a sink; and the roll call now moves with cursor.moved, station.outcome-set and round.started, which a reader that follows the working station or the worked flags must fold beside station.worked-set. API clients meet three more: a server stop closes every live socket with 1001, so a client that treats any close as an error sees one on each deploy; the owner session summary gains closedBy and closedAutomatically; and a Relay may now edit and lock the staying status, way in and relaying station of a check-in it logged itself. Owner payloads gain the stored callsigns activeNcsCallsign on the session summary, ncsCallsign on session.started, newNcsCallsign on control.handed-off, for a hand-off or a claim, and addedByCallsign on roster rows and checkin.added.
+
+### Features
+
+* run nets from a keyboard-first console and find them in a timeline directory ([#45](https://github.com/nkbooth/netroll/issues/45)) ([e21d0c8](https://github.com/nkbooth/netroll/commit/e21d0c8ba1f2898d632ccf4c01c0f555ba12e749))
+
 ## [1.0.3](https://github.com/nkbooth/netroll/compare/v1.0.2...v1.0.3) (2026-11-05)
 
 
