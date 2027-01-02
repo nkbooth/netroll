@@ -49,7 +49,7 @@ fi
 # The Debian image production runs, not alpine: collation is part of what the
 # tests exercise. conventions_test_postgres_image.rs holds it equal to the
 # deploy and CI carriers, and parses this one line.
-readonly TEST_POSTGRES_IMAGE="docker.io/library/postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
+readonly TEST_POSTGRES_IMAGE="docker.io/library/postgres:18.7@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc"
 readonly SERVER_LABEL="netroll.dev-cargo=$$"
 readonly RUN_LABEL="netroll.dev-cargo-run=$$"
 readonly READY_TIMEOUT_SECONDS=60

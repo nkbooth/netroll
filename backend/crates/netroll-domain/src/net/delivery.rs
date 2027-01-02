@@ -6,7 +6,7 @@
 //! secret is minted in the app layer — and it reuses
 //! [`crate::egress::validate_egress_url`] and [`crate::auth::normalize_email`].
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use thiserror::Error;
 
