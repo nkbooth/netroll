@@ -75,7 +75,7 @@ aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 # ignoring unknown, extra and namespaced nodes with no ordering assumptions, so
 # the hand-matched event API is used, not serde-derive. 0.41 is the first line
 # with RUSTSEC-2026-0194/0195 fixed.
-quick-xml = "0.41"
+quick-xml = "0.43"
 # Memory-scrubbing for key material: the in-memory KEK and the plaintext QRZ
 # credential bytes. No I/O, so legal in the domain crate.
 zeroize = { version = "1", features = ["derive"] }
