@@ -51,7 +51,7 @@ ipnet = "2"
 # keeps the governors' old reading of that header.
 forwarded-header-value = "0.1"
 rand = "0.9"
-base64 = "0.22"
+base64 = "0.23"
 # CIDR membership and the stable IPv6 classification (ULA, link-local, …) that
 # std keeps behind the unstable `#![feature(ip)]`, for the SSRF classifier. No
 # I/O, so legal in the domain crate.
