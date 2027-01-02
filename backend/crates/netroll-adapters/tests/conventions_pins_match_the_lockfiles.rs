@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Nick Booth, N1CCK. See LICENSE.
 //! Two pins only work beside the locked version they belong to: CI's sqlx-cli
 //! and the crate whose offline cache it checks, the docs capture's Playwright
-//! image and the npm package that drives its browser. Dependabot moves the
-//! lockfiles, so a bump stays red until a person moves the pin beside it.
+//! image and the npm package that drives its browser. So does `aes`, listed only
+//! to switch on key wiping in the copy `aes-gcm` uses.
 
 #[path = "support/repo_root.rs"]
 mod support_repo_root;
@@ -25,6 +25,39 @@ fn locked_crate_versions<'a>(lock: &'a str, name: &str) -> Vec<&'a str> {
         .filter(|block| toml_string(block, "name") == Some(name))
         .filter_map(|block| toml_string(block, "version"))
         .collect()
+}
+
+/// The entries of `block`'s dependency list: a name, with its version when the
+/// lockfile holds more than one.
+fn dependencies(block: &str) -> Vec<&str> {
+    block
+        .lines()
+        .skip_while(|line| *line != "dependencies = [")
+        .skip(1)
+        .take_while(|line| *line != "]")
+        .map(|line| line.trim().trim_matches([',', '"']))
+        .collect()
+}
+
+/// Whether the copy of `dependency` that the crate `user` builds with depends on
+/// `feature_crate`, as it does only when the feature that needs it is on.
+fn used_copy_depends_on(lock: &str, user: &str, dependency: &str, feature_crate: &str) -> bool {
+    let blocks = || lock.split("[[package]]");
+    let used = blocks()
+        .filter(|block| toml_string(block, "name") == Some(user))
+        .flat_map(dependencies)
+        .find(|entry| entry.split(' ').next() == Some(dependency));
+    let Some(used) = used else { return false };
+    let version = used.split(' ').nth(1);
+
+    blocks()
+        .filter(|block| toml_string(block, "name") == Some(dependency))
+        .filter(|block| version.is_none() || toml_string(block, "version") == version)
+        .any(|block| {
+            dependencies(block)
+                .iter()
+                .any(|entry| entry.split(' ').next() == Some(feature_crate))
+        })
 }
 
 /// The version the npm lockfile `lock` installs at `node_modules/<name>`.
@@ -96,6 +129,54 @@ fn the_capture_image_carries_the_locked_playwright() {
         [locked.as_str()],
         "docs-capture's PLAYWRIGHT_IMAGE and package-lock.json's playwright must move together"
     );
+}
+
+#[test]
+fn the_aes_that_encrypts_credentials_wipes_its_keys() {
+    let lock = read_repo_file("backend/Cargo.lock");
+
+    assert!(
+        used_copy_depends_on(&lock, "aes-gcm", "aes", "zeroize"),
+        "backend/Cargo.toml's `aes` must be the release aes-gcm uses, with `zeroize` on"
+    );
+}
+
+#[test]
+fn a_feature_counts_only_on_the_copy_in_use() {
+    let package = |name: &str, version: &str, dependencies: &[&str]| {
+        let listed: String = dependencies
+            .iter()
+            .map(|d| format!(" \"{d}\",\n"))
+            .collect();
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\ndependencies = [\n{listed}]\n\n"
+        )
+    };
+    let lock = |packages: &[String]| packages.concat();
+    let wipes = |packages: &[String]| used_copy_depends_on(&lock(packages), "user", "dep", "wipe");
+
+    assert!(wipes(&[
+        package("dep", "1.0.0", &["other", "wipe"]),
+        package("user", "1.0.0", &["dep"]),
+    ]));
+    assert!(wipes(&[
+        package("dep", "1.0.0", &["wipe 3.0.0"]),
+        package("dep", "2.0.0", &["other"]),
+        package("user", "1.0.0", &["dep 1.0.0"]),
+    ]));
+    assert!(!wipes(&[
+        package("dep", "1.0.0", &["other"]),
+        package("dep", "2.0.0", &["wipe"]),
+        package("user", "1.0.0", &["dep 1.0.0", "wipe"]),
+    ]));
+    assert!(!wipes(&[
+        package("dep", "1.0.0", &["wiper"]),
+        package("user", "1.0.0", &["dep"]),
+    ]));
+    assert!(!wipes(&[
+        package("dep", "1.0.0", &["wipe"]),
+        package("user", "1.0.0", &["dep-core"]),
+    ]));
 }
 
 #[test]

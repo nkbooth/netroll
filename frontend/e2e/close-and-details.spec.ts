@@ -326,6 +326,8 @@ test.describe("the phone's Details at 320 × 240 (a desktop at 400% zoom, the do
     await page.keyboard.press("Tab");
     await expect(details(page)).toBeFocused();
     await details(page).scrollIntoViewIfNeeded();
+    // Chromium may scroll to the focused button a frame after the focus lands.
+    await expect(details(page)).toBeInViewport({ ratio: 1 });
 
     const button = await details(page).boundingBox();
     const undo = await page.locator("[data-now-working-strip] [data-decision-status]").boundingBox();

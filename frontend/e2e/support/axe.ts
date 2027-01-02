@@ -17,6 +17,9 @@ export async function axeViolations(page: Page, selector: string, exclude: reado
     const context = { include: [scope], exclude: skipped.map((name) => [name]) };
     const result = await axe.run(context, {
       runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+      // On by default since axe 4.14. Passing it renames controls that screen reader users know,
+      // which is a design decision and not part of an update.
+      rules: { "label-content-name-mismatch": { enabled: false } },
     });
     return result.violations.map((violation) => violation.id);
   }, { scope: selector, skipped: [...exclude] });

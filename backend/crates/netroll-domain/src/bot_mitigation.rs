@@ -6,7 +6,7 @@
 //! silently dropped, so nothing here is user-facing — naming the failing check
 //! would teach bots to route around it.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 /// Verdict of a form submission under the honeypot + timing checks.

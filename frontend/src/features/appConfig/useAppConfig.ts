@@ -44,9 +44,7 @@ async function ensurePlausible(config: AppConfig): Promise<void> {
   try {
     // Dynamic so the tracker lands in its own chunk: an instance with
     // analytics off never fetches it, and it stays off the critical path.
-    // Deep path because the package declares only `module`/`types` (no `main`,
-    // no `exports`), which the bare specifier cannot be resolved from.
-    const { init } = await import("@plausible-analytics/tracker/plausible.js");
+    const { init } = await import("@plausible-analytics/tracker");
     init({
       domain: config.plausibleDomain,
       endpoint: plausibleEndpoint(config.plausibleScriptHost),

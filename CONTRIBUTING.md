@@ -352,6 +352,8 @@ GitHub Actions updates merge by themselves. Merge the others by hand with the co
   on its branch;
 - the docs image, which also needs `overrides/` and the mermaid bundle checked (see `mkdocs.yml`);
 - PostgreSQL majors, which need a data migration;
+- three crates, each for the reason beside it in `backend/Cargo.toml`: `tokio` between long-term
+  support lines, `aes` only with `aes-gcm`, and `forwarded-header-value` only with `tower_governor`;
 - the Playwright image and `sqlx-cli`, which must match `playwright` in `frontend/package-lock.json`
   and `sqlx` in `backend/Cargo.lock`. The `conventions_pins_match_the_lockfiles` test refuses a
   mismatch, so a Dependabot pull request that moves either package stays red until someone moves its

@@ -22,10 +22,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 uuid = { version = "1.18", features = ["v7", "serde"] }
-sha2 = "0.10"
+sha2 = "0.11"
 # Pure HMAC-SHA256 for the webhook signature; no I/O, so it is legal in the
-# domain crate.
-hmac = "0.12"
+# domain crate. Moves with `sha2`: both must build on the same `digest`.
+hmac = "0.13"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Derives the iteration over closed enums (`EnumIter`), so a list of every
 # variant is generated from the enum rather than restated by hand. Pure proc
@@ -69,7 +69,8 @@ aes-gcm = { version = "0.10", features = ["zeroize"] }
 # Not used directly. Present only for feature unification: enabling `zeroize`
 # here makes the SAME resolved `aes` crate that `aes-gcm` uses internally scrub
 # its round-key schedule on drop, which aes-gcm's own feature does not forward.
-aes = { version = "0.9", default-features = false, features = ["zeroize"] }
+# Moves only with aes-gcm: a different release here switches nothing on.
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 # Tolerant XML event-reader for the QRZ callbook adapter. The QRZ spec mandates
 # ignoring unknown, extra and namespaced nodes with no ordering assumptions, so
 # the hand-matched event API is used, not serde-derive. 0.41 is the first line

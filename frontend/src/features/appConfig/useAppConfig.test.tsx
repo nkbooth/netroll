@@ -11,7 +11,7 @@ import { jsonResponse } from "../../test/fetchStubs";
 // can close over it.
 const { init } = vi.hoisted(() => ({ init: vi.fn() }));
 
-vi.mock("@plausible-analytics/tracker/plausible.js", () => ({ init }));
+vi.mock("@plausible-analytics/tracker", () => ({ init }));
 
 function stubConfig(body: Record<string, unknown>): ReturnType<typeof vi.fn> {
   const mock = vi.fn().mockResolvedValue(jsonResponse(200, body));

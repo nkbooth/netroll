@@ -40,6 +40,15 @@ updates:
           cargo-minor-patch:
               patterns: ['*']
               update-types: [minor, patch]
+      # Each moves by hand, for the reason beside it in backend/Cargo.toml. Update
+      # types and not versions, so a security update still opens a pull request.
+      ignore:
+          - dependency-name: tokio
+            update-types: ['version-update:semver-minor']
+          - dependency-name: aes
+            update-types: ['version-update:semver-minor', 'version-update:semver-major']
+          - dependency-name: forwarded-header-value
+            update-types: ['version-update:semver-minor', 'version-update:semver-major']
 
     - package-ecosystem: npm
       directories: [/frontend, /tools/email]
