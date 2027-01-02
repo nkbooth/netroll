@@ -1469,7 +1469,7 @@ async fn a_message_exactly_at_the_cap_leaves_both_sockets_live() {
     let (session_id, sockets) = both_sockets(&app, addr).await;
 
     for (name, mut ws) in sockets {
-        ws.send(Message::Text("a".repeat(MAX_INBOUND_WS_BYTES)))
+        ws.send(Message::Text("a".repeat(MAX_INBOUND_WS_BYTES).into()))
             .await
             .expect("send an at-cap frame");
         assert!(
@@ -1486,7 +1486,7 @@ async fn a_message_one_byte_over_the_cap_ends_both_sockets() {
     let (_session_id, sockets) = both_sockets(&app, addr).await;
 
     for (name, mut ws) in sockets {
-        ws.send(Message::Binary(vec![b'a'; MAX_INBOUND_WS_BYTES + 1]))
+        ws.send(Message::Binary(vec![b'a'; MAX_INBOUND_WS_BYTES + 1].into()))
             .await
             .expect("send an over-cap frame");
         assert!(
@@ -1566,7 +1566,7 @@ async fn an_over_cap_frame_on_the_owner_socket_still_runs_its_disconnect_cleanup
         wall_now_millis(),
     );
 
-    ws.send(Message::Binary(vec![b'a'; MAX_INBOUND_WS_BYTES + 1]))
+    ws.send(Message::Binary(vec![b'a'; MAX_INBOUND_WS_BYTES + 1].into()))
         .await
         .expect("send an over-cap frame");
 

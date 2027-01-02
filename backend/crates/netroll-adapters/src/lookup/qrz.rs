@@ -15,7 +15,8 @@ use netroll_domain::lookup::{CallsignRecord, LookupError, LookupSource, join_fie
 use netroll_domain::ports::{BoxFuture, LookupProvider};
 use netroll_domain::qrz::QrzCredentials;
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesRef, Event};
 use url::Url;
 
 use super::egress_error_to_lookup_error;
@@ -249,7 +250,7 @@ fn parse_xml_fields(body: &[u8]) -> Result<HashMap<String, String>, LookupError>
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = local_name(e.local_name().into_inner());
+                let name = e.local_name().into_inner().to_owned();
                 // Reset (not append) on each new Start of a given local name:
                 // the spec warns "make no assumptions regarding the number of
                 // nodes returned", so a document could repeat an element name
@@ -266,13 +267,15 @@ fn parse_xml_fields(body: &[u8]) -> Result<HashMap<String, String>, LookupError>
             }
             Ok(Event::Text(e)) => {
                 if let Some(name) = current.as_ref() {
-                    // quick-xml 0.41 split the old `BytesText::unescape()` into
-                    // `decode()` (charset -> str) + the free `escape::unescape()`
-                    // (entity refs), so both are needed to match prior behavior.
-                    let text = e.decode().map_err(|_| LookupError::Unavailable)?;
-                    let decoded =
-                        quick_xml::escape::unescape(&text).map_err(|_| LookupError::Unavailable)?;
-                    fields.entry(name.clone()).or_default().push_str(&decoded);
+                    fields.entry(name.clone()).or_default().push_str(&e);
+                }
+            }
+            // An escaped character arrives as an event of its own, between the
+            // two halves of the text around it.
+            Ok(Event::GeneralRef(e)) => {
+                if let Some(name) = current.as_ref() {
+                    let text = resolve_reference(&e)?;
+                    fields.entry(name.clone()).or_default().push_str(&text);
                 }
             }
             Ok(Event::End(_)) => current = None,
@@ -285,10 +288,18 @@ fn parse_xml_fields(body: &[u8]) -> Result<HashMap<String, String>, LookupError>
     Ok(fields)
 }
 
-/// Decodes a local element name (namespace prefix already stripped by
-/// `local_name()`), lossily, into an owned `String`.
-fn local_name(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw).into_owned()
+/// The text a `&…;` reference stands for; empty for an entity this body never
+/// declares, so one unknown name does not fail the whole lookup.
+fn resolve_reference(reference: &BytesRef<'_>) -> Result<String, LookupError> {
+    let character = reference
+        .resolve_char_ref()
+        .map_err(|_| LookupError::Unavailable)?;
+    Ok(match character {
+        Some(character) => character.to_string(),
+        None => resolve_predefined_entity(reference)
+            .unwrap_or_default()
+            .to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -301,6 +312,25 @@ mod tests {
     const TEST_KEY: &str = "SESSIONKEYABCDEF0123456789";
     const TEST_PASSWORD: &str = "hunter2topsecret";
     const TEST_USERNAME: &str = "W1AWLOGIN";
+
+    #[test]
+    fn an_escaped_character_keeps_its_place_in_the_text() {
+        let rows = [
+            ("Smith &amp; Sons", "Smith & Sons"),
+            ("O&apos;Brien", "O'Brien"),
+            ("O&#39;Brien", "O'Brien"),
+            ("Jos&#xE9;", "Jos\u{e9}"),
+            ("a&unknown;b", "ab"),
+            ("plain", "plain"),
+        ];
+
+        for (escaped, expected) in rows {
+            let body =
+                format!("<QRZDatabase><Callsign><name>{escaped}</name></Callsign></QRZDatabase>");
+            let fields = parse_xml_fields(body.as_bytes()).unwrap();
+            assert_eq!(fields.get("name").map(String::as_str), Some(expected));
+        }
+    }
 
     fn creds() -> QrzCredentials {
         QrzCredentials {
