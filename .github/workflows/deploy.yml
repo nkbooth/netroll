@@ -117,7 +117,7 @@ jobs:
             # subject image in the registry).
 
             # Same channel as backend/rust-toolchain.toml.
-            - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+            - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
               with:
                   toolchain: "1.97"
 
@@ -188,7 +188,7 @@ jobs:
                   cache-from: type=gha
                   cache-to: type=gha,mode=max
 
-            - uses: oras-project/setup-oras@005458ad77f1c8facd38a094e4af2e69e5607ff4 # v2.0.2
+            - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
             # Attach after push: referrers need the subject image present in
             # the registry. The docker/login-action credentials above also

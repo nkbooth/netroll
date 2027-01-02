@@ -206,7 +206,7 @@ async fn next_raw_text(ws: &mut WsStream, timeout_ms: u64) -> String {
 /// Reads frames until a protocol Close arrives, skipping Ping/Pong (a
 /// keepalive tick that did NOT trigger eviction) — the raw-frame counterpart
 /// to [`next_json`], used to assert a specific close code/reason.
-async fn expect_policy_close(ws: &mut WsStream, timeout_ms: u64) -> CloseFrame<'_> {
+async fn expect_policy_close(ws: &mut WsStream, timeout_ms: u64) -> CloseFrame {
     loop {
         match tokio::time::timeout(Duration::from_millis(timeout_ms), ws.next())
             .await
@@ -572,7 +572,9 @@ async fn an_inbound_data_frame_never_mutates_and_the_stream_stays_live() {
 
     // Send a data frame that looks like a mutation command; it must be ignored.
     ws.send(Message::Text(
-        json!({ "type": "close", "session": session_id }).to_string(),
+        json!({ "type": "close", "session": session_id })
+            .to_string()
+            .into(),
     ))
     .await
     .expect("send inbound frame");
@@ -1614,7 +1616,7 @@ async fn a_pong_refreshes_net_controls_presence() {
     let presence = &console.app.state.live.session_presence;
     presence.clear(console.session_id, console.owner);
 
-    let pong = Message::Pong(Vec::new());
+    let pong = Message::Pong(Default::default());
     console.ws.send(pong).await.expect("a pong");
 
     console.comes_to_keep((true, true)).await;
@@ -1662,7 +1664,7 @@ async fn a_pong_refreshes_the_presence_of_whoever_was_handed_control() {
     net.hand_off().await;
     net.forget_successor();
 
-    let pong = Message::Pong(Vec::new());
+    let pong = Message::Pong(Default::default());
     net.successor_ws.send(pong).await.expect("a pong");
 
     assert!(net.successor_is_seen_again().await);

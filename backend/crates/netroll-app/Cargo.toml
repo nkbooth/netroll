@@ -59,7 +59,7 @@ tower = { workspace = true, features = ["util"] }
 # WS test client only — drives a real WebSocket against a real bound test
 # server (`tower::oneshot` cannot upgrade). Dev-only; the app crate itself adds
 # zero production WS dependencies (axum's built-in `ws` feature is used).
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
 futures-util = "0.3"
 # Real HTTP against a bound test server: a graceful shutdown cannot be driven
 # through `tower::oneshot`. Already built for the adapters, so no new package.
