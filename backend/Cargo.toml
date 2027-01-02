@@ -11,7 +11,7 @@ members = [
 [workspace.dependencies]
 axum = "0.8"
 # `~` tracks a tokio LTS line (see tokio README); 1.47 left LTS, 1.53 is supported to 2027-09.
-tokio = { version = "~1.53", features = ["full"] }
+tokio = { version = "~1.55", features = ["full"] }
 # `CancellationToken` and `TaskTracker` for the graceful drain: the tokio project's own
 # primitives, whose close-then-wait semantics are exactly a drain's.
 tokio-util = { version = "0.7", features = ["rt"] }
