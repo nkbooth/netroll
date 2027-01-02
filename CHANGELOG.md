@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/nkbooth/netroll/compare/v2.0.0...v2.0.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* keep apostrophes and other escaped characters in names looked up on QRZ ([#69](https://github.com/nkbooth/netroll/issues/69)) ([438010b](https://github.com/nkbooth/netroll/commit/438010b657ccaf527b2743124da6ea3f2389c315))
+
 ## [2.0.0](https://github.com/nkbooth/netroll/compare/v1.0.3...v2.0.0) (2027-01-01)
 
 NetRoll 2 has a new console for running a net, a new directory for finding one, and stricter
