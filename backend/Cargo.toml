@@ -39,7 +39,7 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1", "to
 # responses, and `X-Content-Type-Options` and `Referrer-Policy` onto every
 # response its router produces; `catch-panic` turns a panicking handler into a
 # problem+json 500.
-tower-http = { version = "0.6", features = ["fs", "set-header", "catch-panic"] }
+tower-http = { version = "0.7", features = ["fs", "set-header", "catch-panic"] }
 tower = "0.5"
 axum-extra = { version = "0.12", features = ["cookie"] }
 governor = "0.10"
