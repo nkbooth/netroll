@@ -65,7 +65,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # with the sha2/hmac stack and the no-OpenSSL convention — not `ring`. The
 # `zeroize` feature scrubs the internal GHASH key on drop; the default build
 # leaves it un-scrubbed.
-aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 # Not used directly. Present only for feature unification: enabling `zeroize`
 # here makes the SAME resolved `aes` crate that `aes-gcm` uses internally scrub
 # its round-key schedule on drop, which aes-gcm's own feature does not forward.
